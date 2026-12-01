@@ -1,0 +1,18 @@
+# Build artifacts
+build/
+*.o
+*.bc
+*.s
+*.elf
+*.bin
+*.img
+*.beam
+*.dSYM/
+
+# Reference Erlang/OTP 28 source tree (downloaded locally)
+reference/otp/
+
+# OS / Editor files
+.DS_Store
+*.swp
+*~

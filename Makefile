@@ -1,0 +1,141 @@
+# xbeam Makefile — Pure LLVM IR BEAM VM, JIT & Unikernels
+
+LLVM_BIN   := /opt/homebrew/opt/llvm/bin
+LLVM_AS    := $(LLVM_BIN)/llvm-as
+LLVM_LINK  := $(LLVM_BIN)/llvm-link
+OPT        := $(LLVM_BIN)/opt
+LLC        := $(LLVM_BIN)/llc
+CLANG      := $(LLVM_BIN)/clang
+LLD        := $(LLVM_BIN)/ld.lld
+
+QEMU_ARM64 := /opt/homebrew/bin/qemu-system-aarch64
+QEMU_X86   := /opt/homebrew/bin/qemu-system-x86_64
+ERLC       := /Users/mio/.asdf/shims/erlc
+
+OPT_LEVEL  ?= -O2
+BUILD_DIR  := build
+
+# Target-independent LLVM IR sources
+CORE_IR    := $(sort $(wildcard ir/core/*.ll))
+RUNTIME_IR := $(sort $(wildcard ir/runtime/*.ll))
+JIT_IR     := $(sort $(wildcard ir/jit/*.ll))
+COMMON_IR  := $(CORE_IR) $(RUNTIME_IR) $(JIT_IR)
+
+# Platform-specific LLVM IR sources
+HOST_IR      := $(sort $(wildcard ir/platform/host_darwin_arm64/*.ll))
+UNI_ARM64_IR := $(sort $(wildcard ir/platform/unikernel_arm64/*.ll))
+UNI_X86_IR   := $(sort $(wildcard ir/platform/unikernel_x86_64/*.ll))
+
+UNI_ARM64_LD := ir/platform/unikernel_arm64/linker.ld
+UNI_X86_LD   := ir/platform/unikernel_x86_64/linker.ld
+
+HOST_BIN      := $(BUILD_DIR)/host/xbeam
+UNI_ARM64_ELF := $(BUILD_DIR)/unikernel-arm64/xbeam-arm64.elf
+UNI_X86_ELF   := $(BUILD_DIR)/unikernel-x86_64/xbeam-x86_64.elf
+
+# Optional .beam files to embed into unikernels (override: make unikernel-arm64 BUNDLE_BEAMS="a.beam b.beam")
+BUNDLE_BEAMS  ?=
+BUNDLE_ARM64_LL := $(BUILD_DIR)/unikernel-arm64/bundle.ll
+BUNDLE_X86_LL   := $(BUILD_DIR)/unikernel-x86_64/bundle.ll
+
+QEMU_ARM64_FLAGS := -M virt -accel hvf -cpu host -smp 4,sockets=2,cores=2 -m 512M \
+	-object memory-backend-ram,id=m0,size=256M -object memory-backend-ram,id=m1,size=256M \
+	-numa node,nodeid=0,cpus=0-1,memdev=m0 -numa node,nodeid=1,cpus=2-3,memdev=m1 \
+	-nographic -monitor none
+
+QEMU_X86_FLAGS := -M q35 -smp 4,sockets=2,cores=2 -m 512M \
+	-object memory-backend-ram,id=m0,size=256M -object memory-backend-ram,id=m1,size=256M \
+	-numa node,nodeid=0,cpus=0-1,memdev=m0 -numa node,nodeid=1,cpus=2-3,memdev=m1 \
+	-nic none -nographic -monitor none
+
+.PHONY: all host unikernel-arm64 unikernel-x86_64 test-host test-arm64 test-x86_64 verify-pure-ir clean
+
+all: verify-pure-ir host unikernel-arm64 unikernel-x86_64
+
+# ---------------------------------------------------------------------------
+# Pure LLVM IR Enforcement
+# ---------------------------------------------------------------------------
+verify-pure-ir:
+	@echo "==> Verifying pure LLVM IR rule (no C/C++/Rust/Zig/.s in ir/)..."
+	@BAD=$$(find ir -type f \( -name '*.c' -o -name '*.h' -o -name '*.cpp' -o -name '*.cc' -o -name '*.rs' -o -name '*.zig' -o -name '*.s' -o -name '*.S' \) 2>/dev/null || true); \
+	if [ -n "$$BAD" ]; then \
+		echo "ERROR: Forbidden non-IR source files found in ir/:"; \
+		echo "$$BAD"; \
+		exit 1; \
+	fi
+	@echo "OK: Pure LLVM IR check passed."
+
+# ---------------------------------------------------------------------------
+# Target 1: macOS ARM64 Host Binary
+# ---------------------------------------------------------------------------
+host: verify-pure-ir $(HOST_BIN)
+
+$(HOST_BIN): $(COMMON_IR) $(HOST_IR)
+	@mkdir -p $(BUILD_DIR)/host
+	@if [ -z "$(COMMON_IR)$(HOST_IR)" ]; then echo "No IR sources yet for host."; exit 1; fi
+	$(LLVM_LINK) $(COMMON_IR) $(HOST_IR) -o $(BUILD_DIR)/host/xbeam.bc
+	$(OPT) $(OPT_LEVEL) $(BUILD_DIR)/host/xbeam.bc -o $(BUILD_DIR)/host/xbeam.opt.bc
+	$(LLC) -mtriple=arm64-apple-darwin -filetype=obj $(BUILD_DIR)/host/xbeam.opt.bc -o $(BUILD_DIR)/host/xbeam.o
+	$(CLANG) --target=arm64-apple-darwin $(BUILD_DIR)/host/xbeam.o -o $(HOST_BIN) -lpthread
+	@echo "==> Built host binary: $(HOST_BIN)"
+
+# ---------------------------------------------------------------------------
+# Target 2: Bare-Metal ARM64 Unikernel (QEMU virt)
+# ---------------------------------------------------------------------------
+unikernel-arm64: verify-pure-ir $(UNI_ARM64_ELF)
+
+$(UNI_ARM64_ELF): $(COMMON_IR) $(UNI_ARM64_IR) $(UNI_ARM64_LD)
+	@mkdir -p $(BUILD_DIR)/unikernel-arm64
+	@if [ -z "$(COMMON_IR)$(UNI_ARM64_IR)" ]; then echo "No IR sources yet for unikernel-arm64."; exit 1; fi
+	python3 scripts/pack_bundle.py $(BUNDLE_ARM64_LL) $(BUNDLE_BEAMS)
+	$(LLVM_LINK) $(COMMON_IR) $(UNI_ARM64_IR) $(BUNDLE_ARM64_LL) -o $(BUILD_DIR)/unikernel-arm64/xbeam.bc
+	$(OPT) $(OPT_LEVEL) $(BUILD_DIR)/unikernel-arm64/xbeam.bc -o $(BUILD_DIR)/unikernel-arm64/xbeam.opt.bc
+	$(LLC) -mtriple=aarch64-unknown-none-elf -relocation-model=static -code-model=small -filetype=obj \
+		$(BUILD_DIR)/unikernel-arm64/xbeam.opt.bc -o $(BUILD_DIR)/unikernel-arm64/xbeam.o
+	$(LLD) -T $(UNI_ARM64_LD) -nostdlib --gc-sections \
+		$(BUILD_DIR)/unikernel-arm64/xbeam.o -o $(UNI_ARM64_ELF)
+	@echo "==> Built ARM64 unikernel: $(UNI_ARM64_ELF)"
+
+# ---------------------------------------------------------------------------
+# Target 3: Bare-Metal x86_64 Unikernel (QEMU q35, PVH ELF64 @ 0x00100000)
+# ---------------------------------------------------------------------------
+unikernel-x86_64: verify-pure-ir $(UNI_X86_ELF)
+
+$(UNI_X86_ELF): $(COMMON_IR) $(UNI_X86_IR) $(UNI_X86_LD)
+	@mkdir -p $(BUILD_DIR)/unikernel-x86_64
+	@if [ -z "$(COMMON_IR)$(UNI_X86_IR)" ]; then echo "No IR sources yet for unikernel-x86_64."; exit 1; fi
+	python3 scripts/pack_bundle.py $(BUNDLE_X86_LL) $(BUNDLE_BEAMS)
+	$(LLVM_LINK) $(COMMON_IR) $(UNI_X86_IR) $(BUNDLE_X86_LL) -o $(BUILD_DIR)/unikernel-x86_64/xbeam.bc
+	$(OPT) $(OPT_LEVEL) $(BUILD_DIR)/unikernel-x86_64/xbeam.bc -o $(BUILD_DIR)/unikernel-x86_64/xbeam.opt.bc
+	$(LLC) -mtriple=x86_64-unknown-none-elf -relocation-model=static -code-model=small -mattr=-red-zone -filetype=obj \
+		$(BUILD_DIR)/unikernel-x86_64/xbeam.opt.bc -o $(BUILD_DIR)/unikernel-x86_64/xbeam.o
+	$(LLD) -T $(UNI_X86_LD) -nostdlib --gc-sections \
+		$(BUILD_DIR)/unikernel-x86_64/xbeam.o -o $(UNI_X86_ELF)
+	@echo "==> Built x86_64 unikernel: $(UNI_X86_ELF)"
+
+# ---------------------------------------------------------------------------
+# Test Targets
+# ---------------------------------------------------------------------------
+test-host: host
+	@if [ -x tests/run_host_tests.sh ]; then \
+		ERLC=$(ERLC) XBEAM=$(HOST_BIN) tests/run_host_tests.sh; \
+	else \
+		echo "tests/run_host_tests.sh not found yet."; exit 1; \
+	fi
+
+test-arm64: unikernel-arm64
+	@if [ -x tests/run_arm64_tests.sh ]; then \
+		QEMU=$(QEMU_ARM64) ELF=$(UNI_ARM64_ELF) tests/run_arm64_tests.sh; \
+	else \
+		echo "tests/run_arm64_tests.sh not found yet."; exit 1; \
+	fi
+
+test-x86_64: unikernel-x86_64
+	@if [ -x tests/run_x86_64_tests.sh ]; then \
+		QEMU=$(QEMU_X86) ELF=$(UNI_X86_ELF) tests/run_x86_64_tests.sh; \
+	else \
+		echo "tests/run_x86_64_tests.sh not found yet."; exit 1; \
+	fi
+
+clean:
+	rm -rf $(BUILD_DIR)

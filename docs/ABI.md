@@ -1,0 +1,410 @@
+# xbeam Shared LLVM IR ABI Specification
+
+This document is the single source of truth for types, data layouts, term tagging,
+struct field indices, and cross-module function signatures across all xbeam LLVM IR
+(`.ll`) modules (`ir/core/`, `ir/runtime/`, `ir/jit/`, `ir/platform/`).
+
+> **Mandatory LLVM 23 Rule**: All `.ll` files MUST use **opaque pointers (`ptr`)**
+> exclusively (never typed pointers like `i8*` or `%struct.Process*`). Always pass
+> explicit element types to `getelementptr`, `load`, and `store`.
+
+---
+
+## 1. Target Triples & Data Layouts
+
+Target-independent modules (`ir/core/*.ll`, `ir/runtime/*.ll`, `ir/jit/*.ll`) **MUST omit**
+`target triple` and `target datalayout` so `llvm-link` can link them cleanly for any target.
+Target-specific modules (`ir/platform/<target>/*.ll`) and `llc`/`clang` invocations use:
+
+| Target | Triple | LLVM 23 Data Layout |
+|---|---|---|
+| Host macOS ARM64 | `arm64-apple-darwin` | `e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n32:64-S128-Fn32` |
+| Unikernel ARM64 | `aarch64-unknown-none-elf` | `e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32` |
+| Unikernel x86_64 | `x86_64-unknown-none-elf` | `e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128` |
+
+**Symbol naming**: Always use unprefixed global names in LLVM IR (`@main`, `@hal_putc`,
+`@xbeam_boot`). Mach-O codegen on `arm64-apple-darwin` adds the leading `_` automatically.
+
+---
+
+## 2. 64-bit Tagged Erlang Term Format (`Eterm = i64`)
+
+Matches Erlang/OTP 28 (`reference/otp/erts/emulator/beam/erl_term.h`) for 64-bit little-endian hosts.
+
+### 2.1 Primary Tags (bits `[1:0]`, mask `0x3`)
+
+| Constant | Value | Meaning |
+|---|---|---|
+| `TAG_PRIMARY_HEADER` | `0x0` | Heap object header word (or `THE_NON_VALUE = 0x0`) |
+| `TAG_PRIMARY_LIST` | `0x1` | Pointer to 2-word cons cell `[head, tail]`: `ptr = term - 1` (`term & ~3`) |
+| `TAG_PRIMARY_BOXED` | `0x2` | Pointer to heap object with header word: `ptr = term - 2` (`term & ~3`) |
+| `TAG_PRIMARY_IMMED1` | `0x3` | Immediate value (see Immed1 tags) |
+
+All heap pointers (`LIST`, `BOXED`) are **8-byte aligned** (low 3 bits are zero before tagging).
+Continuation pointers (`CP`) pushed onto the BEAM stack have primary tag `0x0` (word-aligned address).
+
+### 2.2 Immed1 Tags (bits `[3:0]`, mask `0xF`)
+
+| Constant | Value | Encoding / Decoding |
+|---|---|---|
+| `TAG_IMMED1_PID` | `0x3` | `(pid_num << 4) \| 0x3` |
+| `TAG_IMMED1_PORT` | `0x7` | `(port_num << 4) \| 0x7` |
+| `TAG_IMMED1_IMMED2` | `0xB` | Secondary immediate (see Immed2 tags) |
+| `TAG_IMMED1_SMALL` | `0xF` | 60-bit signed int: encode `(val << 4) \| 0xF`, decode `ashr i64 %t, 4` |
+
+### 2.3 Immed2 Tags (bits `[5:0]`, mask `0x3F`)
+
+| Constant | Value | Encoding / Decoding |
+|---|---|---|
+| `TAG_IMMED2_ATOM` | `0x0B` | `(atom_index << 6) \| 0x0B`, decode `lshr i64 %t, 6` |
+| `TAG_IMMED2_CATCH` | `0x1B` | `(catch_id << 6) \| 0x1B` |
+| `TAG_IMMED2_NIL` | `0x3B` | Empty list `[]` (`NIL = 59`) |
+
+### 2.4 Header Words (bits `[5:0]`, mask `0x3F`; arity in bits `[63:6]` = `header >> 6`)
+
+| Constant | Value | Heap Layout (words following header) |
+|---|---|---|
+| `TAG_HEADER_ARITYVAL` | `0x00` | Tuple: `arity` element `Eterm` words |
+| `TAG_HEADER_POS_BIG` | `0x08` | Positive bignum: `arity` `i64` limb words (little-endian) |
+| `TAG_HEADER_NEG_BIG` | `0x0C` | Negative bignum: `arity` `i64` limb words (little-endian) |
+| `TAG_HEADER_REF` | `0x10` | Reference: `arity` `i64` words (unique ID) |
+| `TAG_HEADER_FUN` | `0x14` | Fun/Closure: `[0]=header(arity=2+num_free), [1]=meta((num_free<<32)\|fun_arity), [2]=entry_ptr, [3..]=free_vars` |
+| `TAG_HEADER_FLOAT` | `0x18` | IEEE-754 `double`: `arity=1`, `[1]=bitcast double to i64` |
+| `TAG_HEADER_HEAP_BITS` | `0x20` | Heap binary/bitstring: `[0]=header(arity=1+ceil(bytes/8)), [1]=bit_size, [2..]=raw bytes` |
+| `TAG_HEADER_SUB_BITS` | `0x24` | Sub-bitstring: `[0]=header(arity=3), [1]=bit_size, [2]=bit_offset, [3]=orig_boxed_term` |
+| `TAG_HEADER_BIN_REF` | `0x28` | Refc binary ref: `[0]=header(arity=2), [1]=bit_size, [2]=data_ptr` |
+| `TAG_HEADER_MAP` | `0x2C` | Flat map: `[0]=header(arity=1+2*size), [1]=size, [2..2+size-1]=keys, [2+size..2+2*size-1]=values` |
+
+### 2.5 Pre-Interned Well-Known Atom Indices
+
+`atom_init()` MUST pre-intern these atoms at fixed indices (`tagged = (idx << 6) | 0x0B`):
+
+| Index | Name | Tagged `i64` | Index | Name | Tagged `i64` |
+|---:|---|---|---:|---|---|
+| 0 | `false` | `0x00B` (11) | 13 | `kill` | `0x34B` (843) |
+| 1 | `true` | `0x04B` (75) | 14 | `killed` | `0x38B` (907) |
+| 2 | `ok` | `0x08B` (139) | 15 | `exit` | `0x3CB` (971) |
+| 3 | `error` | `0x0CB` (203) | 16 | `throw` | `0x40B` (1035) |
+| 4 | `undefined` | `0x10B` (267) | 17 | `nocatch` | `0x44B` (1099) |
+| 5 | `badarg` | `0x14B` (331) | 18 | `infinity` | `0x48B` (1163) |
+| 6 | `badarith` | `0x18B` (395) | 19 | `timeout` | `0x4CB` (1227) |
+| 7 | `badmatch` | `0x1CB` (459) | 20 | `erlang` | `0x50B` (1291) |
+| 8 | `function_clause` | `0x20B` (523) | 21 | `system_limit` | `0x54B` (1355) |
+| 9 | `case_clause` | `0x24B` (587) | 22 | `noproc` | `0x58B` (1419) |
+| 10 | `if_clause` | `0x28B` (651) | 23 | `trap_exit` | `0x5CB` (1483) |
+| 11 | `undef` | `0x2CB` (715) | 24 | `EXIT` | `0x60B` (1547) |
+| 12 | `normal` | `0x30B` (779) | 25 | `DOWN` | `0x64B` (1611) |
+
+---
+
+## 3. Core LLVM IR Struct Types
+
+All fields are 8-byte aligned (`i64`, `ptr`, `double`, or arrays thereof) so byte offsets are
+identical across all three targets (`arm64-apple-darwin`, `aarch64-unknown-none-elf`, `x86_64-unknown-none-elf`).
+
+### 3.1 `%struct.Process` (2416 bytes)
+
+```llvm
+%struct.Process = type {
+  i64,            ; 0  (+0)    pid           - tagged local PID
+  i64,            ; 1  (+8)    status        - 0=FREE, 1=RUNNABLE, 2=RUNNING, 3=WAITING, 4=EXITED, 5=SUSPENDED
+  i64,            ; 2  (+16)   fcalls        - remaining reductions (default slice = 4000)
+  i64,            ; 3  (+24)   flags         - bit0=trap_exit, bit1=exiting
+  ptr,            ; 4  (+32)   heap          - active heap base
+  ptr,            ; 5  (+40)   htop          - heap allocation cursor (grows up)
+  ptr,            ; 6  (+48)   stop          - stack pointer (grows down from hend)
+  ptr,            ; 7  (+56)   hend          - end of heap+stack region
+  i64,            ; 8  (+64)   heap_sz       - total words in heap+stack
+  ptr,            ; 9  (+72)   old_heap      - old-generation heap base
+  ptr,            ; 10 (+80)   old_htop      - old-generation allocation cursor
+  ptr,            ; 11 (+88)   old_hend      - old-generation end
+  ptr,            ; 12 (+96)   cp            - continuation pointer (return address)
+  ptr,            ; 13 (+104)  ip            - current instruction pointer (bytecode or JIT)
+  ptr,            ; 14 (+112)  current_mod   - %struct.Module*
+  i64,            ; 15 (+120)  arity         - live X register count across yields
+  i64,            ; 16 (+128)  exc_class     - exception class atom (0 = none)
+  i64,            ; 17 (+136)  exc_reason    - exception reason Eterm
+  i64,            ; 18 (+144)  catches       - active catch depth
+  ptr,            ; 19 (+152)  mbuf_head     - mailbox head (%struct.Message*)
+  ptr,            ; 20 (+160)  mbuf_tail     - mailbox tail (%struct.Message*)
+  ptr,            ; 21 (+168)  mbuf_save     - mailbox receive cursor (%struct.Message*)
+  i64,            ; 22 (+176)  mbuf_lock     - atomic spinlock (0=unlocked, 1=locked)
+  i64,            ; 23 (+184)  mbuf_len      - number of queued messages
+  i64,            ; 24 (+192)  timeout_ns    - receive timeout deadline in ns (0 = none)
+  ptr,            ; 25 (+200)  scheduler     - owning %struct.Scheduler*
+  i64,            ; 26 (+208)  numa_node     - home NUMA node ID
+  ptr,            ; 27 (+216)  rq_next       - next %struct.Process* in run queue
+  ptr,            ; 28 (+224)  links         - linked/monitored PIDs list
+  ptr,            ; 29 (+232)  pdict         - process dictionary pointer
+  [256 x i64],    ; 30 (+240)  xregs         - X0..X255 BEAM registers (2048 bytes)
+  [16 x double]   ; 31 (+2288) fregs         - F0..F15 float registers (128 bytes)
+}
+```
+
+### 3.2 `%struct.Message` (32 bytes)
+
+```llvm
+%struct.Message = type {
+  ptr,            ; 0 (+0)  next       - next %struct.Message*
+  i64,            ; 1 (+8)  term       - tagged Eterm payload
+  ptr,            ; 2 (+16) heap_base  - off-heap fragment base (or null)
+  i64             ; 3 (+24) heap_words - size of off-heap fragment in words
+}
+```
+
+### 3.3 `%struct.Scheduler` (112 bytes)
+
+```llvm
+%struct.Scheduler = type {
+  i64,            ; 0  (+0)   id               - 0-based scheduler index
+  i64,            ; 1  (+8)   cpu_id           - hardware CPU ID
+  i64,            ; 2  (+16)  numa_node        - NUMA node ID
+  i64,            ; 3  (+24)  state            - 0=INIT, 1=RUNNING, 2=IDLE, 3=STOPPED
+  ptr,            ; 4  (+32)  current          - currently executing %struct.Process*
+  ptr,            ; 5  (+40)  rq_head          - local run queue head
+  ptr,            ; 6  (+48)  rq_tail          - local run queue tail
+  i64,            ; 7  (+56)  rq_len           - runnable process count
+  i64,            ; 8  (+64)  rq_lock          - atomic spinlock
+  i64,            ; 9  (+72)  reductions_total - total reductions executed
+  i64,            ; 10 (+80)  steals_local     - intra-NUMA work steals
+  i64,            ; 11 (+88)  steals_remote    - cross-NUMA work steals
+  ptr,            ; 12 (+96)  numa_ptr         - %struct.NumaNode*
+  ptr             ; 13 (+104) scratch_buf      - per-scheduler scratch buffer
+}
+```
+
+### 3.4 `%struct.NumaNode` (64 bytes)
+
+```llvm
+%struct.NumaNode = type {
+  i64,            ; 0 (+0)  node_id           - 0-based NUMA node ID
+  i64,            ; 1 (+8)  cpu_count         - CPUs belonging to this node
+  ptr,            ; 2 (+16) schedulers        - array of %struct.Scheduler*
+  ptr,            ; 3 (+24) mem_pool          - NUMA-local free page list head
+  i64,            ; 4 (+32) mem_pool_lock     - atomic spinlock
+  i64,            ; 5 (+40) alloc_pages_total - pages allocated on this node
+  i64,            ; 6 (+48) proc_count        - active processes homed on this node
+  i64             ; 7 (+56) reserved
+}
+```
+
+### 3.5 `%struct.Module` (136 bytes)
+
+```llvm
+%struct.Module = type {
+  i64,            ; 0  (+0)   name         - module name (tagged atom Eterm)
+  i64,            ; 1  (+8)   num_atoms    - local atom table size
+  ptr,            ; 2  (+16)  atoms        - i64* mapping 1-based BEAM atom idx -> global tagged atom
+  i64,            ; 3  (+24)  num_exports  - export table size
+  ptr,            ; 4  (+32)  exports      - %struct.Export* array
+  i64,            ; 5  (+40)  num_imports  - import table size
+  ptr,            ; 6  (+48)  imports      - %struct.Import* array (32 bytes each: mod, fun, arity, export_ptr)
+  i64,            ; 7  (+56)  num_literals - literal table size
+  ptr,            ; 8  (+64)  literals     - i64* array of decoded literal Eterms
+  i64,            ; 9  (+72)  num_labels   - label count (max label + 1)
+  ptr,            ; 10 (+80)  labels       - ptr* array mapping label -> bytecode ptr (or JIT ptr)
+  ptr,            ; 11 (+88)  code         - raw/decoded BEAM code buffer
+  i64,            ; 12 (+96)  code_len     - byte length of code buffer
+  ptr,            ; 13 (+104) jit_buf      - %struct.JitBuffer* (or null)
+  ptr,            ; 14 (+112) next         - next %struct.Module* in global list
+  i64,            ; 15 (+120) num_funs     - lambda table count
+  ptr             ; 16 (+128) funs         - lambda table array
+}
+```
+
+### 3.6 `%struct.Export` (64 bytes)
+
+```llvm
+%struct.Export = type {
+  i64,            ; 0 (+0)  mod_atom  - tagged atom
+  i64,            ; 1 (+8)  fun_atom  - tagged atom
+  i64,            ; 2 (+16) arity     - raw integer arity
+  i64,            ; 3 (+24) label     - BEAM label index
+  ptr,            ; 4 (+32) module    - owning %struct.Module*
+  ptr,            ; 5 (+40) code_ptr  - interpreter bytecode pointer
+  ptr,            ; 6 (+48) jit_ptr   - JIT native entry pointer (or null)
+  ptr             ; 7 (+56) bif_ptr   - native BIF pointer (or null)
+}
+```
+
+### 3.7 `%struct.Import` (32 bytes)
+
+```llvm
+%struct.Import = type {
+  i64,            ; 0 (+0)  mod_atom   - tagged atom
+  i64,            ; 1 (+8)  fun_atom   - tagged atom
+  i64,            ; 2 (+16) arity      - raw integer arity
+  ptr             ; 3 (+24) export_ptr - cached %struct.Export* (or null)
+}
+```
+
+### 3.8 `%struct.JitBuffer` (80 bytes)
+
+```llvm
+%struct.JitBuffer = type {
+  ptr,            ; 0 (+0)  base          - executable/RWX JIT code buffer base
+  i64,            ; 1 (+8)  capacity      - buffer size in bytes
+  i64,            ; 2 (+16) cursor        - current write offset in bytes
+  i64,            ; 3 (+24) arch          - 1=arm64, 2=x86_64
+  ptr,            ; 4 (+32) label_offsets - i64* byte offset per BEAM label
+  i64,            ; 5 (+40) num_labels    - size of label_offsets
+  ptr,            ; 6 (+48) relocs        - pending fixups array (24 bytes each: patch_off, target_label, kind)
+  i64,            ; 7 (+56) num_relocs    - number of pending fixups
+  i64,            ; 8 (+64) reloc_cap     - capacity of relocs array
+  i64             ; 9 (+72) locked        - 0=writable, 1=executable
+}
+```
+
+---
+
+## 4. Cross-Module Function Signatures
+
+### 4.1 Platform HAL (`ir/platform/<target>/`)
+
+Every platform target (`host_darwin_arm64`, `unikernel_arm64`, `unikernel_x86_64`) MUST implement:
+
+```llvm
+; Memory allocation (4096-byte pages, zero-initialized)
+declare ptr  @hal_alloc_pages(i64 %num_pages, i64 %numa_node)
+declare void @hal_free_pages(ptr %addr, i64 %num_pages)
+
+; JIT executable memory (W^X safe on macOS arm64 via MAP_JIT)
+declare ptr  @hal_alloc_jit_pages(i64 %num_pages)
+declare void @hal_jit_write_protect(i64 %enable)          ; 0 = writable, 1 = executable
+declare void @hal_icache_invalidate(ptr %addr, i64 %len)
+
+; Console / Serial I/O
+declare void @hal_putc(i8 %ch)
+declare i64  @hal_write(ptr %buf, i64 %len)
+
+; Monotonic time (nanoseconds)
+declare i64  @hal_time_ns()
+
+; SMP / NUMA topology & threading
+declare i64  @hal_cpu_count()
+declare i64  @hal_numa_node_count()
+declare i64  @hal_cpu_to_numa(i64 %cpu_id)
+declare i64  @hal_spawn_cpu_thread(i64 %cpu_id, ptr %entry_fn, ptr %arg) ; 0=ok
+declare void @hal_yield()
+
+; Lifecycle & BEAM payload loading
+declare void @hal_halt(i64 %exit_code)
+declare i64  @hal_load_beam_bundle(ptr %out_buf_ptr, ptr %out_len_ptr)   ; 0=ok
+```
+
+### 4.2 Core BEAM VM (`ir/core/`)
+
+```llvm
+; Atom table
+declare void @atom_init()
+declare i64  @atom_intern(ptr %utf8, i64 %len)            ; returns tagged atom Eterm
+declare ptr  @atom_name(i64 %atom_term, ptr %out_len)     ; returns utf8 ptr
+
+; BEAM IFF loader & module registry
+declare ptr  @beam_load_module(ptr %data, i64 %len)       ; returns %struct.Module* or null
+declare ptr  @beam_find_module(i64 %mod_atom)             ; returns %struct.Module* or null
+declare ptr  @beam_find_export(i64 %mod_atom, i64 %fun_atom, i64 %arity) ; returns %struct.Export*
+
+; Per-process heap & generational copying GC
+declare ptr  @heap_alloc(ptr %proc, i64 %words)
+declare i64  @gc_collect(ptr %proc, i64 %need_words, i64 %live_x) ; 0=ok
+
+; Execution & BIFs
+; Slice return codes: 0=YIELD (reductions exhausted), 1=WAIT (blocked on receive),
+;                     2=EXIT (process terminated), 3=TRAP
+declare i64  @beam_exec_slice(ptr %proc)
+declare i64  @bif_dispatch(ptr %proc, i64 %mod_atom, i64 %fun_atom, i64 %arity)
+declare i64  @term_compare(i64 %a, i64 %b)                ; -1, 0, +1
+declare void @term_print(i64 %term)
+```
+
+### 4.3 SMP/NUMA Runtime (`ir/runtime/`)
+
+```llvm
+; Top-level VM entry point called by platform boot code
+declare i64  @xbeam_boot(ptr %beam_data, i64 %beam_len, i64 %entry_mod, i64 %entry_fun, i64 %entry_arity)
+
+; Scheduler & NUMA management
+declare i64  @sched_init(i64 %num_scheds)
+declare void @sched_start_all()
+declare void @sched_worker_loop(ptr %sched)
+declare ptr  @numa_alloc_pages(i64 %numa_node, i64 %num_pages)
+
+; Process lifecycle & messaging
+declare i64  @proc_spawn(ptr %parent, i64 %mod_atom, i64 %fun_atom, i64 %arity, ptr %args)
+declare i64  @proc_send(i64 %dest_pid, i64 %msg_term)     ; returns msg_term
+declare ptr  @proc_lookup(i64 %pid)                       ; returns %struct.Process* or null
+declare void @proc_exit(ptr %proc, i64 %reason)
+```
+
+### 4.4 JIT Compiler (`ir/jit/`)
+
+```llvm
+declare void @jit_init()
+declare void @jit_set_enabled(i64 %enabled)               ; 1=enabled (default), 0=interpreter-only (--no-jit)
+declare i64  @jit_is_enabled()
+declare i64  @jit_compile_module(ptr %mod)                ; 0=ok, non-zero=fallback to interpreter
+declare i64  @jit_enter(ptr %proc, ptr %native_entry)     ; returns slice code (0/1/2)
+
+; Architecture-specific backends (pure LLVM IR machine-code emitters)
+declare i64  @jit_arm64_compile_module(ptr %mod)
+declare i64  @jit_x86_64_compile_module(ptr %mod)
+```
+
+### 4.5 BEAM Bundle Format (`hal_load_beam_bundle`)
+
+`hal_load_beam_bundle(ptr %out_buf_ptr, ptr %out_len_ptr)` returns either:
+1. A single raw OTP 28 `.beam` file (starts with `"FOR1"`), OR
+2. A multi-module `XBMB` bundle:
+   - Bytes `0..3`: magic `"XBMB"` (`0x58 0x42 0x4D 0x42`)
+   - Bytes `4..7`: little-endian `u32` `module_count`
+   - Repeated `module_count` times: little-endian `u32` `byte_len`, followed by `byte_len` raw `.beam` bytes.
+
+For bare-metal unikernels, the bundle is linked as a pure LLVM IR data module exposing:
+```llvm
+@_xbeam_bundle_start = external global [0 x i8]
+@_xbeam_bundle_end   = external global [0 x i8]
+```
+(generated by `scripts/pack_bundle.py`, which emits a pure `.ll` file with `@_xbeam_bundle_start` and `@_xbeam_bundle_end`).
+
+---
+
+## 5. JIT Calling Convention (ARM64 & x86_64)
+
+Every JIT-compiled BEAM module entry point conforms to the C ABI signature:
+
+```llvm
+i64 @jit_beam_entry(ptr %proc)
+```
+
+Return value in `x0` (ARM64) / `rax` (x86_64):
+- `0` = `YIELD` (reductions `fcalls <= 0`; `proc->ip` saved to resume point)
+- `1` = `WAIT` (blocked in `receive`; `proc->ip` saved to retry point)
+- `2` = `EXIT` (normal return from top-level frame or unhandled exception; result in `xregs[0]`)
+
+### Pinned Callee-Saved Registers Inside JIT Code
+
+| Role | ARM64 | x86_64 | Notes |
+|---|---|---|---|
+| `%struct.Process*` | `x19` | `rbx` | Never clobbered by helper calls |
+| `htop` (heap ptr) | `x20` | `r12` | Synced to/from `proc->htop` (+40) around runtime calls |
+| `stop` (stack ptr) | `x21` | `r13` | Synced to/from `proc->stop` (+48) around runtime calls |
+| `fcalls` (reductions) | `x22` | `r14` | Decremented on calls/loops; yield when `<= 0` |
+| `&proc->xregs[0]` | `x23` | `r15` | `proc + 240`; `X[k]` is at `[x23 + k*8]` / `[r15 + k*8]` |
+| Scratch / Temps | `x0..x15` | `rax,rcx,rdx,rsi,rdi,r8..r11` | Caller-saved |
+
+### Runtime Helper Calls from JIT
+
+Before calling any LLVM IR helper (`@heap_alloc`, `@bif_dispatch`, `@proc_send`, `@proc_spawn`, etc.):
+1. Store `htop` -> `[proc + 40]`, `stop` -> `[proc + 48]`, `fcalls` -> `[proc + 16]`.
+2. Pass arguments in standard C ABI registers (`x0..x7` on ARM64; `rdi, rsi, rdx, rcx, r8, r9` on x86_64).
+3. Call helper (`blr` / `call`).
+4. Reload `htop` <- `[proc + 40]`, `stop` <- `[proc + 48]`, `fcalls` <- `[proc + 16]`.
+
+### W^X Discipline (Apple Silicon & Unikernels)
+
+Before writing machine code into `%struct.JitBuffer`:
+1. Call `@hal_jit_write_protect(0)`.
+2. Emit instructions and patch branch relocations.
+3. Call `@hal_jit_write_protect(1)`.
+4. Call `@hal_icache_invalidate(base, cursor)`.
