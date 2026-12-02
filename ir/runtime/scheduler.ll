@@ -556,20 +556,34 @@ entry:
 
 loop:
   %i = phi i64 [ 0, %entry ], [ %i_next, %next ]
+  %free_idx = phi i64 [ -1, %entry ], [ %free_idx_next, %next ]
   %slot = getelementptr inbounds [1024 x ptr], ptr @g_timer_procs, i64 0, i64 %i
   %cur = load ptr, ptr %slot, align 8
-  %is_free = icmp eq ptr %cur, null
-  br i1 %is_free, label %insert, label %next
+  ; Avoid inserting duplicate timer entry for the same process
+  %is_dup = icmp eq ptr %cur, %proc
+  br i1 %is_dup, label %unlock, label %chk_free
 
-insert:
-  store ptr %proc, ptr %slot, align 8
-  %old_c = atomicrmw add ptr @g_timer_count, i64 1 monotonic, align 8
-  br label %unlock
+chk_free:
+  %is_free = icmp eq ptr %cur, null
+  %no_free = icmp eq i64 %free_idx, -1
+  %take_free = and i1 %is_free, %no_free
+  %free_idx_next = select i1 %take_free, i64 %i, i64 %free_idx
+  br label %next
 
 next:
   %i_next = add nuw i64 %i, 1
   %more = icmp ult i64 %i_next, 1024
-  br i1 %more, label %loop, label %unlock
+  br i1 %more, label %loop, label %do_insert
+
+do_insert:
+  %has_free = icmp sge i64 %free_idx_next, 0
+  br i1 %has_free, label %insert, label %unlock
+
+insert:
+  %ins_slot = getelementptr inbounds [1024 x ptr], ptr @g_timer_procs, i64 0, i64 %free_idx_next
+  store ptr %proc, ptr %ins_slot, align 8
+  %old_c = atomicrmw add ptr @g_timer_count, i64 1 acq_rel, align 8
+  br label %unlock
 
 unlock:
   call void @sched_spin_unlock(ptr @g_timer_lock)
@@ -768,17 +782,19 @@ done:
 define internal void @sched_check_timers() #0 {
 entry:
   call void @sched_check_send_timers()
-  %cnt = load atomic i64, ptr @g_timer_count monotonic, align 8
+  %cnt = load atomic i64, ptr @g_timer_count acquire, align 8
   %none = icmp sle i64 %cnt, 0
   br i1 %none, label %done, label %scan
 
 scan:
+  %to_wake = alloca [32 x ptr], align 8
   %now = call i64 @hal_time_ns()
   call void @sched_spin_lock(ptr @g_timer_lock)
   br label %loop
 
 loop:
   %i = phi i64 [ 0, %scan ], [ %i_next, %next ]
+  %wcnt = phi i64 [ 0, %scan ], [ %wcnt_next, %next ]
   %slot = getelementptr inbounds [1024 x ptr], ptr @g_timer_procs, i64 0, i64 %i
   %p = load ptr, ptr %slot, align 8
   %is_null = icmp eq ptr %p, null
@@ -786,7 +802,7 @@ loop:
 
 check_proc:
   %st_ptr = getelementptr inbounds %struct.Process, ptr %p, i64 0, i32 1
-  %st = load atomic i64, ptr %st_ptr monotonic, align 8
+  %st = load atomic i64, ptr %st_ptr acquire, align 8
   %still_waiting = icmp eq i64 %st, 3
   br i1 %still_waiting, label %check_deadline, label %remove_slot
 
@@ -798,33 +814,48 @@ check_deadline:
 
 cmp_time:
   %expired = icmp uge i64 %now, %deadline
-  br i1 %expired, label %wake_proc, label %next
+  %room = icmp ult i64 %wcnt, 32
+  %can_wake = and i1 %expired, %room
+  br i1 %can_wake, label %wake_proc, label %next
 
 wake_proc:
   store i64 0, ptr %to_ptr, align 8
   store ptr null, ptr %slot, align 8
-  %old_c1 = atomicrmw sub ptr @g_timer_count, i64 1 monotonic, align 8
+  %old_c1 = atomicrmw sub ptr @g_timer_count, i64 1 acq_rel, align 8
   %cmpx = cmpxchg ptr %st_ptr, i64 3, i64 1 acq_rel acquire, align 8
   %woke = extractvalue { i64, i1 } %cmpx, 1
-  br i1 %woke, label %do_enq, label %next
+  br i1 %woke, label %collect_wake, label %next
 
-do_enq:
-  call void @sched_enqueue(ptr %p)
+collect_wake:
+  %wslot = getelementptr inbounds [32 x ptr], ptr %to_wake, i64 0, i64 %wcnt
+  store ptr %p, ptr %wslot, align 8
+  %wcnt_inc = add i64 %wcnt, 1
   br label %next
 
 remove_slot:
   store ptr null, ptr %slot, align 8
-  %old_c2 = atomicrmw sub ptr @g_timer_count, i64 1 monotonic, align 8
+  %old_c2 = atomicrmw sub ptr @g_timer_count, i64 1 acq_rel, align 8
   br label %next
 
 next:
+  %wcnt_next = phi i64 [ %wcnt_inc, %collect_wake ], [ %wcnt, %loop ], [ %wcnt, %cmp_time ], [ %wcnt, %wake_proc ], [ %wcnt, %remove_slot ]
   %i_next = add nuw i64 %i, 1
   %more = icmp ult i64 %i_next, 1024
   br i1 %more, label %loop, label %unlock
 
 unlock:
   call void @sched_spin_unlock(ptr @g_timer_lock)
-  br label %done
+  %any_woke = icmp ugt i64 %wcnt_next, 0
+  br i1 %any_woke, label %enq_loop, label %done
+
+enq_loop:
+  %wi = phi i64 [ 0, %unlock ], [ %wi_next, %enq_loop ]
+  %wp_slot = getelementptr inbounds [32 x ptr], ptr %to_wake, i64 0, i64 %wi
+  %wp = load ptr, ptr %wp_slot, align 8
+  call void @sched_enqueue(ptr %wp)
+  %wi_next = add nuw i64 %wi, 1
+  %wmore = icmp ult i64 %wi_next, %wcnt_next
+  br i1 %wmore, label %enq_loop, label %done
 
 done:
   ret void
@@ -882,17 +913,16 @@ do_yield:
 run_proc:
   %proc = phi ptr [ %p_local, %check_timers ], [ %p_stolen, %try_steal ]
   %pst_ptr = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 1
-  ; Skip if process was killed externally while sitting in run queue
-  %pre_st = load atomic i64, ptr %pst_ptr acquire, align 8
-  %pre_exited = icmp eq i64 %pre_st, 4
-  br i1 %pre_exited, label %loop_head, label %exec_proc
+  ; Atomically transition RUNNABLE (1) -> RUNNING (2); skip if killed externally (status == 4)!
+  %pre_cmpx = cmpxchg ptr %pst_ptr, i64 1, i64 2 acq_rel acquire, align 8
+  %got_run = extractvalue { i64, i1 } %pre_cmpx, 1
+  br i1 %got_run, label %exec_proc, label %loop_head
 
 exec_proc:
   store atomic i64 1, ptr %state_ptr release, align 8  ; 1 = RUNNING
   store ptr %proc, ptr %cur_ptr, align 8
 
-  ; Set process RUNNING with fresh 4000-reduction slice
-  store atomic i64 2, ptr %pst_ptr release, align 8    ; 2 = RUNNING
+  ; Fresh 4000-reduction slice
   %psched_ptr = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 25
   store ptr %sched, ptr %psched_ptr, align 8
   %fcalls_ptr = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 2
@@ -912,12 +942,6 @@ exec_proc:
 
   store ptr null, ptr %cur_ptr, align 8
 
-  ; If process was killed externally while running, do not re-enqueue or wait
-  %post_st = load atomic i64, ptr %pst_ptr acquire, align 8
-  %post_exited = icmp eq i64 %post_st, 4
-  br i1 %post_exited, label %loop_head, label %dispatch_rc
-
-dispatch_rc:
   ; Handle slice return code: 0=YIELD, 1=WAIT, 2=EXIT, 3=TRAP
   switch i64 %rc, label %handle_yield [
     i64 0, label %handle_yield
@@ -927,7 +951,12 @@ dispatch_rc:
   ]
 
 handle_yield:
-  store atomic i64 1, ptr %pst_ptr release, align 8    ; 1 = RUNNABLE
+  ; Atomically transition RUNNING (2) -> RUNNABLE (1); if killed (4), do NOT resurrect!
+  %y_cmpx = cmpxchg ptr %pst_ptr, i64 2, i64 1 acq_rel acquire, align 8
+  %y_ok = extractvalue { i64, i1 } %y_cmpx, 1
+  br i1 %y_ok, label %yield_push, label %loop_head
+
+yield_push:
   call void @sched_rq_push(ptr %sched, ptr %proc)
   br label %loop_head
 
@@ -942,13 +971,18 @@ handle_wait:
 
 wait_cancelled:
   call void @sched_spin_unlock(ptr %mlock_ptr)
-  store atomic i64 1, ptr %pst_ptr release, align 8
-  call void @sched_rq_push(ptr %sched, ptr %proc)
-  br label %loop_head
+  %wc_cmpx = cmpxchg ptr %pst_ptr, i64 2, i64 1 acq_rel acquire, align 8
+  %wc_ok = extractvalue { i64, i1 } %wc_cmpx, 1
+  br i1 %wc_ok, label %yield_push, label %loop_head
 
 go_wait:
-  store atomic i64 3, ptr %pst_ptr release, align 8    ; 3 = WAITING
+  ; Atomically transition RUNNING (2) -> WAITING (3); if killed (4), do NOT resurrect!
+  %w_cmpx = cmpxchg ptr %pst_ptr, i64 2, i64 3 acq_rel acquire, align 8
+  %w_ok = extractvalue { i64, i1 } %w_cmpx, 1
   call void @sched_spin_unlock(ptr %mlock_ptr)
+  br i1 %w_ok, label %chk_wait_timer, label %loop_head
+
+chk_wait_timer:
   %to_ptr = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 24
   %to_ns = load i64, ptr %to_ptr, align 8
   %has_to = icmp ne i64 %to_ns, 0

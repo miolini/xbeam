@@ -521,7 +521,7 @@ verify:
 
 check_alive:
   %st_ptr = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 1
-  %st = load atomic i64, ptr %st_ptr monotonic, align 8
+  %st = load atomic i64, ptr %st_ptr acquire, align 8
   %exited = icmp eq i64 %st, 4
   br i1 %exited, label %ret_null, label %ret_proc
 
@@ -1179,6 +1179,18 @@ enqueue_msg:
   %lock_ptr = getelementptr inbounds %struct.Process, ptr %dest, i64 0, i32 22
   call void @proc_spin_lock(ptr %lock_ptr)
 
+  ; Re-check dest->status inside mbuf_lock to avoid enqueueing onto an exited process
+  %st_ptr = getelementptr inbounds %struct.Process, ptr %dest, i64 0, i32 1
+  %st_cur = load atomic i64, ptr %st_ptr acquire, align 8
+  %dest_exited = icmp eq i64 %st_cur, 4
+  br i1 %dest_exited, label %drop_dead_msg, label %do_enqueue_msg
+
+drop_dead_msg:
+  call void @proc_spin_unlock(ptr %lock_ptr)
+  call void @numa_free_msg(i64 %dnode, ptr %msg)
+  br label %done
+
+do_enqueue_msg:
   %head_ptr = getelementptr inbounds %struct.Process, ptr %dest, i64 0, i32 19
   %tail_ptr = getelementptr inbounds %struct.Process, ptr %dest, i64 0, i32 20
   %save_ptr = getelementptr inbounds %struct.Process, ptr %dest, i64 0, i32 21
@@ -1213,7 +1225,6 @@ append_done:
   call void @proc_spin_unlock(ptr %lock_ptr)
 
   ; Wake destination if it was WAITING (status 3 -> 1)
-  %st_ptr = getelementptr inbounds %struct.Process, ptr %dest, i64 0, i32 1
   %cmpx = cmpxchg ptr %st_ptr, i64 3, i64 1 acq_rel acquire, align 8
   %woke = extractvalue { i64, i1 } %cmpx, 1
   br i1 %woke, label %do_wake, label %done
@@ -1281,15 +1292,32 @@ entry:
 
 define i64 @proc_register(i64 %name_atom, i64 %pid) #0 {
 entry:
+  ; Reject ATOM_UNDEFINED (267) and dead/invalid PIDs per Erlang register/2 semantics
+  %is_undef = icmp eq i64 %name_atom, 267
+  br i1 %is_undef, label %ret_fail, label %check_pid
+
+check_pid:
+  %p = call ptr @proc_lookup(i64 %pid)
+  %is_dead = icmp eq ptr %p, null
+  br i1 %is_dead, label %ret_fail, label %lock_reg
+
+ret_fail:
+  ret i64 0
+
+lock_reg:
   call void @proc_spin_lock(ptr @g_reg_lock)
   br label %check_dup_loop
 
 check_dup_loop:
-  %ci = phi i64 [ 0, %entry ], [ %ci_next, %check_dup_next ]
-  %free_slot = phi i64 [ -1, %entry ], [ %free_slot_next, %check_dup_next ]
+  %ci = phi i64 [ 0, %lock_reg ], [ %ci_next, %check_dup_next ]
+  %free_slot = phi i64 [ -1, %lock_reg ], [ %free_slot_next, %check_dup_next ]
   %ap = getelementptr inbounds [1024 x i64], ptr @g_reg_atoms, i64 0, i64 %ci
   %a = load i64, ptr %ap, align 8
-  %is_dup = icmp eq i64 %a, %name_atom
+  %pp = getelementptr inbounds [1024 x i64], ptr @g_reg_pids, i64 0, i64 %ci
+  %ep = load i64, ptr %pp, align 8
+  %is_dup_name = icmp eq i64 %a, %name_atom
+  %is_dup_pid = icmp eq i64 %ep, %pid
+  %is_dup = or i1 %is_dup_name, %is_dup_pid
   br i1 %is_dup, label %fail_unlock, label %check_empty
 
 check_empty:
@@ -1735,13 +1763,20 @@ entry:
 
 do_set:
   %fl_ptr = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 3
-  %old_fl = load atomic i64, ptr %fl_ptr acquire, align 8
-  %old_bit = and i64 %old_fl, 1
-  %cleared = and i64 %old_fl, -2
   %set_bit = icmp ne i64 %val, 0
-  %new_bit = zext i1 %set_bit to i64
-  %new_fl = or i64 %cleared, %new_bit
-  store atomic i64 %new_fl, ptr %fl_ptr release, align 8
+  br i1 %set_bit, label %set_one, label %set_zero
+
+set_one:
+  %old1 = atomicrmw or ptr %fl_ptr, i64 1 acq_rel, align 8
+  br label %ret_old
+
+set_zero:
+  %old0 = atomicrmw and ptr %fl_ptr, i64 -2 acq_rel, align 8
+  br label %ret_old
+
+ret_old:
+  %old_fl = phi i64 [ %old1, %set_one ], [ %old0, %set_zero ]
+  %old_bit = and i64 %old_fl, 1
   %was_true = icmp ne i64 %old_bit, 0
   %res = select i1 %was_true, i64 75, i64 11
   ret i64 %res
@@ -1908,6 +1943,12 @@ link_next:
   br label %link_loop
 
 drain_mailbox:
+  ; If process was RUNNING (2) on another core when killed externally, do NOT
+  ; free its mailbox messages or heap pages out from under the executing core!
+  %was_running = icmp eq i64 %old_st, 2
+  br i1 %was_running, label %done, label %do_drain_mailbox
+
+do_drain_mailbox:
   %mlock = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 22
   call void @proc_spin_lock(ptr %mlock)
   %mhead_ptr = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 19
@@ -1923,20 +1964,15 @@ drain_mailbox:
   br label %msg_free_loop
 
 msg_free_loop:
-  %cur_m = phi ptr [ %mhead, %drain_mailbox ], [ %next_m, %msg_free_body ]
+  %cur_m = phi ptr [ %mhead, %do_drain_mailbox ], [ %next_m, %msg_free_body ]
   %m_done = icmp eq ptr %cur_m, null
-  br i1 %m_done, label %check_safe_free, label %msg_free_body
+  br i1 %m_done, label %free_heaps, label %msg_free_body
 
 msg_free_body:
   %mn_ptr = getelementptr inbounds %struct.Message, ptr %cur_m, i64 0, i32 0
   %next_m = load ptr, ptr %mn_ptr, align 8
   call void @numa_free_msg(i64 %node_id, ptr %cur_m)
   br label %msg_free_loop
-
-check_safe_free:
-  ; Only free heap pages immediately if process was not RUNNING (2) on another core
-  %was_running = icmp eq i64 %old_st, 2
-  br i1 %was_running, label %done, label %free_heaps
 
 free_heaps:
   %heap_ptr = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 4
@@ -1962,13 +1998,19 @@ check_old_heap:
   %oheap_ptr = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 9
   %oheap = load ptr, ptr %oheap_ptr, align 8
   %has_oheap = icmp ne ptr %oheap, null
-  br i1 %has_oheap, label %do_free_oheap, label %done
+  %o_not_embedded = icmp ne ptr %oheap, %embedded_heap
+  %can_free_oheap = and i1 %has_oheap, %o_not_embedded
+  br i1 %can_free_oheap, label %do_free_oheap, label %done
 
 do_free_oheap:
   %ohend_ptr = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 11
   %ohend = load ptr, ptr %ohend_ptr, align 8
   %o_start = ptrtoint ptr %oheap to i64
   %o_end = ptrtoint ptr %ohend to i64
+  %o_valid = icmp ugt i64 %o_end, %o_start
+  br i1 %o_valid, label %do_free_oheap_pages, label %done
+
+do_free_oheap_pages:
   %o_bytes = sub i64 %o_end, %o_start
   %o_bytes_p = add i64 %o_bytes, 4095
   %o_pages = lshr i64 %o_bytes_p, 12

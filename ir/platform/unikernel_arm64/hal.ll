@@ -351,8 +351,10 @@ entry:
 
 define i64 @hal_write(ptr %buf, i64 %len) {
 entry:
+  %is_null = icmp eq ptr %buf, null
   %nonpos = icmp sle i64 %len, 0
-  br i1 %nonpos, label %zero, label %do_write
+  %skip = or i1 %is_null, %nonpos
+  br i1 %skip, label %zero, label %do_write
 
 zero:
   ret i64 0
@@ -459,12 +461,17 @@ fail:
 
 define ptr @hal_alloc_pages(i64 %num_pages, i64 %numa_node) {
 entry:
-  %bad = icmp sle i64 %num_pages, 0
+  %bad1 = icmp sle i64 %num_pages, 0
+  ; Cap at 1<<20 pages (4 GiB) to prevent shl overflow
+  %bad2 = icmp sgt i64 %num_pages, 1048576
+  %bad = or i1 %bad1, %bad2
   br i1 %bad, label %fail, label %try_node
 
 try_node:
   %bytes = shl i64 %num_pages, 12
-  %ncnt = load i64, ptr @g_numa_count, align 8
+  %ncnt_raw = load i64, ptr @g_numa_count, align 8
+  %ncnt_gt8 = icmp sgt i64 %ncnt_raw, 8
+  %ncnt = select i1 %ncnt_gt8, i64 8, i64 %ncnt_raw
   %neg = icmp slt i64 %numa_node, 0
   %oob = icmp sge i64 %numa_node, %ncnt
   %use0 = or i1 %neg, %oob
@@ -509,13 +516,28 @@ entry:
 
 define void @hal_icache_invalidate(ptr %addr, i64 %len) {
 entry:
+  %is_null = icmp eq ptr %addr, null
+  %bad_len = icmp sle i64 %len, 0
+  %skip1 = or i1 %is_null, %bad_len
+  br i1 %skip1, label %early_ret, label %check_wrap
+
+check_wrap:
   %start = ptrtoint ptr %addr to i64
   %end = add i64 %start, %len
+  %wrapped = icmp ule i64 %end, %start
+  %near_max = icmp ugt i64 %end, -64
+  %bad_range = or i1 %wrapped, %near_max
+  br i1 %bad_range, label %early_ret, label %do_inv
+
+early_ret:
+  ret void
+
+do_inv:
   %base = and i64 %start, -64
   br label %dc_loop
 
 dc_loop:
-  %dc_cur = phi i64 [ %base, %entry ], [ %dc_next, %dc_body ]
+  %dc_cur = phi i64 [ %base, %do_inv ], [ %dc_next, %dc_body ]
   %dc_more = icmp ult i64 %dc_cur, %end
   br i1 %dc_more, label %dc_body, label %dc_done
 
@@ -674,8 +696,22 @@ hang:
 define i64 @hal_load_beam_bundle(ptr %out_buf_ptr, ptr %out_len_ptr) {
 entry:
   %sz = load i64, ptr @xbeam_bundle_size, align 8
+  %has_bp = icmp ne ptr %out_buf_ptr, null
+  br i1 %has_bp, label %st_bp, label %chk_lp
+
+st_bp:
   store ptr @_xbeam_bundle_start, ptr %out_buf_ptr, align 8
+  br label %chk_lp
+
+chk_lp:
+  %has_lp = icmp ne ptr %out_len_ptr, null
+  br i1 %has_lp, label %st_lp, label %done
+
+st_lp:
   store i64 %sz, ptr %out_len_ptr, align 8
+  br label %done
+
+done:
   %has = icmp sgt i64 %sz, 0
   %rc = select i1 %has, i64 0, i64 -1
   ret i64 %rc
@@ -854,7 +890,12 @@ tok_begin:
   br label %name_scan
 
 name_scan:
-  %ni = phi i64 [ 0, %tok_begin ], [ %ni2, %name_scan ]
+  %ni = phi i64 [ 0, %tok_begin ], [ %ni2, %name_scan_cont ]
+  %cur_off = add i64 %pos4, %ni
+  %in_b = icmp ult i64 %cur_off, %end_struct
+  br i1 %in_b, label %name_scan_cont, label %walk_done
+
+name_scan_cont:
   %np = getelementptr i8, ptr %namep, i64 %ni
   %nc = load i8, ptr %np, align 1
   %ni2 = add i64 %ni, 1
@@ -940,6 +981,11 @@ chk_prop:
   br i1 %is_prop, label %tok_prop, label %chk_nop
 
 tok_prop:
+  %val_off = add i64 %pos4, 8
+  %hdr_ok = icmp ule i64 %val_off, %end_struct
+  br i1 %hdr_ok, label %tok_prop_hdr, label %walk_done
+
+tok_prop_hdr:
   %plenp = getelementptr i8, ptr %dtb, i64 %pos4
   %noffp = getelementptr i8, ptr %dtb, i64 %pos4
   %noffp2 = getelementptr i8, ptr %noffp, i64 4
@@ -947,8 +993,13 @@ tok_prop:
   %noff32 = call i32 @be32_load(ptr %noffp2)
   %plen = zext i32 %plen32 to i64
   %noff = zext i32 %noff32 to i64
-  %val_off = add i64 %pos4, 8
   %val_end_raw = add i64 %val_off, %plen
+  %val_ok1 = icmp ule i64 %val_end_raw, %end_struct
+  %val_ok2 = icmp uge i64 %val_end_raw, %val_off
+  %val_ok = and i1 %val_ok1, %val_ok2
+  br i1 %val_ok, label %tok_prop_body, label %walk_done
+
+tok_prop_body:
   %val_end_p = add i64 %val_end_raw, 3
   %after_prop = and i64 %val_end_p, -4
 
@@ -1013,7 +1064,7 @@ chk_nop:
   br i1 %is_nop, label %walk_cont, label %walk_done
 
 walk_cont:
-  %pos_next = phi i64 [ %after_name, %name_done ], [ %pos4, %reset_node ], [ %after_prop, %tok_prop ], [ %after_prop, %reg_16 ], [ %after_prop, %reg_4 ], [ %after_prop, %reg_8 ], [ %after_prop, %reg_chk8 ], [ %after_prop, %chk_numa_prop ], [ %after_prop, %read_numa ], [ %pos4, %chk_nop ]
+  %pos_next = phi i64 [ %after_name, %name_done ], [ %pos4, %reset_node ], [ %after_prop, %tok_prop_body ], [ %after_prop, %reg_16 ], [ %after_prop, %reg_4 ], [ %after_prop, %reg_8 ], [ %after_prop, %reg_chk8 ], [ %after_prop, %chk_numa_prop ], [ %after_prop, %read_numa ], [ %pos4, %chk_nop ]
   br label %walk
 
 walk_done:
@@ -1023,7 +1074,9 @@ walk_done:
   store i64 %final_cpus, ptr @g_cpu_count, align 8
 
   %mn_final = load i64, ptr %max_numa_p, align 8
-  %final_numa = add i64 %mn_final, 1
+  %fn_raw = add i64 %mn_final, 1
+  %fn_gt8 = icmp sgt i64 %fn_raw, 8
+  %final_numa = select i1 %fn_gt8, i64 8, i64 %fn_raw
   store i64 %final_numa, ptr @g_numa_count, align 8
   br label %clamp_mem0
 

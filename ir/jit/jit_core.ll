@@ -132,6 +132,7 @@ declare i64  @beam_exec_slice(ptr)
 declare i64  @beam_interp_fallback(ptr)
 declare i64  @bif_dispatch(ptr, i64, i64, i64)
 declare i64  @term_compare(i64, i64)
+declare i64  @term_eq_exact(i64, i64)
 declare i64  @proc_send(i64, i64)
 
 declare i64  @jit_arm64_compile_module(ptr)
@@ -418,7 +419,9 @@ entry:
 alloc_code:
   %code_base = call ptr @hal_alloc_jit_pages(i64 %code_pages)
   %code_null = icmp eq ptr %code_base, null
-  br i1 %code_null, label %fail, label %alloc_labels
+  %code_mfail = icmp eq ptr %code_base, inttoptr (i64 -1 to ptr)
+  %code_bad = or i1 %code_null, %code_mfail
+  br i1 %code_bad, label %fail, label %alloc_labels
 
 alloc_labels:
   %lbl_bytes = mul i64 %num_labels, 8
@@ -503,6 +506,22 @@ entry:
   ret i64 %cur
 }
 
+define void @jit_buf_mark_overflow(ptr %jb) {
+entry:
+  %f9 = getelementptr %struct.JitBuffer, ptr %jb, i64 0, i32 9
+  store i64 2, ptr %f9, align 8
+  ret void
+}
+
+define i64 @jit_buf_overflowed(ptr %jb) {
+entry:
+  %f9 = getelementptr %struct.JitBuffer, ptr %jb, i64 0, i32 9
+  %v = load i64, ptr %f9, align 8
+  %ovf = icmp eq i64 %v, 2
+  %res = zext i1 %ovf to i64
+  ret i64 %res
+}
+
 define void @jit_buf_emit_u8(ptr %jb, i8 %val) {
 entry:
   %f1 = getelementptr %struct.JitBuffer, ptr %jb, i64 0, i32 1
@@ -511,7 +530,7 @@ entry:
   %cur = load i64, ptr %f2, align 8
   %next = add i64 %cur, 1
   %ok = icmp ule i64 %next, %cap
-  br i1 %ok, label %do_write, label %done
+  br i1 %ok, label %do_write, label %overflow
 
 do_write:
   %f0 = getelementptr %struct.JitBuffer, ptr %jb, i64 0, i32 0
@@ -519,9 +538,10 @@ do_write:
   %dst = getelementptr i8, ptr %base, i64 %cur
   store i8 %val, ptr %dst, align 1
   store i64 %next, ptr %f2, align 8
-  br label %done
+  ret void
 
-done:
+overflow:
+  call void @jit_buf_mark_overflow(ptr %jb)
   ret void
 }
 
@@ -543,7 +563,7 @@ entry:
   %cur = load i64, ptr %f2, align 8
   %next = add i64 %cur, 4
   %ok = icmp ule i64 %next, %cap
-  br i1 %ok, label %do_write, label %done
+  br i1 %ok, label %do_write, label %overflow
 
 do_write:
   %f0 = getelementptr %struct.JitBuffer, ptr %jb, i64 0, i32 0
@@ -551,9 +571,10 @@ do_write:
   %dst = getelementptr i8, ptr %base, i64 %cur
   store i32 %val, ptr %dst, align 1
   store i64 %next, ptr %f2, align 8
-  br label %done
+  ret void
 
-done:
+overflow:
+  call void @jit_buf_mark_overflow(ptr %jb)
   ret void
 }
 
@@ -565,7 +586,7 @@ entry:
   %cur = load i64, ptr %f2, align 8
   %next = add i64 %cur, 8
   %ok = icmp ule i64 %next, %cap
-  br i1 %ok, label %do_write, label %done
+  br i1 %ok, label %do_write, label %overflow
 
 do_write:
   %f0 = getelementptr %struct.JitBuffer, ptr %jb, i64 0, i32 0
@@ -573,9 +594,10 @@ do_write:
   %dst = getelementptr i8, ptr %base, i64 %cur
   store i64 %val, ptr %dst, align 1
   store i64 %next, ptr %f2, align 8
-  br label %done
+  ret void
 
-done:
+overflow:
+  call void @jit_buf_mark_overflow(ptr %jb)
   ret void
 }
 
@@ -606,7 +628,7 @@ entry:
   %f8 = getelementptr %struct.JitBuffer, ptr %jb, i64 0, i32 8
   %cap = load i64, ptr %f8, align 8
   %ok = icmp ult i64 %n, %cap
-  br i1 %ok, label %do_add, label %done
+  br i1 %ok, label %do_add, label %overflow
 
 do_add:
   %f6 = getelementptr %struct.JitBuffer, ptr %jb, i64 0, i32 6
@@ -620,9 +642,10 @@ do_add:
   store i64 %kind, ptr %r2, align 8
   %n1 = add i64 %n, 1
   store i64 %n1, ptr %f7, align 8
-  br label %done
+  ret void
 
-done:
+overflow:
+  call void @jit_buf_mark_overflow(ptr %jb)
   ret void
 }
 
@@ -735,6 +758,13 @@ sign_ext:
   %shift_bits = mul i64 %rem_bytes, 8
   %shl_v = shl i64 %acc, %shift_bits
   %sext_v = ashr i64 %shl_v, %shift_bits
+  ; Verify 60-bit signed small-int range: (sext_v << 4) >> 4 == sext_v
+  %chk_shl = shl i64 %sext_v, 4
+  %chk_sar = ashr i64 %chk_shl, 4
+  %fits_small = icmp eq i64 %chk_sar, %sext_v
+  br i1 %fits_small, label %store_sext, label %err
+
+store_sext:
   store i64 %sext_v, ptr %out_val, align 8
   ret i64 0
 
@@ -743,9 +773,10 @@ store_res:
   ret i64 0
 
 skip_bignum:
+  ; Inline bignum literal (> 8 bytes) cannot be represented as 60-bit small int -> abort JIT
   store i64 %end_pos, ptr %pos_ptr, align 8
   store i64 0, ptr %out_val, align 8
-  ret i64 0
+  ret i64 -1
 
 err:
   ret i64 -1
@@ -902,6 +933,10 @@ z_typed_ok:
   ret i64 0
 
 err:
+  %ep0 = getelementptr %struct.BeamOp, ptr %out_op, i64 0, i32 0
+  store i64 -1, ptr %ep0, align 8
+  %ep1 = getelementptr %struct.BeamOp, ptr %out_op, i64 0, i32 1
+  store i64 0, ptr %ep1, align 8
   ret i64 -1
 }
 
@@ -1130,6 +1165,13 @@ entry:
 define i64 @jit_helper_term_cmp(i64 %a, i64 %b) {
 entry:
   %rc = call i64 @term_compare(i64 %a, i64 %b)
+  ret i64 %rc
+}
+
+; Slow-path exact structural equality (=:= / =/=; returns 1 if exact-equal, 0 otherwise)
+define i64 @jit_helper_term_eq_exact(i64 %a, i64 %b) {
+entry:
+  %rc = call i64 @term_eq_exact(i64 %a, i64 %b)
   ret i64 %rc
 }
 

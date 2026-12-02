@@ -51,6 +51,8 @@ declare void @jit_buf_emit_u32(ptr, i32)
 declare void @jit_buf_emit_u64(ptr, i64)
 declare void @jit_buf_set_label(ptr, i64)
 declare void @jit_buf_add_reloc(ptr, i64, i64, i64)
+declare void @jit_buf_mark_overflow(ptr)
+declare i64  @jit_buf_overflowed(ptr)
 declare void @jit_record_compiled_func()
 declare i64  @jit_decode_operand(ptr, i64, ptr, ptr)
 declare i64  @jit_classify_bif2(ptr, i64)
@@ -63,6 +65,7 @@ declare i64  @jit_helper_gc_check(ptr, i64, i64)
 declare i64  @jit_helper_alloc_cons(ptr, i64, i64)
 declare ptr  @jit_helper_alloc_tuple_raw(ptr, i64)
 declare i64  @jit_helper_term_cmp(i64, i64)
+declare i64  @jit_helper_term_eq_exact(i64, i64)
 declare i64  @jit_helper_send(ptr)
 declare i64  @jit_helper_interp_fallback(ptr, ptr, ptr)
 
@@ -540,13 +543,17 @@ entry:
   %v_ptr = getelementptr %struct.BeamOp, ptr %op, i64 0, i32 1
   %tag = load i64, ptr %t_ptr, align 8
   %val = load i64, ptr %v_ptr, align 8
-  switch i64 %tag, label %load_nil [
+  switch i64 %tag, label %bad_op [
     i64 1, label %load_int
     i64 2, label %load_atom
     i64 3, label %load_x
     i64 4, label %load_y
     i64 8, label %load_lit
   ]
+
+bad_op:
+  call void @jit_buf_mark_overflow(ptr %jb)
+  ret void
 
 load_int:
   %sh = shl i64 %val, 4
@@ -1308,12 +1315,12 @@ op_is_eq_exact:
   call void @x64_emit_cmp_reg(ptr %jb, i32 0, i32 1)
   call void @x64_emit_jcc_label(ptr %jb, i32 4, i64 %ee_fail)
   call void @x64_emit_sync_out(ptr %jb)
-  %ee_cmp_i = ptrtoint ptr @jit_helper_term_cmp to i64
-  call void @x64_emit_mov_imm64(ptr %jb, i32 11, i64 %ee_cmp_i)
+  %ee_eq_i = ptrtoint ptr @jit_helper_term_eq_exact to i64
+  call void @x64_emit_mov_imm64(ptr %jb, i32 11, i64 %ee_eq_i)
   call void @x64_emit_call_reg(ptr %jb, i32 11)
   call void @x64_emit_sync_in(ptr %jb)
   call void @x64_emit_test_reg(ptr %jb, i32 0, i32 0)
-  call void @x64_emit_jcc_label(ptr %jb, i32 5, i64 %ee_fail)
+  call void @x64_emit_jcc_label(ptr %jb, i32 4, i64 %ee_fail) ; jz -> not exact equal -> fail
   call void @x64_patch_rel32_here(ptr %jb, i64 %ee_ok)
   br label %decode_loop
 
@@ -1328,6 +1335,24 @@ op_is_ne_exact:
   call void @x64_emit_load_op(ptr %jb, ptr %mod, ptr %op2, i32 6)
   call void @x64_emit_cmp_reg(ptr %jb, i32 7, i32 6)
   call void @x64_emit_jcc_label(ptr %jb, i32 4, i64 %nee_fail)
+  call void @x64_emit_mov_imm64(ptr %jb, i32 1, i64 3)
+  call void @x64_emit_mov_reg(ptr %jb, i32 0, i32 7)
+  call void @x64_emit_and_reg(ptr %jb, i32 0, i32 1)
+  call void @x64_emit_cmp_reg(ptr %jb, i32 0, i32 1)
+  %nee_ok1 = call i64 @x64_emit_jcc_placeholder(ptr %jb, i32 4)
+  call void @x64_emit_mov_reg(ptr %jb, i32 0, i32 6)
+  call void @x64_emit_and_reg(ptr %jb, i32 0, i32 1)
+  call void @x64_emit_cmp_reg(ptr %jb, i32 0, i32 1)
+  %nee_ok2 = call i64 @x64_emit_jcc_placeholder(ptr %jb, i32 4)
+  call void @x64_emit_sync_out(ptr %jb)
+  %nee_eq_i = ptrtoint ptr @jit_helper_term_eq_exact to i64
+  call void @x64_emit_mov_imm64(ptr %jb, i32 11, i64 %nee_eq_i)
+  call void @x64_emit_call_reg(ptr %jb, i32 11)
+  call void @x64_emit_sync_in(ptr %jb)
+  call void @x64_emit_test_reg(ptr %jb, i32 0, i32 0)
+  call void @x64_emit_jcc_label(ptr %jb, i32 5, i64 %nee_fail) ; jnz -> exact equal -> fail
+  call void @x64_patch_rel32_here(ptr %jb, i64 %nee_ok1)
+  call void @x64_patch_rel32_here(ptr %jb, i64 %nee_ok2)
   br label %decode_loop
 
 ; --- 45: is_integer Fail Src ---
@@ -1337,10 +1362,26 @@ op_is_integer:
   %ii_fail_p = getelementptr %struct.BeamOp, ptr %op0, i64 0, i32 1
   %ii_fail = load i64, ptr %ii_fail_p, align 8
   call void @x64_emit_load_op(ptr %jb, ptr %mod, ptr %op1, i32 0)
+  call void @x64_emit_mov_reg(ptr %jb, i32 2, i32 0)
   call void @x64_emit_mov_imm64(ptr %jb, i32 1, i64 15)
+  call void @x64_emit_and_reg(ptr %jb, i32 2, i32 1)
+  call void @x64_emit_cmp_reg(ptr %jb, i32 2, i32 1)
+  %ii_ok = call i64 @x64_emit_jcc_placeholder(ptr %jb, i32 4)
+  ; Slow path: boxed bignum (v & 3) == 2 && (header & 0x3B) == 0x08
+  call void @x64_emit_mov_reg(ptr %jb, i32 2, i32 0)
+  call void @x64_emit_mov_imm64(ptr %jb, i32 1, i64 3)
+  call void @x64_emit_and_reg(ptr %jb, i32 2, i32 1)
+  call void @x64_emit_mov_imm64(ptr %jb, i32 1, i64 2)
+  call void @x64_emit_cmp_reg(ptr %jb, i32 2, i32 1)
+  call void @x64_emit_jcc_label(ptr %jb, i32 5, i64 %ii_fail)
+  call void @x64_emit_sub_imm32(ptr %jb, i32 0, i32 2)
+  call void @x64_emit_load(ptr %jb, i32 0, i32 0, i32 0)
+  call void @x64_emit_mov_imm64(ptr %jb, i32 1, i64 59) ; 0x3B
   call void @x64_emit_and_reg(ptr %jb, i32 0, i32 1)
+  call void @x64_emit_mov_imm64(ptr %jb, i32 1, i64 8)  ; 0x08
   call void @x64_emit_cmp_reg(ptr %jb, i32 0, i32 1)
   call void @x64_emit_jcc_label(ptr %jb, i32 5, i64 %ii_fail)
+  call void @x64_patch_rel32_here(ptr %jb, i64 %ii_ok)
   br label %decode_loop
 
 ; --- 48: is_atom Fail Src ---
@@ -1859,7 +1900,9 @@ unsupported_op:
 ; =============================================================================
 finish_compile:
   %had_unsup = load i64, ptr %has_unsupported, align 8
-  %is_unsup = icmp ne i64 %had_unsup, 0
+  %had_ovf = call i64 @jit_buf_overflowed(ptr %jb)
+  %bad_comp = or i64 %had_unsup, %had_ovf
+  %is_unsup = icmp ne i64 %bad_comp, 0
   br i1 %is_unsup, label %abort_jit, label %patch_relocs
 
 abort_jit:

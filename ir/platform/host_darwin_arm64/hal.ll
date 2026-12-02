@@ -35,6 +35,7 @@ declare i32  @poll(ptr, i32, i32)
 declare ptr  @opendir(ptr)
 declare ptr  @readdir(ptr)
 declare i32  @closedir(ptr)
+declare ptr  @__error()
 
 ; ----------------------------------------------------------------------------
 ; External xbeam VM declarations (from docs/ABI.md)
@@ -73,7 +74,10 @@ declare i64  @xbeam_boot(ptr, i64, i64, i64, i64)
 
 define ptr @hal_alloc_pages(i64 %num_pages, i64 %numa_node) {
 entry:
-  %valid = icmp sgt i64 %num_pages, 0
+  %gt0 = icmp sgt i64 %num_pages, 0
+  ; Cap at 1<<30 pages (4 TiB) to prevent shl overflow
+  %le_max = icmp sle i64 %num_pages, 1073741824
+  %valid = and i1 %gt0, %le_max
   br i1 %valid, label %do_mmap, label %fail
 
 do_mmap:
@@ -95,7 +99,9 @@ define void @hal_free_pages(ptr %addr, i64 %num_pages) {
 entry:
   %is_null = icmp eq ptr %addr, null
   %bad_n = icmp sle i64 %num_pages, 0
-  %skip = or i1 %is_null, %bad_n
+  %too_big = icmp sgt i64 %num_pages, 1073741824
+  %skip1 = or i1 %is_null, %bad_n
+  %skip = or i1 %skip1, %too_big
   br i1 %skip, label %done, label %do_unmap
 
 do_unmap:
@@ -109,7 +115,9 @@ done:
 
 define ptr @hal_alloc_jit_pages(i64 %num_pages) {
 entry:
-  %valid = icmp sgt i64 %num_pages, 0
+  %gt0 = icmp sgt i64 %num_pages, 0
+  %le_max = icmp sle i64 %num_pages, 1073741824
+  %valid = and i1 %gt0, %le_max
   br i1 %valid, label %do_mmap, label %fail
 
 do_mmap:
@@ -136,7 +144,16 @@ entry:
 
 define void @hal_icache_invalidate(ptr %addr, i64 %len) {
 entry:
+  %is_null = icmp eq ptr %addr, null
+  %bad_len = icmp sle i64 %len, 0
+  %skip = or i1 %is_null, %bad_len
+  br i1 %skip, label %done, label %do_inv
+
+do_inv:
   call void @sys_icache_invalidate(ptr %addr, i64 %len)
+  br label %done
+
+done:
   ret void
 }
 
@@ -154,6 +171,15 @@ entry:
 
 define i64 @hal_write(ptr %buf, i64 %len) {
 entry:
+  %is_null = icmp eq ptr %buf, null
+  %nonpos = icmp sle i64 %len, 0
+  %skip = or i1 %is_null, %nonpos
+  br i1 %skip, label %ret0, label %do_w
+
+ret0:
+  ret i64 0
+
+do_w:
   %n = call i64 @write(i32 1, ptr %buf, i64 %len)
   ret i64 %n
 }
@@ -171,7 +197,7 @@ entry:
 
 define i64 @hal_cpu_count() {
 entry:
-  %cached = load i64, ptr @g_cpu_count, align 8
+  %cached = load atomic i64, ptr @g_cpu_count acquire, align 8
   %has = icmp sgt i64 %cached, 0
   br i1 %has, label %ret_cached, label %detect
 
@@ -182,7 +208,7 @@ detect:
   %c1 = select i1 %lt1, i64 1, i64 %n
   %gt64 = icmp sgt i64 %c1, 64
   %clamped = select i1 %gt64, i64 64, i64 %c1
-  store i64 %clamped, ptr @g_cpu_count, align 8
+  store atomic i64 %clamped, ptr @g_cpu_count release, align 8
   ret i64 %clamped
 
 ret_cached:
@@ -257,8 +283,22 @@ define i64 @hal_load_beam_bundle(ptr %out_buf_ptr, ptr %out_len_ptr) {
 entry:
   %buf = load ptr, ptr @g_bundle_buf, align 8
   %len = load i64, ptr @g_bundle_len, align 8
+  %has_bp = icmp ne ptr %out_buf_ptr, null
+  br i1 %has_bp, label %st_bp, label %chk_lp
+
+st_bp:
   store ptr %buf, ptr %out_buf_ptr, align 8
+  br label %chk_lp
+
+chk_lp:
+  %has_lp = icmp ne ptr %out_len_ptr, null
+  br i1 %has_lp, label %st_lp, label %done
+
+st_lp:
   store i64 %len, ptr %out_len_ptr, align 8
+  br label %done
+
+done:
   %ok = icmp ne ptr %buf, null
   %rc = select i1 %ok, i64 0, i64 -1
   ret i64 %rc
@@ -317,44 +357,98 @@ fail_ret:
   ret i32 -1
 }
 
+define internal i1 @host_is_eintr() {
+entry:
+  %ep = call ptr @__error()
+  %ev = load i32, ptr %ep, align 4
+  %is4 = icmp eq i32 %ev, 4 ; EINTR = 4 on Darwin
+  ret i1 %is4
+}
+
 define i32 @hal_tcp_accept(i32 %listen_fd) {
 entry:
+  %bad = icmp slt i32 %listen_fd, 0
+  br i1 %bad, label %ret_err, label %retry
+
+retry:
   %cfd = call i32 @accept(i32 %listen_fd, ptr null, ptr null)
   %ok = icmp sge i32 %cfd, 0
-  br i1 %ok, label %set_nosigpipe, label %ret_fd
+  br i1 %ok, label %set_nosigpipe, label %chk_eintr
+
+chk_eintr:
+  %eintr = call i1 @host_is_eintr()
+  br i1 %eintr, label %retry, label %ret_err
 
 set_nosigpipe:
   ; Prevent SIGPIPE when client disconnects mid-send: SO_NOSIGPIPE = 0x1022 (4130)
   %one = alloca i32, align 4
   store i32 1, ptr %one, align 4
   %sr = call i32 @setsockopt(i32 %cfd, i32 65535, i32 4130, ptr %one, i32 4)
-  br label %ret_fd
-
-ret_fd:
   ret i32 %cfd
+
+ret_err:
+  ret i32 -1
 }
 
 define i64 @hal_tcp_recv(i32 %fd, ptr %buf, i64 %len) {
 entry:
+  %bad_fd = icmp slt i32 %fd, 0
+  %bad_buf = icmp eq ptr %buf, null
+  %bad_len = icmp sle i64 %len, 0
+  %b1 = or i1 %bad_fd, %bad_buf
+  %bad = or i1 %b1, %bad_len
+  br i1 %bad, label %ret_err, label %retry
+
+retry:
   %n = call i64 @recv(i32 %fd, ptr %buf, i64 %len, i32 0)
+  %is_err = icmp slt i64 %n, 0
+  br i1 %is_err, label %chk_eintr, label %done
+
+chk_eintr:
+  %eintr = call i1 @host_is_eintr()
+  br i1 %eintr, label %retry, label %ret_err
+
+done:
   ret i64 %n
+
+ret_err:
+  ret i64 -1
 }
 
 define i64 @hal_tcp_send(i32 %fd, ptr %buf, i64 %len) {
 entry:
+  %bad_fd = icmp slt i32 %fd, 0
+  br i1 %bad_fd, label %fail, label %chk_len
+
+chk_len:
   %nonpos = icmp sle i64 %len, 0
-  br i1 %nonpos, label %ret_zero, label %loop
+  br i1 %nonpos, label %ret_zero, label %chk_buf
+
+chk_buf:
+  %is_null = icmp eq ptr %buf, null
+  br i1 %is_null, label %fail, label %loop
 
 ret_zero:
   ret i64 0
 
 loop:
-  %sent = phi i64 [ 0, %entry ], [ %sent2, %cont ]
+  %sent = phi i64 [ 0, %chk_buf ], [ %sent2, %cont ], [ %sent, %eintr_retry ]
   %rem = sub i64 %len, %sent
   %p = getelementptr i8, ptr %buf, i64 %sent
   %n = call i64 @send(i32 %fd, ptr %p, i64 %rem, i32 0)
-  %err = icmp sle i64 %n, 0
-  br i1 %err, label %fail, label %cont
+  %err = icmp slt i64 %n, 0
+  br i1 %err, label %chk_eintr, label %chk_zero
+
+chk_eintr:
+  %eintr = call i1 @host_is_eintr()
+  br i1 %eintr, label %eintr_retry, label %fail
+
+eintr_retry:
+  br label %loop
+
+chk_zero:
+  %is0 = icmp eq i64 %n, 0
+  br i1 %is0, label %fail, label %cont
 
 cont:
   %sent2 = add i64 %sent, %n
@@ -395,6 +489,9 @@ do_poll:
   store i16 1, ptr %ev_p, align 2 ; POLLIN = 0x0001
   %rev_p = getelementptr i8, ptr %pfd, i64 6
   store i16 0, ptr %rev_p, align 2
+  br label %retry
+
+retry:
   %rc = call i32 @poll(ptr %pfd, i32 1, i32 %timeout_ms)
   %pos = icmp sgt i32 %rc, 0
   br i1 %pos, label %ready, label %chk_zero
@@ -404,7 +501,11 @@ ready:
 
 chk_zero:
   %is0 = icmp eq i32 %rc, 0
-  br i1 %is0, label %timeout, label %err
+  br i1 %is0, label %timeout, label %chk_eintr
+
+chk_eintr:
+  %eintr = call i1 @host_is_eintr()
+  br i1 %eintr, label %retry, label %err
 
 timeout:
   ret i32 0
@@ -498,9 +599,11 @@ entry:
   br i1 %bad_fd, label %fail, label %opened
 
 opened:
-  ; SEEK_END = 2, SEEK_SET = 0
+  ; SEEK_END = 2, SEEK_SET = 0; cap file size at 256 MB to prevent overflow
   %sz = call i64 @lseek(i32 %fd, i64 0, i32 2)
-  %bad_sz = icmp sle i64 %sz, 0
+  %bad_sz1 = icmp sle i64 %sz, 0
+  %bad_sz2 = icmp sgt i64 %sz, 268435456
+  %bad_sz = or i1 %bad_sz1, %bad_sz2
   br i1 %bad_sz, label %close_fail, label %seek0
 
 seek0:
@@ -512,11 +615,26 @@ seek0:
   br i1 %is_null, label %close_fail, label %read_loop
 
 read_loop:
-  %off = phi i64 [ 0, %seek0 ], [ %off2, %read_more ]
+  %off = phi i64 [ 0, %seek0 ], [ %off2, %read_more ], [ %off, %read_eintr ]
   %rem = sub i64 %sz, %off
   %dst = getelementptr i8, ptr %buf, i64 %off
   %n = call i64 @read(i32 %fd, ptr %dst, i64 %rem)
-  %eof = icmp sle i64 %n, 0
+  %is_err = icmp slt i64 %n, 0
+  br i1 %is_err, label %read_chk_eintr, label %read_chk_eof
+
+read_chk_eintr:
+  %reintr = call i1 @host_is_eintr()
+  br i1 %reintr, label %read_eintr, label %read_free_fail
+
+read_eintr:
+  br label %read_loop
+
+read_free_fail:
+  call void @hal_free_pages(ptr %buf, i64 %pages)
+  br label %close_fail
+
+read_chk_eof:
+  %eof = icmp eq i64 %n, 0
   br i1 %eof, label %read_done, label %read_more
 
 read_more:
@@ -525,7 +643,7 @@ read_more:
   br i1 %more, label %read_loop, label %read_done
 
 read_done:
-  %final_len = phi i64 [ %off, %read_loop ], [ %off2, %read_more ]
+  %final_len = phi i64 [ %off, %read_chk_eof ], [ %off2, %read_more ]
   %crc = call i32 @close(i32 %fd)
   store i64 %final_len, ptr %out_len, align 8
   ret ptr %buf
@@ -648,14 +766,18 @@ init_out:
 
 chk_args:
   %bad_name = icmp eq ptr %mod_name, null
-  %bad_len = icmp sle i64 %mod_len, 0
-  %bad = or i1 %bad_name, %bad_len
+  %bad_len1 = icmp sle i64 %mod_len, 0
+  %bad_len2 = icmp sgt i64 %mod_len, 512
+  %b1 = or i1 %bad_name, %bad_len1
+  %bad = or i1 %b1, %bad_len2
   br i1 %bad, label %not_found, label %start_search
 
 start_search:
   %path_buf = alloca [1024 x i8], align 1
   %tmp_len = alloca i64, align 8
-  %ndirs = load i64, ptr @g_pa_dir_count, align 8
+  %ndirs_raw = load i64, ptr @g_pa_dir_count, align 8
+  %ndirs_gt = icmp sgt i64 %ndirs_raw, 32
+  %ndirs = select i1 %ndirs_gt, i64 32, i64 %ndirs_raw
   br label %dir_loop
 
 dir_loop:
@@ -667,10 +789,8 @@ try_dir:
   %dirp = getelementptr [32 x ptr], ptr @g_pa_dirs, i64 0, i64 %di
   %dir = load ptr, ptr %dirp, align 8
   %dlen = call i64 @host_strlen(ptr %dir)
-  ; Need dlen + 1 ('/') + mod_len + 5 (".beam") + 1 ('\0') <= 1024
-  %s1 = add i64 %dlen, %mod_len
-  %need = add i64 %s1, 7
-  %fits = icmp ule i64 %need, 1024
+  ; dlen <= 500 and mod_len <= 512 guarantees dlen + 1 + mod_len + 5 + 1 <= 1019 < 1024 (no overflow)
+  %fits = icmp ule i64 %dlen, 500
   br i1 %fits, label %build_and_open, label %dir_next
 
 build_and_open:

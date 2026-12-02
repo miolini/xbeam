@@ -74,6 +74,9 @@ declare i64  @xbeam_memcmp(ptr, ptr, i64)
 @.p_put     = private unnamed_addr constant [3 x i8]  c"put"
 @.p_get     = private unnamed_addr constant [3 x i8]  c"get"
 @.p_erase   = private unnamed_addr constant [5 x i8]  c"erase"
+@.p_info    = private unnamed_addr constant [4 x i8]  c"info"
+@.p_count   = private unnamed_addr constant [5 x i8]  c"count"
+@.p_memory  = private unnamed_addr constant [6 x i8]  c"memory"
 
 define internal i1 @ets_streq(ptr %p, i64 %len, ptr %cp, i64 %clen) {
 entry:
@@ -618,7 +621,14 @@ b_del_go:
   %dl_is1 = icmp eq i64 %arity, 1
   br i1 %dl_is1, label %b_del_tab, label %b_del_key
 b_del_tab:
+  call void @spin_lock(ptr @g_ets_lock)
+  %dt_lk = getelementptr %struct.EtsTable, ptr %dl_tab, i32 0, i32 5
+  call void @spin_lock(ptr %dt_lk)
+  %dt_cnp = getelementptr %struct.EtsTable, ptr %dl_tab, i32 0, i32 6
+  store i64 0, ptr %dt_cnp, align 8
   store i64 0, ptr %dl_tab, align 8
+  call void @spin_unlock(ptr %dt_lk)
+  call void @spin_unlock(ptr @g_ets_lock)
   ret i64 75
 b_del_key:
   %dl_lk = getelementptr %struct.EtsTable, ptr %dl_tab, i32 0, i32 5
@@ -665,8 +675,11 @@ b_delall:
   %da_nn = icmp ne ptr %da_tab, null
   br i1 %da_nn, label %b_da_go, label %badarg
 b_da_go:
+  %da_lk = getelementptr %struct.EtsTable, ptr %da_tab, i32 0, i32 5
+  call void @spin_lock(ptr %da_lk)
   %da_cn_p = getelementptr %struct.EtsTable, ptr %da_tab, i32 0, i32 6
   store i64 0, ptr %da_cn_p, align 8
+  call void @spin_unlock(ptr %da_lk)
   ret i64 75
 
 ; --- ets:member(Tab, Key) ---
@@ -759,18 +772,37 @@ uc_op_int:
   %uc_inc_i = ashr i64 %a2, 4
   br label %uc_lock
 uc_op_tup:
+  %uc_tpt = and i64 %a2, 3
+  %uc_tisb = icmp eq i64 %uc_tpt, 2
+  br i1 %uc_tisb, label %uc_op_tup2, label %badarg
+uc_op_tup2:
   %uc_ta = and i64 %a2, -4
   %uc_tp = inttoptr i64 %uc_ta to ptr
+  %uc_th = load i64, ptr %uc_tp, align 8
+  %uc_tsub = and i64 %uc_th, 63
+  %uc_tar  = lshr i64 %uc_th, 6
+  %uc_tist = icmp eq i64 %uc_tsub, 0
+  %uc_tge2 = icmp sge i64 %uc_tar, 2
+  %uc_tok  = and i1 %uc_tist, %uc_tge2
+  br i1 %uc_tok, label %uc_op_tup3, label %badarg
+uc_op_tup3:
   %uc_p1p = getelementptr i64, ptr %uc_tp, i64 1
   %uc_p2p = getelementptr i64, ptr %uc_tp, i64 2
   %uc_p1 = load i64, ptr %uc_p1p, align 8
   %uc_p2 = load i64, ptr %uc_p2p, align 8
+  %uc_p1m = and i64 %uc_p1, 15
+  %uc_p2m = and i64 %uc_p2, 15
+  %uc_p1s = icmp eq i64 %uc_p1m, 15
+  %uc_p2s = icmp eq i64 %uc_p2m, 15
+  %uc_pok = and i1 %uc_p1s, %uc_p2s
+  br i1 %uc_pok, label %uc_op_tup4, label %badarg
+uc_op_tup4:
   %uc_pos_t = ashr i64 %uc_p1, 4
   %uc_inc_t = ashr i64 %uc_p2, 4
   br label %uc_lock
 uc_lock:
-  %uc_pos = phi i64 [ %uc_pos_i, %uc_op_int ], [ %uc_pos_t, %uc_op_tup ]
-  %uc_inc = phi i64 [ %uc_inc_i, %uc_op_int ], [ %uc_inc_t, %uc_op_tup ]
+  %uc_pos = phi i64 [ %uc_pos_i, %uc_op_int ], [ %uc_pos_t, %uc_op_tup4 ]
+  %uc_inc = phi i64 [ %uc_inc_i, %uc_op_int ], [ %uc_inc_t, %uc_op_tup4 ]
   %uc_lk = getelementptr %struct.EtsTable, ptr %uc_tab, i32 0, i32 5
   call void @spin_lock(ptr %uc_lk)
   %uc_cn_p = getelementptr %struct.EtsTable, ptr %uc_tab, i32 0, i32 6
@@ -804,15 +836,36 @@ uc_ins_def:
   br label %uc_update
 uc_update:
   %uc_obj = phi i64 [ %uc_ev, %uc_body ], [ %uc_dev, %uc_ins_def ]
+  %uc_slot = phi ptr [ %uc_ep, %uc_body ], [ %uc_dep, %uc_ins_def ]
   %uc_oa = and i64 %uc_obj, -4
   %uc_op = inttoptr i64 %uc_oa to ptr
+  %uc_oh = load i64, ptr %uc_op, align 8
+  %uc_oar = lshr i64 %uc_oh, 6
+  %uc_pg1 = icmp sge i64 %uc_pos, 1
+  %uc_ple = icmp sle i64 %uc_pos, %uc_oar
+  %uc_prng = and i1 %uc_pg1, %uc_ple
+  br i1 %uc_prng, label %uc_chk_old, label %uc_fail
+uc_chk_old:
   %uc_vp = getelementptr i64, ptr %uc_op, i64 %uc_pos
   %uc_old_t = load i64, ptr %uc_vp, align 8
+  %uc_om = and i64 %uc_old_t, 15
+  %uc_os = icmp eq i64 %uc_om, 15
+  br i1 %uc_os, label %uc_cow, label %uc_fail
+uc_cow:
+  ; Copy-on-write clone in ETS arena so concurrent ets:lookup readers never see mutated tuples
+  %uc_w = add i64 %uc_oar, 1
+  %uc_b = shl i64 %uc_w, 3
+  %uc_np = call ptr @ets_arena_alloc(i64 %uc_b)
+  call void @xbeam_memcpy(ptr %uc_np, ptr %uc_op, i64 %uc_b)
   %uc_old = ashr i64 %uc_old_t, 4
   %uc_new = add i64 %uc_old, %uc_inc
   %uc_sh = shl i64 %uc_new, 4
   %uc_new_t = or i64 %uc_sh, 15
-  store i64 %uc_new_t, ptr %uc_vp, align 8
+  %uc_nvp = getelementptr i64, ptr %uc_np, i64 %uc_pos
+  store i64 %uc_new_t, ptr %uc_nvp, align 8
+  %uc_ni = ptrtoint ptr %uc_np to i64
+  %uc_nt = or i64 %uc_ni, 2
+  store i64 %uc_nt, ptr %uc_slot, align 8
   call void @spin_unlock(ptr %uc_lk)
   ret i64 %uc_new_t
 uc_fail:
@@ -837,8 +890,11 @@ b_info2:
   %in_isz = call i1 @ets_streq(ptr %in_kn, i64 %in_klen, ptr @.e_size, i64 4)
   br i1 %in_isz, label %b_info_sz, label %ret_undef
 b_info_sz:
+  %in_lk = getelementptr %struct.EtsTable, ptr %in_tab, i32 0, i32 5
+  call void @spin_lock(ptr %in_lk)
   %in_cnp = getelementptr %struct.EtsTable, ptr %in_tab, i32 0, i32 6
   %in_sz = load i64, ptr %in_cnp, align 8
+  call void @spin_unlock(ptr %in_lk)
   %in_sh = shl i64 %in_sz, 4
   %in_t = or i64 %in_sh, 15
   ret i64 %in_t
@@ -852,10 +908,15 @@ b_first:
   %fs_nn = icmp ne ptr %fs_tab, null
   br i1 %fs_nn, label %b_fst_go, label %badarg
 b_fst_go:
+  %fs_lk = getelementptr %struct.EtsTable, ptr %fs_tab, i32 0, i32 5
+  call void @spin_lock(ptr %fs_lk)
   %fs_cnp = getelementptr %struct.EtsTable, ptr %fs_tab, i32 0, i32 6
   %fs_cnt = load i64, ptr %fs_cnp, align 8
   %fs_empty = icmp sle i64 %fs_cnt, 0
-  br i1 %fs_empty, label %ret_eot, label %b_fst_val
+  br i1 %fs_empty, label %b_fst_eot, label %b_fst_val
+b_fst_eot:
+  call void @spin_unlock(ptr %fs_lk)
+  br label %ret_eot
 b_fst_val:
   %fs_kpp = getelementptr %struct.EtsTable, ptr %fs_tab, i32 0, i32 3
   %fs_enp = getelementptr %struct.EtsTable, ptr %fs_tab, i32 0, i32 7
@@ -863,6 +924,7 @@ b_fst_val:
   %fs_ents = load ptr, ptr %fs_enp, align 8
   %fs_e0 = load i64, ptr %fs_ents, align 8
   %fs_k0 = call i64 @ets_tuple_key(i64 %fs_e0, i64 %fs_kp)
+  call void @spin_unlock(ptr %fs_lk)
   ret i64 %fs_k0
 
 c_next:
@@ -873,6 +935,8 @@ b_next:
   %nx_nn = icmp ne ptr %nx_tab, null
   br i1 %nx_nn, label %b_nxt_go, label %badarg
 b_nxt_go:
+  %nx_lk = getelementptr %struct.EtsTable, ptr %nx_tab, i32 0, i32 5
+  call void @spin_lock(ptr %nx_lk)
   %nx_kpp = getelementptr %struct.EtsTable, ptr %nx_tab, i32 0, i32 3
   %nx_cnp = getelementptr %struct.EtsTable, ptr %nx_tab, i32 0, i32 6
   %nx_enp = getelementptr %struct.EtsTable, ptr %nx_tab, i32 0, i32 7
@@ -883,7 +947,7 @@ b_nxt_go:
 nx_loop:
   %nxi = phi i64 [ 0, %b_nxt_go ], [ %nxi1, %nx_cont ]
   %nxc = icmp slt i64 %nxi, %nx_cnt
-  br i1 %nxc, label %nx_body, label %ret_eot
+  br i1 %nxc, label %nx_body, label %nx_eot
 nx_body:
   %nx_ep = getelementptr i64, ptr %nx_ents, i64 %nxi
   %nx_ev = load i64, ptr %nx_ep, align 8
@@ -894,11 +958,15 @@ nx_body:
   br i1 %nx_hit, label %nx_found, label %nx_cont
 nx_found:
   %nx_has = icmp slt i64 %nxi1, %nx_cnt
-  br i1 %nx_has, label %nx_ret, label %ret_eot
+  br i1 %nx_has, label %nx_ret, label %nx_eot
+nx_eot:
+  call void @spin_unlock(ptr %nx_lk)
+  br label %ret_eot
 nx_ret:
   %nx_np = getelementptr i64, ptr %nx_ents, i64 %nxi1
   %nx_nv = load i64, ptr %nx_np, align 8
   %nx_nk = call i64 @ets_tuple_key(i64 %nx_nv, i64 %nx_kp)
+  call void @spin_unlock(ptr %nx_lk)
   ret i64 %nx_nk
 nx_cont:
   br label %nx_loop
@@ -986,7 +1054,45 @@ pt_pdone:
 
 c_get:
   %is_get = call i1 @ets_streq(ptr %fname, i64 %flen, ptr @.p_get, i64 3)
-  br i1 %is_get, label %pt_get, label %c_erase
+  br i1 %is_get, label %pt_get_ar, label %c_erase
+pt_get_ar:
+  %pt_is0 = icmp eq i64 %arity, 0
+  br i1 %pt_is0, label %pt_get_all, label %pt_get
+pt_get_all:
+  call void @spin_lock(ptr @g_pterm_lock)
+  br label %pt_aloop
+pt_aloop:
+  %ai = phi i64 [ 0, %pt_get_all ], [ %ai1, %pt_acont ]
+  %aacc = phi i64 [ 59, %pt_get_all ], [ %aacc_n, %pt_acont ]
+  %ac = icmp slt i64 %ai, 256
+  br i1 %ac, label %pt_abody, label %pt_adone
+pt_abody:
+  %aup = getelementptr [256 x i64], ptr @g_pterm_used, i64 0, i64 %ai
+  %auv = load i64, ptr %aup, align 8
+  %ais_u = icmp ne i64 %auv, 0
+  br i1 %ais_u, label %pt_aadd, label %pt_acont
+pt_aadd:
+  %akp = getelementptr [256 x i64], ptr @g_pterm_keys, i64 0, i64 %ai
+  %avp = getelementptr [256 x i64], ptr @g_pterm_vals, i64 0, i64 %ai
+  %ak = load i64, ptr %akp, align 8
+  %av = load i64, ptr %avp, align 8
+  %atup = call ptr @heap_alloc(ptr %proc, i64 3)
+  store i64 128, ptr %atup, align 8
+  %at1 = getelementptr i64, ptr %atup, i64 1
+  %at2 = getelementptr i64, ptr %atup, i64 2
+  store i64 %ak, ptr %at1, align 8
+  store i64 %av, ptr %at2, align 8
+  %ati = ptrtoint ptr %atup to i64
+  %att = or i64 %ati, 2
+  %aacc_k = call i64 @term_make_cons(ptr %proc, i64 %att, i64 %aacc)
+  br label %pt_acont
+pt_acont:
+  %aacc_n = phi i64 [ %aacc, %pt_abody ], [ %aacc_k, %pt_aadd ]
+  %ai1 = add i64 %ai, 1
+  br label %pt_aloop
+pt_adone:
+  call void @spin_unlock(ptr @g_pterm_lock)
+  ret i64 %aacc
 pt_get:
   call void @spin_lock(ptr @g_pterm_lock)
   br label %pt_gloop
@@ -1022,7 +1128,54 @@ pt_gdef:
 
 c_erase:
   %is_er = call i1 @ets_streq(ptr %fname, i64 %flen, ptr @.p_erase, i64 5)
-  br i1 %is_er, label %pt_erase, label %pt_badarg
+  br i1 %is_er, label %pt_erase, label %c_pt_info
+c_pt_info:
+  %is_pti = call i1 @ets_streq(ptr %fname, i64 %flen, ptr @.p_info, i64 4)
+  br i1 %is_pti, label %pt_info, label %pt_badarg
+pt_info:
+  call void @spin_lock(ptr @g_pterm_lock)
+  br label %pt_iloop
+pt_iloop:
+  %ii = phi i64 [ 0, %pt_info ], [ %ii1, %pt_icont ]
+  %icnt = phi i64 [ 0, %pt_info ], [ %icnt1, %pt_icont ]
+  %ic = icmp slt i64 %ii, 256
+  br i1 %ic, label %pt_ibody, label %pt_idone
+pt_ibody:
+  %iup = getelementptr [256 x i64], ptr @g_pterm_used, i64 0, i64 %ii
+  %iuv = load i64, ptr %iup, align 8
+  %iis_u = icmp ne i64 %iuv, 0
+  %icnt_inc = add i64 %icnt, 1
+  %icnt1 = select i1 %iis_u, i64 %icnt_inc, i64 %icnt
+  br label %pt_icont
+pt_icont:
+  %ii1 = add i64 %ii, 1
+  br label %pt_iloop
+pt_idone:
+  call void @spin_unlock(ptr @g_pterm_lock)
+  ; Build flat map #{count => icnt, memory => icnt*64} (6 words: hdr, size=2, k0, k1, v0, v1)
+  %im_p = call ptr @heap_alloc(ptr %proc, i64 6)
+  ; hdr: arity=5, subtag=44 -> (5<<6)|44 = 364
+  store i64 364, ptr %im_p, align 8
+  %im_szp = getelementptr i64, ptr %im_p, i64 1
+  store i64 2, ptr %im_szp, align 8
+  %ka_cnt = call i64 @atom_intern(ptr @.p_count, i64 5)
+  %ka_mem = call i64 @atom_intern(ptr @.p_memory, i64 6)
+  %im_k0 = getelementptr i64, ptr %im_p, i64 2
+  %im_k1 = getelementptr i64, ptr %im_p, i64 3
+  %im_v0 = getelementptr i64, ptr %im_p, i64 4
+  %im_v1 = getelementptr i64, ptr %im_p, i64 5
+  store i64 %ka_cnt, ptr %im_k0, align 8
+  store i64 %ka_mem, ptr %im_k1, align 8
+  %icnt_sh = shl i64 %icnt, 4
+  %icnt_t  = or i64 %icnt_sh, 15
+  %imem_v  = mul i64 %icnt, 64
+  %imem_sh = shl i64 %imem_v, 4
+  %imem_t  = or i64 %imem_sh, 15
+  store i64 %icnt_t, ptr %im_v0, align 8
+  store i64 %imem_t, ptr %im_v1, align 8
+  %im_i = ptrtoint ptr %im_p to i64
+  %im_t = or i64 %im_i, 2
+  ret i64 %im_t
 pt_erase:
   call void @spin_lock(ptr @g_pterm_lock)
   br label %pt_eloop

@@ -91,8 +91,10 @@ entry:
 
 define void @rt_memzero(ptr %dst, i64 %bytes) #0 {
 entry:
-  %is_zero = icmp ule i64 %bytes, 0
-  br i1 %is_zero, label %done, label %word_check
+  %is_null = icmp eq ptr %dst, null
+  %is_le0 = icmp sle i64 %bytes, 0
+  %skip = or i1 %is_null, %is_le0
+  br i1 %skip, label %done, label %word_check
 
 word_check:
   %nwords = lshr i64 %bytes, 3
@@ -127,8 +129,12 @@ done:
 
 define void @rt_memcpy(ptr %dst, ptr %src, i64 %bytes) #0 {
 entry:
-  %is_zero = icmp ule i64 %bytes, 0
-  br i1 %is_zero, label %done, label %byte_loop
+  %d_null = icmp eq ptr %dst, null
+  %s_null = icmp eq ptr %src, null
+  %is_le0 = icmp sle i64 %bytes, 0
+  %bad1 = or i1 %d_null, %s_null
+  %skip = or i1 %bad1, %is_le0
+  br i1 %skip, label %done, label %byte_loop
 
 byte_loop:
   %i = phi i64 [ 0, %entry ], [ %i_next, %byte_loop ]
@@ -356,7 +362,9 @@ pool_empty:
 
 alloc_local_hal:
   %p = call ptr @hal_alloc_pages(i64 %num_pages, i64 %pref_node)
-  %ok = icmp ne ptr %p, null
+  %p_nn = icmp ne ptr %p, null
+  %p_nmf = icmp ne ptr %p, inttoptr (i64 -1 to ptr)
+  %ok = and i1 %p_nn, %p_nmf
   br i1 %ok, label %local_ok, label %fallback_init
 
 local_ok:
@@ -376,7 +384,9 @@ fallback_loop:
   %sum = add i64 %pref_node, %step
   %cand = urem i64 %sum, %nnodes
   %rp = call ptr @hal_alloc_pages(i64 %num_pages, i64 %cand)
-  %rok = icmp ne ptr %rp, null
+  %rp_nn = icmp ne ptr %rp, null
+  %rp_nmf = icmp ne ptr %rp, inttoptr (i64 -1 to ptr)
+  %rok = and i1 %rp_nn, %rp_nmf
   br i1 %rok, label %remote_ok, label %fallback_next
 
 remote_ok:
@@ -450,10 +460,22 @@ done:
 
 define ptr @numa_alloc_bytes(i64 %numa_node, i64 %bytes) #0 {
 entry:
-  ; Round up to 16-byte alignment
+  ; Reject negative sizes; clamp 0 to 16 bytes
+  %is_neg = icmp slt i64 %bytes, 0
+  br i1 %is_neg, label %ret_null_neg, label %round_sz
+
+ret_null_neg:
+  ret ptr null
+
+round_sz:
+  ; Round up to 16-byte alignment (guarded against signed overflow)
+  %too_big = icmp ugt i64 %bytes, 1073741824
+  br i1 %too_big, label %ret_null_neg, label %do_round
+
+do_round:
   %b_plus = add i64 %bytes, 15
   %aligned = and i64 %b_plus, -16
-  %is_zero = icmp ule i64 %aligned, 0
+  %is_zero = icmp eq i64 %aligned, 0
   %sz = select i1 %is_zero, i64 16, i64 %aligned
 
   ; Very large allocations (> 64 KB) go straight to page allocator

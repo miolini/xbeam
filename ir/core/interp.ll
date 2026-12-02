@@ -117,6 +117,8 @@ declare i64  @hal_time_ns()
 @.a_badrecord  = private unnamed_addr constant [9 x i8]  c"badrecord"
 @.a_badfun     = private unnamed_addr constant [6 x i8]  c"badfun"
 @.a_badarity   = private unnamed_addr constant [8 x i8]  c"badarity"
+@.a_badmap     = private unnamed_addr constant [6 x i8]  c"badmap"
+@.a_badkey     = private unnamed_addr constant [6 x i8]  c"badkey"
 declare i64 @atom_intern(ptr, i64)
 
 define internal i64 @make_tuple2(ptr %proc, i64 %a, i64 %b) {
@@ -618,6 +620,11 @@ entry:
   %ap3_arr = alloca [16 x i64], align 8
   %from_catch_exc = alloca i64, align 8
   store i64 0, ptr %from_catch_exc, align 8
+  %hmf_tmp      = alloca i64, align 8
+  %gme_val_slot = alloca i64, align 8
+  %bm_nlen_slot = alloca i64, align 8
+  %bcb_pos      = alloca i64, align 8
+  %bcb_nlen     = alloca i64, align 8
   %proc_pid_p = getelementptr %struct.Process, ptr %proc, i32 0, i32 0
   %proc_pid   = load i64, ptr %proc_pid_p, align 8
   %pid_raw    = lshr i64 %proc_pid, 4
@@ -2204,22 +2211,53 @@ op_set_tuple_element:
 
 ; --- Maps (put_map_assoc, put_map_exact, has_map_fields, get_map_elements) ---
 op_put_map_assoc:
+  br label %do_put_map
+
+op_put_map_exact:
+  br label %do_put_map
+
+do_put_map:
+  %pm_is_exact = phi i1 [ false, %op_put_map_assoc ], [ true, %op_put_map_exact ]
   call void @beam_decode_operand(ptr %ip_slot, ptr %t0, ptr %v0) ; FailLbl
   call void @beam_decode_operand(ptr %ip_slot, ptr %t1, ptr %v1) ; SrcMap
   call void @beam_decode_operand(ptr %ip_slot, ptr %t2, ptr %v2) ; Dst
   call void @beam_decode_operand(ptr %ip_slot, ptr %t3, ptr %v3) ; Live
   call void @beam_decode_operand(ptr %ip_slot, ptr %t4, ptr %v4) ; {list, N}
+  %pma_fl = load i64, ptr %v0, align 8
   %pma_st = load i64, ptr %t1, align 8
   %pma_sv = load i64, ptr %v1, align 8
   %pma_dt = load i64, ptr %t2, align 8
   %pma_dv = load i64, ptr %v2, align 8
   %pma_n  = load i64, ptr %v4, align 8
   %pma_m0 = call i64 @eval_src(ptr %proc, ptr %mod, i64 %pma_st, i64 %pma_sv)
+  ; Validate SrcMap is a boxed map (ptag==2, subtag==44)
+  %pma_pt = and i64 %pma_m0, 3
+  %pma_isb = icmp eq i64 %pma_pt, 2
+  br i1 %pma_isb, label %pma_chk_hdr, label %pma_badmap
+pma_chk_hdr:
+  %pma_ma = and i64 %pma_m0, -4
+  %pma_mp = inttoptr i64 %pma_ma to ptr
+  %pma_mh = load i64, ptr %pma_mp, align 8
+  %pma_ms = and i64 %pma_mh, 63
+  %pma_ism = icmp eq i64 %pma_ms, 44
+  br i1 %pma_ism, label %pma_init, label %pma_badmap
+pma_badmap:
+  %pma_has_fl = icmp ne i64 %pma_fl, 0
+  br i1 %pma_has_fl, label %fail_lbl_v0, label %pma_raise_bm
+pma_raise_bm:
+  %pma_bma = call i64 @atom_intern(ptr @.a_badmap, i64 6)
+  %pma_bmt = call i64 @make_tuple2(ptr %proc, i64 %pma_bma, i64 %pma_m0)
+  %pma_cp = getelementptr %struct.Process, ptr %proc, i32 0, i32 16
+  %pma_rp = getelementptr %struct.Process, ptr %proc, i32 0, i32 17
+  store i64 203, ptr %pma_cp, align 8
+  store i64 %pma_bmt, ptr %pma_rp, align 8
+  br label %handle_exception
+pma_init:
   %pma_pairs = lshr i64 %pma_n, 1
   br label %pma_loop
 pma_loop:
-  %pmai = phi i64 [ 0, %op_put_map_assoc ], [ %pmai_n, %pma_body ]
-  %pma_cur = phi i64 [ %pma_m0, %op_put_map_assoc ], [ %pma_next, %pma_body ]
+  %pmai = phi i64 [ 0, %pma_init ], [ %pmai_n, %pma_put ]
+  %pma_cur = phi i64 [ %pma_m0, %pma_init ], [ %pma_next, %pma_put ]
   %pma_cmp = icmp slt i64 %pmai, %pma_pairs
   br i1 %pma_cmp, label %pma_body, label %pma_done
 pma_body:
@@ -2231,15 +2269,29 @@ pma_body:
   %pmav_v = load i64, ptr %v6, align 8
   %pmak = call i64 @eval_src(ptr %proc, ptr %mod, i64 %pmak_t, i64 %pmak_v)
   %pmav = call i64 @eval_src(ptr %proc, ptr %mod, i64 %pmav_t, i64 %pmav_v)
+  br i1 %pm_is_exact, label %pma_chk_key, label %pma_put
+pma_chk_key:
+  %pma_kh = call i64 @term_map_get(i64 %pma_cur, i64 %pmak, ptr %hmf_tmp)
+  %pma_kex = icmp ne i64 %pma_kh, 0
+  br i1 %pma_kex, label %pma_put, label %pma_badkey
+pma_badkey:
+  %pma_kfl = icmp ne i64 %pma_fl, 0
+  br i1 %pma_kfl, label %fail_lbl_v0, label %pma_raise_bk
+pma_raise_bk:
+  %pma_bka = call i64 @atom_intern(ptr @.a_badkey, i64 6)
+  %pma_bkt = call i64 @make_tuple2(ptr %proc, i64 %pma_bka, i64 %pmak)
+  %pma_kcp = getelementptr %struct.Process, ptr %proc, i32 0, i32 16
+  %pma_krp = getelementptr %struct.Process, ptr %proc, i32 0, i32 17
+  store i64 203, ptr %pma_kcp, align 8
+  store i64 %pma_bkt, ptr %pma_krp, align 8
+  br label %handle_exception
+pma_put:
   %pma_next = call i64 @term_map_put(ptr %proc, i64 %pma_cur, i64 %pmak, i64 %pmav)
   %pmai_n = add i64 %pmai, 1
   br label %pma_loop
 pma_done:
   call void @store_dst(ptr %proc, i64 %pma_dt, i64 %pma_dv, i64 %pma_cur)
   br label %dispatch
-
-op_put_map_exact:
-  br label %op_put_map_assoc
 
 op_has_map_fields:
   call void @beam_decode_operand(ptr %ip_slot, ptr %t0, ptr %v0) ; FailLbl
@@ -2249,7 +2301,6 @@ op_has_map_fields:
   %hmf_sv = load i64, ptr %v1, align 8
   %hmf_n  = load i64, ptr %v2, align 8
   %hmf_m  = call i64 @eval_src(ptr %proc, ptr %mod, i64 %hmf_st, i64 %hmf_sv)
-  %hmf_tmp = alloca i64, align 8
   br label %hmf_loop
 hmf_loop:
   %hmfi = phi i64 [ 0, %op_has_map_fields ], [ %hmfi_n, %hmf_body ]
@@ -2278,7 +2329,6 @@ op_get_map_elements:
   %gme_n  = load i64, ptr %v2, align 8
   %gme_m  = call i64 @eval_src(ptr %proc, ptr %mod, i64 %gme_st, i64 %gme_sv)
   %gme_pairs = lshr i64 %gme_n, 1
-  %gme_val_slot = alloca i64, align 8
   br label %gme_loop
 gme_loop:
   %gmei = phi i64 [ 0, %op_get_map_elements ], [ %gmei_n, %gme_cont ]
@@ -3229,7 +3279,6 @@ op_bs_match:
   %bm_oa = and i64 %bm_orig, -4
   %bm_op = inttoptr i64 %bm_oa to ptr
   %bm_data = getelementptr i64, ptr %bm_op, i64 2
-  %bm_nlen_slot = alloca i64, align 8
   br label %bm_loop
 
 bm_loop:
@@ -3283,7 +3332,7 @@ bm_chk_int:
 bm_c_int:
   ; integer Live Flags Size Unit Dst (6 ops)
   call void @beam_skip_operand(ptr %ip_slot) ; Live
-  call void @beam_skip_operand(ptr %ip_slot) ; Flags
+  call void @beam_decode_operand(ptr %ip_slot, ptr %t3, ptr %v3) ; Flags
   call void @beam_decode_operand(ptr %ip_slot, ptr %t4, ptr %v4) ; Size
   call void @beam_decode_operand(ptr %ip_slot, ptr %t5, ptr %v5) ; Unit
   call void @beam_decode_operand(ptr %ip_slot, ptr %t6, ptr %v6) ; Dst
@@ -3293,16 +3342,45 @@ bm_c_int_do:
   %bi_szt = load i64, ptr %t4, align 8
   %bi_szv = load i64, ptr %v4, align 8
   %bi_sz_term = call i64 @eval_src(ptr %proc, ptr %mod, i64 %bi_szt, i64 %bi_szv)
+  %bi_sz_tag = and i64 %bi_sz_term, 15
+  %bi_sz_is_sm = icmp eq i64 %bi_sz_tag, 15
+  br i1 %bi_sz_is_sm, label %bm_c_int_bounds, label %bm_cont
+bm_c_int_bounds:
   %bi_sz = ashr i64 %bi_sz_term, 4
   %bi_unit = load i64, ptr %v5, align 8
-  %bi_bits = mul i64 %bi_sz, %bi_unit
   %bi_off = load i64, ptr %bm_ofp, align 8
-  %bi_end = add i64 %bi_off, %bi_bits
-  %bi_fits = icmp sle i64 %bi_end, %bm_bitsz
+  %bi_rem = sub i64 %bm_bitsz, %bi_off
+  ; Guard against negative or huge Size overflowing mul i64 %bi_sz, %bi_unit
+  %bi_sz_ge0 = icmp sge i64 %bi_sz, 0
+  %bi_sz_le_rem = icmp sle i64 %bi_sz, %bi_rem
+  %bi_u_ge1 = icmp sge i64 %bi_unit, 1
+  %bi_ok0 = and i1 %bi_sz_ge0, %bi_sz_le_rem
+  %bi_ok1 = and i1 %bi_ok0, %bi_u_ge1
+  br i1 %bi_ok1, label %bm_c_int_mul, label %bm_cont
+bm_c_int_mul:
+  %bi_bits = mul i64 %bi_sz, %bi_unit
+  %bi_fits = icmp ule i64 %bi_bits, %bi_rem
   br i1 %bi_fits, label %bm_c_int_read, label %bm_cont
 bm_c_int_read:
-  %bi_val = call i64 @bs_read_bits_be(ptr %bm_data, i64 %bi_off, i64 %bi_bits)
+  %bi_end = add i64 %bi_off, %bi_bits
+  %bi_raw = call i64 @bs_read_bits_be(ptr %bm_data, i64 %bi_off, i64 %bi_bits)
   store i64 %bi_end, ptr %bm_ofp, align 8
+  ; Check signed flag (BSF_SIGNED = 4)
+  %bi_flags = load i64, ptr %v3, align 8
+  %bi_sflg = and i64 %bi_flags, 4
+  %bi_is_signed = icmp ne i64 %bi_sflg, 0
+  %bi_gt0 = icmp sgt i64 %bi_bits, 0
+  %bi_lt64 = icmp slt i64 %bi_bits, 64
+  %bi_se_ok1 = and i1 %bi_is_signed, %bi_gt0
+  %bi_do_se = and i1 %bi_se_ok1, %bi_lt64
+  br i1 %bi_do_se, label %bm_c_int_sext, label %bm_c_int_store
+bm_c_int_sext:
+  %bi_se_sh = sub i64 64, %bi_bits
+  %bi_se_l  = shl i64 %bi_raw, %bi_se_sh
+  %bi_se_v  = ashr i64 %bi_se_l, %bi_se_sh
+  br label %bm_c_int_store
+bm_c_int_store:
+  %bi_val = phi i64 [ %bi_raw, %bm_c_int_read ], [ %bi_se_v, %bm_c_int_sext ]
   %bi_sh = shl i64 %bi_val, 4
   %bi_term = or i64 %bi_sh, 15
   %bi_dt = load i64, ptr %t6, align 8
@@ -3408,8 +3486,8 @@ bm_c_other:
   br label %bm_cont
 
 bm_cont:
-  %bmi_next = phi i64 [ %eal_ni, %bm_c_eal ], [ %eex_ni, %bm_c_eex ], [ %bi_ni, %bm_c_int ], [ %bi_ni, %bm_c_int_do ], [ %bi_ni, %bm_c_int_read ], [ %bb_ni, %bm_c_bin ], [ %bb_ni, %bm_c_bin_do ], [ %bb_ni, %bm_c_bin_read ], [ %beq_ni, %bm_c_eq ], [ %beq_ni, %bm_c_eq_do ], [ %bsk_ni, %bm_c_skip ], [ %bgt_ni, %bm_c_gtail ], [ %bgt_ni, %bm_c_gtail_do ], [ %bo_ni, %bm_c_other ]
-  %bm_ok_next = phi i1 [ %eal_ok, %bm_c_eal ], [ %eex_ok, %bm_c_eex ], [ false, %bm_c_int ], [ false, %bm_c_int_do ], [ true, %bm_c_int_read ], [ false, %bm_c_bin ], [ false, %bm_c_bin_do ], [ true, %bm_c_bin_read ], [ false, %bm_c_eq ], [ %beq_match, %bm_c_eq_do ], [ %bm_ok, %bm_c_skip ], [ false, %bm_c_gtail ], [ true, %bm_c_gtail_do ], [ %bm_ok, %bm_c_other ]
+  %bmi_next = phi i64 [ %eal_ni, %bm_c_eal ], [ %eex_ni, %bm_c_eex ], [ %bi_ni, %bm_c_int ], [ %bi_ni, %bm_c_int_do ], [ %bi_ni, %bm_c_int_bounds ], [ %bi_ni, %bm_c_int_mul ], [ %bi_ni, %bm_c_int_store ], [ %bb_ni, %bm_c_bin ], [ %bb_ni, %bm_c_bin_do ], [ %bb_ni, %bm_c_bin_read ], [ %beq_ni, %bm_c_eq ], [ %beq_ni, %bm_c_eq_do ], [ %bsk_ni, %bm_c_skip ], [ %bgt_ni, %bm_c_gtail ], [ %bgt_ni, %bm_c_gtail_do ], [ %bo_ni, %bm_c_other ]
+  %bm_ok_next = phi i1 [ %eal_ok, %bm_c_eal ], [ %eex_ok, %bm_c_eex ], [ false, %bm_c_int ], [ false, %bm_c_int_do ], [ false, %bm_c_int_bounds ], [ false, %bm_c_int_mul ], [ true, %bm_c_int_store ], [ false, %bm_c_bin ], [ false, %bm_c_bin_do ], [ true, %bm_c_bin_read ], [ false, %bm_c_eq ], [ %beq_match, %bm_c_eq_do ], [ %bm_ok, %bm_c_skip ], [ false, %bm_c_gtail ], [ true, %bm_c_gtail_do ], [ %bm_ok, %bm_c_other ]
   br label %bm_loop
 
 bm_done:
@@ -3431,8 +3509,6 @@ op_bs_create_bin:
   %bcb_segs = udiv i64 %bcb_n, 6
   ; Allocate 16 KB scratch buffer (4 pages) for constructing binary
   %bcb_buf = call ptr @hal_alloc_pages(i64 4, i64 0)
-  %bcb_pos = alloca i64, align 8
-  %bcb_nlen = alloca i64, align 8
   store i64 0, ptr %bcb_pos, align 8
   br label %bcb_loop
 

@@ -439,8 +439,10 @@ entry:
 
 define i64 @hal_write(ptr %buf, i64 %len) {
 entry:
+  %is_null = icmp eq ptr %buf, null
   %nonpos = icmp sle i64 %len, 0
-  br i1 %nonpos, label %zero, label %do_write
+  %skip = or i1 %is_null, %nonpos
+  br i1 %skip, label %zero, label %do_write
 
 zero:
   ret i64 0
@@ -500,12 +502,17 @@ fail:
 
 define ptr @hal_alloc_pages(i64 %num_pages, i64 %numa_node) {
 entry:
-  %bad = icmp sle i64 %num_pages, 0
+  %bad1 = icmp sle i64 %num_pages, 0
+  ; Cap at 1<<20 pages (4 GiB) to prevent shl overflow
+  %bad2 = icmp sgt i64 %num_pages, 1048576
+  %bad = or i1 %bad1, %bad2
   br i1 %bad, label %fail, label %try_node
 
 try_node:
   %bytes = shl i64 %num_pages, 12
-  %ncnt = load i64, ptr @g_numa_count, align 8
+  %ncnt_raw = load i64, ptr @g_numa_count, align 8
+  %ncnt_gt8 = icmp sgt i64 %ncnt_raw, 8
+  %ncnt = select i1 %ncnt_gt8, i64 8, i64 %ncnt_raw
   %neg = icmp slt i64 %numa_node, 0
   %oob = icmp sge i64 %numa_node, %ncnt
   %use0 = or i1 %neg, %oob
@@ -744,8 +751,22 @@ hang:
 define i64 @hal_load_beam_bundle(ptr %out_buf_ptr, ptr %out_len_ptr) {
 entry:
   %sz = load i64, ptr @xbeam_bundle_size, align 8
+  %has_bp = icmp ne ptr %out_buf_ptr, null
+  br i1 %has_bp, label %st_bp, label %chk_lp
+
+st_bp:
   store ptr @_xbeam_bundle_start, ptr %out_buf_ptr, align 8
+  br label %chk_lp
+
+chk_lp:
+  %has_lp = icmp ne ptr %out_len_ptr, null
+  br i1 %has_lp, label %st_lp, label %done
+
+st_lp:
   store i64 %sz, ptr %out_len_ptr, align 8
+  br label %done
+
+done:
   %has = icmp sgt i64 %sz, 0
   %rc = select i1 %has, i64 0, i64 -1
   ret i64 %rc
@@ -810,7 +831,8 @@ entry:
 
 loop:
   %off = phi i64 [ 44, %entry ], [ %off_next, %cont ]
-  %ok = icmp ult i64 %off, %len
+  %off_p2 = add i64 %off, 2
+  %ok = icmp ule i64 %off_p2, %len
   br i1 %ok, label %body, label %done
 
 body:
@@ -819,12 +841,17 @@ body:
   %elenp = getelementptr i8, ptr %ep, i64 1
   %elen8 = load i8, ptr %elenp, align 1
   %elen = zext i8 %elen8 to i64
-  %bad_len = icmp ult i64 %elen, 2
+  %off_end = add i64 %off, %elen
+  %bad_len1 = icmp ult i64 %elen, 2
+  %bad_len2 = icmp ugt i64 %off_end, %len
+  %bad_len = or i1 %bad_len1, %bad_len2
   br i1 %bad_len, label %done, label %chk_type
 
 chk_type:
   %is_lapic = icmp eq i8 %etype, 0
-  br i1 %is_lapic, label %lapic_entry, label %cont
+  %len_ok = icmp uge i64 %elen, 8
+  %do_lapic = and i1 %is_lapic, %len_ok
+  br i1 %do_lapic, label %lapic_entry, label %cont
 
 lapic_entry:
   %flagsp = getelementptr i8, ptr %ep, i64 4
@@ -876,7 +903,8 @@ entry:
 
 loop:
   %off = phi i64 [ 48, %entry ], [ %off_next, %cont ]
-  %ok = icmp ult i64 %off, %len
+  %off_p2 = add i64 %off, 2
+  %ok = icmp ule i64 %off_p2, %len
   br i1 %ok, label %body, label %done
 
 body:
@@ -885,13 +913,18 @@ body:
   %elenp = getelementptr i8, ptr %ep, i64 1
   %elen8 = load i8, ptr %elenp, align 1
   %elen = zext i8 %elen8 to i64
-  %bad_len = icmp ult i64 %elen, 2
+  %off_end = add i64 %off, %elen
+  %bad_len1 = icmp ult i64 %elen, 2
+  %bad_len2 = icmp ugt i64 %off_end, %len
+  %bad_len = or i1 %bad_len1, %bad_len2
   br i1 %bad_len, label %done, label %chk_t0
 
 chk_t0:
   ; Type 0: Processor Local APIC Affinity (len >= 16)
   %is_t0 = icmp eq i8 %etype, 0
-  br i1 %is_t0, label %srat_cpu, label %chk_t1
+  %t0_len = icmp uge i64 %elen, 16
+  %do_t0 = and i1 %is_t0, %t0_len
+  br i1 %do_t0, label %srat_cpu, label %chk_t1
 
 srat_cpu:
   %f0p = getelementptr i8, ptr %ep, i64 4
@@ -918,7 +951,9 @@ do_srat_cpu:
 chk_t1:
   ; Type 1: Memory Affinity (len >= 40)
   %is_t1 = icmp eq i8 %etype, 1
-  br i1 %is_t1, label %srat_mem, label %cont
+  %t1_len = icmp uge i64 %elen, 40
+  %do_t1 = and i1 %is_t1, %t1_len
+  br i1 %do_t1, label %srat_mem, label %cont
 
 srat_mem:
   %f1p = getelementptr i8, ptr %ep, i64 28
@@ -959,7 +994,9 @@ cont:
 
 done:
   %mn_f = load i64, ptr %max_node, align 8
-  %nc = add i64 %mn_f, 1
+  %nc_raw = add i64 %mn_f, 1
+  %nc_gt8 = icmp sgt i64 %nc_raw, 8
+  %nc = select i1 %nc_gt8, i64 8, i64 %nc_raw
   store i64 %nc, ptr @g_numa_count, align 8
   ret void
 }
@@ -1051,12 +1088,16 @@ walk_xsdt:
   %xlenp = getelementptr i8, ptr %xsdt, i64 4
   %xlen32 = load i32, ptr %xlenp, align 1
   %xlen = zext i32 %xlen32 to i64
+  %xlen_ok = icmp uge i64 %xlen, 36
+  br i1 %xlen_ok, label %walk_xsdt_go, label %use_rsdt
+
+walk_xsdt_go:
   %xbody = sub i64 %xlen, 36
   %xentries = lshr i64 %xbody, 3
   br label %xloop
 
 xloop:
-  %xi = phi i64 [ 0, %walk_xsdt ], [ %xi_next, %xbody_bb ]
+  %xi = phi i64 [ 0, %walk_xsdt_go ], [ %xi_next, %xbody_bb ]
   %xmore = icmp ult i64 %xi, %xentries
   br i1 %xmore, label %xbody_bb, label %map_cpus
 
@@ -1082,12 +1123,16 @@ walk_rsdt:
   %rlenp = getelementptr i8, ptr %rsdt, i64 4
   %rlen32 = load i32, ptr %rlenp, align 1
   %rlen = zext i32 %rlen32 to i64
+  %rlen_ok = icmp uge i64 %rlen, 36
+  br i1 %rlen_ok, label %walk_rsdt_go, label %finalize
+
+walk_rsdt_go:
   %rbody = sub i64 %rlen, 36
   %rentries = lshr i64 %rbody, 2
   br label %rloop
 
 rloop:
-  %ri = phi i64 [ 0, %walk_rsdt ], [ %ri_next, %rbody_bb ]
+  %ri = phi i64 [ 0, %walk_rsdt_go ], [ %ri_next, %rbody_bb ]
   %rmore = icmp ult i64 %ri, %rentries
   br i1 %rmore, label %rbody_bb, label %map_cpus
 

@@ -68,6 +68,7 @@ declare i64  @jit_compile_module(ptr)
 @g_mod_load_lk  = internal global i64 0, align 8
 @g_loader_cur   = internal global ptr null, align 8
 @g_loader_end   = internal global ptr null, align 8
+@g_loader_lock  = internal global i64 0, align 8
 
 @.nl_io      = private unnamed_addr constant [2 x i8]  c"io"
 @.nl_ets     = private unnamed_addr constant [3 x i8]  c"ets"
@@ -105,9 +106,15 @@ not_found:
   ret ptr null
 }
 
-; Allocate 8-byte aligned permanent memory for modules/tables/literals
+; Allocate 8-byte aligned permanent memory for modules/tables/literals (thread-safe)
 define ptr @loader_alloc(i64 %bytes) {
 entry:
+  br label %spin
+spin:
+  %lk = cmpxchg ptr @g_loader_lock, i64 0, i64 1 acquire monotonic
+  %lk_ok = extractvalue { i64, i1 } %lk, 1
+  br i1 %lk_ok, label %locked, label %spin
+locked:
   %aligned_tmp = add i64 %bytes, 7
   %aligned = and i64 %aligned_tmp, -8
   %cur = load ptr, ptr @g_loader_cur, align 8
@@ -122,6 +129,7 @@ entry:
 fast:
   %next_p = inttoptr i64 %next_i to ptr
   store ptr %next_p, ptr @g_loader_cur, align 8
+  store atomic i64 0, ptr @g_loader_lock release, align 8
   ret ptr %cur
 grow:
   %min_pages_tmp = add i64 %aligned, 4095
@@ -137,6 +145,7 @@ grow:
   %blk_next = inttoptr i64 %blk_next_i to ptr
   store ptr %blk_next, ptr @g_loader_cur, align 8
   store ptr %blk_end, ptr @g_loader_end, align 8
+  store atomic i64 0, ptr @g_loader_lock release, align 8
   ret ptr %blk
 }
 

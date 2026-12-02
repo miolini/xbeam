@@ -191,3 +191,30 @@
   - **Reference Erlang/OTP 28 (`erl +P 2000000`, identical `.beam`)**: Spawn 217 ms (4.61M procs/s), 2M-msg ping/pong 376 ms (5.32M msgs/s), Total 593 ms, Peak RSS 2,666.1 MiB.
   - **Pure-IR & Docs Audit** (`make verify-pure-ir`, `./tests/audit.sh`): **PASS** — 14 `.ll` files (25,049 lines) + 2 `.ld` linker scripts (96 lines) in `ir/`, 0 forbidden files.
   - **Zero regressions**: `make test-host` (**21.57x** ARM64 JIT speedup), `make test-otp`, `make test-otp-suites` (41/41), `make test-phoenix`, `make test-openriak`, `make test-rabbitmq`, `make test-arm64`, `make test-x86_64` ALL PASS.
+
+---
+
+## 2026-12-01 — Milestone 9: Full-Stack Bug-Hunting Audit (35+ Bugs Fixed Across Core, Runtime, JIT & HALs)
+
+- **Core VM Fixes (`ir/core/{interp.ll,bifs.ll,ets.ll,loader.ll}` — 11 bugs)**:
+  - `op_put_map_exact` / `op_put_map_assoc`: validated map tag (`{badmap, M}`) and key existence (`{badkey, K}`).
+  - Hoisted 5 dynamic `alloca`s out of the interpreter dispatch loop to `entry:` (preventing C-stack exhaustion in tight map/binary loops).
+  - Fixed `op_bs_match` `integer` signedness (`BSF_SIGNED`) and huge-width `sz * unit` multiplication overflow.
+  - Added strict number/int tag checks raising `badarith` across arithmetic BIFs, and OTP `{badmap, M}` / `{badkey, K}` semantics in `maps:get/2,3`.
+  - Fixed ETS concurrency & locking: copy-on-write cloning in `ets:update_counter`, added `@g_ets_lock`/`tab->lock` on `delete`/`delete_all_objects`/`info`/`first`/`next`, implemented `persistent_term:{get/0, info/0}`, and synchronized `@loader_alloc`.
+- **SMP/NUMA Runtime Fixes (`ir/runtime/{scheduler.ll,process.ll,numa.ll}` — 11 bugs)**:
+  - Fixed zombie process resurrection race on `exit(Pid, kill)` using `cmpxchg acq_rel acquire` for all status transitions (`1->2`, `2->1`, `2->3`).
+  - Fixed duplicate timer entries & nested lock hold in `@sched_check_timers`; guarded `@proc_exit` mailbox drain / heap free against externally-killed `RUNNING` processes (`old_st != 2`) and embedded 2 KB slab heaps.
+  - Upgraded `@proc_lookup` status load to `acquire`, stopped `@proc_send` from enqueueing onto exited PCBs, validated `@proc_register` (`undefined`/dead/duplicate), switched `@proc_set_trap_exit` to atomic `or`/`and`, and added overflow/`MAP_FAILED` guards in `@numa_alloc_*`.
+- **JIT Compiler Fixes (`ir/jit/{jit_core.ll,jit_arm64.ll,jit_x86_64.ll}` — 7 bugs)**:
+  - Guarded against silent code/relocation buffer truncation (`@jit_buf_mark_overflow` -> clean interpreter fallback) and inline bignum / >60-bit literal truncation.
+  - Fixed `op_is_ne_exact` (`=/=`) and `op_is_eq_exact` (`=:=`) to use structural `@term_eq_exact`, fixed `op_is_integer` to accept boxed bignums, added ARM64 `ldr`/`str` (>32760) and `add`/`sub` (>4095) immediate overflow materialization, and guarded `MAP_FAILED` in `@jit_buf_create`.
+- **Platform HAL Fixes (`ir/platform/*` — 10+ bugs)**:
+  - Host macOS HAL: capped `num_pages` shift overflow, fixed path buffer bounds in `@hal_find_and_load_beam`, added `EINTR` retry loops and negative-fd/null guards on TCP/file syscalls, atomic `@g_cpu_count`.
+  - ARM64 & x86_64 Unikernel HALs: guarded icache-invalidation wraparound, allocator `num_pages`/NUMA bounds, DTB `end_struct` bounds, and ACPI XSDT/RSDT/MADT/SRAT length underflow & OOB checks.
+- **New Adversarial Suite & Expanded Official OTP 28 Suites (`tests/t08_bug_hunt.erl`, `tests/run_host_tests.sh`, `tests/run_otp_beam_suites.sh`, `tests/otp_ct_runner.erl`)**:
+  - Added `tests/t08_bug_hunt.erl` (differential JIT vs `--no-jit` vs OTP 28 oracle covering arithmetic, map exceptions, nested `try`/`catch`, `spawn_monitor` exit races, 16-worker ETS contention, selective `receive` + timeouts, `register` races, and `exit(Pid, kill)`).
+  - Expanded `make test-otp-suites` to **50/50 PASS** across **12 unmodified official OTP 28 `erts/emulator/test/*_SUITE.erl` suites** (+`monitor_SUITE` [6] & `bs_match_int_SUITE` [3]).
+- **Verified (ALL 10 Targets Passing)**:
+  - `./tests/audit.sh` & `make verify-pure-ir`: **PASS** — 14 `.ll` files (25,854 lines) + 2 `.ld` linker scripts (96 lines) in `ir/`, 0 forbidden files.
+  - `make test-host` (**16/16 PASS**, **21.51x** ARM64 JIT speedup), `make test-otp`, `make test-otp-suites` (**50/50 PASS**), `make test-phoenix`, `make test-openriak`, `make test-rabbitmq`, `make bench-1m` (1M live procs + 2M msgs in `1246 ms`, `3.02M msgs/s`), `make test-arm64`, `make test-x86_64`: **ALL PASS**.

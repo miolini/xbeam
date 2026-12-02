@@ -43,10 +43,16 @@ run_all() ->
         ]},
         {fun_SUITE, [
             bad_arglist
+        ]},
+        {monitor_SUITE, [
+            case_1, case_1a, case_2, case_2a, demon_1, demon_2
+        ]},
+        {bs_match_int_SUITE, [
+            mml, unit, signed_integer
         ]}
     ],
     {P, F} = run_suites(Suites, 0, 0),
-    io:format("OTP_SUITES_SUMMARY suites=10 pass=~p fail=~p~n", [P, F]),
+    io:format("OTP_SUITES_SUMMARY suites=12 pass=~p fail=~p~n", [P, F]),
     {ok, P, F}.
 
 run_suite(Mod) ->

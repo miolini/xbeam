@@ -236,6 +236,8 @@ declare i64  @beam_call_mfa_sync(ptr, i64, i64, i64)
 @.u_msec  = private unnamed_addr constant [11 x i8] c"millisecond"
 @.u_usec  = private unnamed_addr constant [11 x i8] c"microsecond"
 @.u_sec   = private unnamed_addr constant [6 x i8]  c"second"
+@.s_badmap = private unnamed_addr constant [6 x i8]  c"badmap"
+@.s_badkey = private unnamed_addr constant [6 x i8]  c"badkey"
 @.f_disp  = private unnamed_addr constant [7 x i8] c"display"
 @.f_halt  = private unnamed_addr constant [4 x i8] c"halt"
 @.f_isint = private unnamed_addr constant [10 x i8] c"is_integer"
@@ -981,6 +983,10 @@ b_plus:
   %p_u = icmp eq i64 %arity, 1
   br i1 %p_u, label %b_plus1, label %b_plus2
 b_plus1:
+  %p1_num = call i64 @term_is_number(i64 %a0)
+  %p1_ok  = icmp ne i64 %p1_num, 0
+  br i1 %p1_ok, label %b_plus1_ok, label %badarith
+b_plus1_ok:
   ret i64 %a0
 b_plus2:
   %p0m = and i64 %a0, 15
@@ -1027,6 +1033,10 @@ b_neg_sm:
   %nr = or i64 %nsh, 15
   ret i64 %nr
 b_neg_flt:
+  %n_num = call i64 @term_is_number(i64 %a0)
+  %n_ok  = icmp ne i64 %n_num, 0
+  br i1 %n_ok, label %b_neg_fd, label %badarith
+b_neg_fd:
   %nd = call double @term_to_double(i64 %a0)
   %ndr = fneg double %nd
   %nft = call i64 @term_make_float(ptr %proc, double %ndr)
@@ -1046,6 +1056,13 @@ b_sub_sm:
   %mr = or i64 %msh, 15
   ret i64 %mr
 b_sub_flt:
+  %mn0 = call i64 @term_is_number(i64 %a0)
+  %mn1 = call i64 @term_is_number(i64 %a1)
+  %mn0_nz = icmp ne i64 %mn0, 0
+  %mn1_nz = icmp ne i64 %mn1, 0
+  %m_ok = and i1 %mn0_nz, %mn1_nz
+  br i1 %m_ok, label %b_sub_fd, label %badarith
+b_sub_fd:
   %md0 = call double @term_to_double(i64 %a0)
   %md1 = call double @term_to_double(i64 %a1)
   %mdr = fsub double %md0, %md1
@@ -1070,6 +1087,13 @@ b_mul_sm:
   %ur2 = or i64 %ush, 15
   ret i64 %ur2
 b_mul_flt:
+  %un0 = call i64 @term_is_number(i64 %a0)
+  %un1 = call i64 @term_is_number(i64 %a1)
+  %un0_nz = icmp ne i64 %un0, 0
+  %un1_nz = icmp ne i64 %un1, 0
+  %u_ok = and i1 %un0_nz, %un1_nz
+  br i1 %u_ok, label %b_mul_fd, label %badarith
+b_mul_fd:
   %ud0 = call double @term_to_double(i64 %a0)
   %ud1 = call double @term_to_double(i64 %a1)
   %udr = fmul double %ud0, %ud1
@@ -1080,6 +1104,13 @@ c_fdiv:
   %is_fdiv = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_fdiv, i64 1)
   br i1 %is_fdiv, label %b_fdiv, label %c_div
 b_fdiv:
+  %fn0 = call i64 @term_is_number(i64 %a0)
+  %fn1 = call i64 @term_is_number(i64 %a1)
+  %fn0_nz = icmp ne i64 %fn0, 0
+  %fn1_nz = icmp ne i64 %fn1, 0
+  %f_ok = and i1 %fn0_nz, %fn1_nz
+  br i1 %f_ok, label %b_fdiv_num, label %badarith
+b_fdiv_num:
   %fd0 = call double @term_to_double(i64 %a0)
   %fd1 = call double @term_to_double(i64 %a1)
   %fd_z = fcmp oeq double %fd1, 0.0
@@ -1093,6 +1124,13 @@ c_div:
   %is_div = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_div, i64 3)
   br i1 %is_div, label %b_div, label %c_rem
 b_div:
+  %d0_t = and i64 %a0, 15
+  %d1_t = and i64 %a1, 15
+  %d0_s = icmp eq i64 %d0_t, 15
+  %d1_s = icmp eq i64 %d1_t, 15
+  %d_bs = and i1 %d0_s, %d1_s
+  br i1 %d_bs, label %b_div_chk, label %badarith
+b_div_chk:
   %dv0 = ashr i64 %a0, 4
   %dv1 = ashr i64 %a1, 4
   %dv_z = icmp eq i64 %dv1, 0
@@ -1107,6 +1145,13 @@ c_rem:
   %is_rem = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_rem, i64 3)
   br i1 %is_rem, label %b_rem, label %c_band
 b_rem:
+  %r0_t = and i64 %a0, 15
+  %r1_t = and i64 %a1, 15
+  %r0_s = icmp eq i64 %r0_t, 15
+  %r1_s = icmp eq i64 %r1_t, 15
+  %r_bs = and i1 %r0_s, %r1_s
+  br i1 %r_bs, label %b_rem_chk, label %badarith
+b_rem_chk:
   %rv0 = ashr i64 %a0, 4
   %rv1 = ashr i64 %a1, 4
   %rv_z = icmp eq i64 %rv1, 0
@@ -3443,6 +3488,25 @@ c_mget:
   %is_mget = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_get, i64 3)
   br i1 %is_mget, label %b_mget, label %c_mput
 b_mget:
+  %mg_pt = and i64 %a1, 3
+  %mg_isb = icmp eq i64 %mg_pt, 2
+  br i1 %mg_isb, label %b_mget_hdr, label %b_mget_badmap
+b_mget_hdr:
+  %mg_ma = and i64 %a1, -4
+  %mg_mp = inttoptr i64 %mg_ma to ptr
+  %mg_mh = load i64, ptr %mg_mp, align 8
+  %mg_ms = and i64 %mg_mh, 63
+  %mg_ism = icmp eq i64 %mg_ms, 44
+  br i1 %mg_ism, label %b_mget_go, label %b_mget_badmap
+b_mget_badmap:
+  %mg_bma = call i64 @atom_intern(ptr @.s_badmap, i64 6)
+  %mg_bmt = call i64 @make_tuple2(ptr %proc, i64 %mg_bma, i64 %a1)
+  %mg_cp = getelementptr %struct.Process, ptr %proc, i32 0, i32 16
+  %mg_rp = getelementptr %struct.Process, ptr %proc, i32 0, i32 17
+  store i64 203, ptr %mg_cp, align 8
+  store i64 %mg_bmt, ptr %mg_rp, align 8
+  ret i64 0
+b_mget_go:
   %mg_out = alloca i64, align 8
   %mg_hit = call i64 @term_map_get(i64 %a1, i64 %a0, ptr %mg_out)
   %mg_ok = icmp ne i64 %mg_hit, 0
@@ -3452,7 +3516,15 @@ b_mget_ok:
   ret i64 %mg_v
 b_mget_miss:
   %mg_has_def = icmp eq i64 %arity, 3
-  br i1 %mg_has_def, label %b_mget_def, label %badarg
+  br i1 %mg_has_def, label %b_mget_def, label %b_mget_badkey
+b_mget_badkey:
+  %mg_bka = call i64 @atom_intern(ptr @.s_badkey, i64 6)
+  %mg_bkt = call i64 @make_tuple2(ptr %proc, i64 %mg_bka, i64 %a0)
+  %mg_kcp = getelementptr %struct.Process, ptr %proc, i32 0, i32 16
+  %mg_krp = getelementptr %struct.Process, ptr %proc, i32 0, i32 17
+  store i64 203, ptr %mg_kcp, align 8
+  store i64 %mg_bkt, ptr %mg_krp, align 8
+  ret i64 0
 b_mget_def:
   ret i64 %a2
 

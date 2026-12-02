@@ -50,6 +50,8 @@ declare i64  @jit_buf_cursor(ptr)
 declare void @jit_buf_emit_u32(ptr, i32)
 declare void @jit_buf_set_label(ptr, i64)
 declare void @jit_buf_add_reloc(ptr, i64, i64, i64)
+declare void @jit_buf_mark_overflow(ptr)
+declare i64  @jit_buf_overflowed(ptr)
 declare void @jit_record_compiled_func()
 declare i64  @jit_decode_operand(ptr, i64, ptr, ptr)
 declare i64  @jit_classify_bif2(ptr, i64)
@@ -62,6 +64,7 @@ declare i64  @jit_helper_gc_check(ptr, i64, i64)
 declare i64  @jit_helper_alloc_cons(ptr, i64, i64)
 declare ptr  @jit_helper_alloc_tuple_raw(ptr, i64)
 declare i64  @jit_helper_term_cmp(i64, i64)
+declare i64  @jit_helper_term_eq_exact(i64, i64)
 declare i64  @jit_helper_send(ptr)
 declare i64  @jit_helper_interp_fallback(ptr, ptr, ptr)
 
@@ -154,9 +157,13 @@ entry:
   ret void
 }
 
-; LDR Xt, [Xn, #byte_off] (byte_off must be 8-byte aligned, 0..32760)
+; LDR Xt, [Xn, #byte_off] (handles byte_off > 32760 safely via x15)
 define void @arm64_emit_ldr(ptr %jb, i32 %rt, i32 %rn, i32 %byte_off) {
 entry:
+  %in_range = icmp ule i32 %byte_off, 32760
+  br i1 %in_range, label %fast, label %large
+
+fast:
   %imm12 = lshr i32 %byte_off, 3
   %imm_m = and i32 %imm12, 4095
   %imm_s = shl i32 %imm_m, 10
@@ -168,11 +175,25 @@ entry:
   %w2 = or i32 %w1, %rt_m
   call void @jit_buf_emit_u32(ptr %jb, i32 %w2)
   ret void
+
+large:
+  %off64 = zext i32 %byte_off to i64
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 15, i64 %off64)
+  call void @arm64_emit_add_reg(ptr %jb, i32 15, i32 %rn, i32 15)
+  %rt_m2 = and i32 %rt, 31
+  ; LDR rt, [x15, #0]: 0xF9400000 | (15 << 5) | rt
+  %w0_l = or i32 -113245728, %rt_m2
+  call void @jit_buf_emit_u32(ptr %jb, i32 %w0_l)
+  ret void
 }
 
-; STR Xt, [Xn, #byte_off] (byte_off must be 8-byte aligned, 0..32760)
+; STR Xt, [Xn, #byte_off] (handles byte_off > 32760 safely via x15)
 define void @arm64_emit_str(ptr %jb, i32 %rt, i32 %rn, i32 %byte_off) {
 entry:
+  %in_range = icmp ule i32 %byte_off, 32760
+  br i1 %in_range, label %fast, label %large
+
+fast:
   %imm12 = lshr i32 %byte_off, 3
   %imm_m = and i32 %imm12, 4095
   %imm_s = shl i32 %imm_m, 10
@@ -183,6 +204,16 @@ entry:
   %w1 = or i32 %w0, %rn_s
   %w2 = or i32 %w1, %rt_m
   call void @jit_buf_emit_u32(ptr %jb, i32 %w2)
+  ret void
+
+large:
+  %off64 = zext i32 %byte_off to i64
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 15, i64 %off64)
+  call void @arm64_emit_add_reg(ptr %jb, i32 15, i32 %rn, i32 15)
+  %rt_m2 = and i32 %rt, 31
+  ; STR rt, [x15, #0]: 0xF9000000 | (15 << 5) | rt
+  %w0_l = or i32 -117440032, %rt_m2
+  call void @jit_buf_emit_u32(ptr %jb, i32 %w0_l)
   ret void
 }
 
@@ -254,9 +285,13 @@ entry:
   ret void
 }
 
-; ADD Xd, Xn, #imm12 -> 0x91000000
+; ADD Xd, Xn, #imm12 -> 0x91000000 (handles imm > 4095 safely via x15)
 define void @arm64_emit_add_imm(ptr %jb, i32 %rd, i32 %rn, i32 %imm12) {
 entry:
+  %in_range = icmp ule i32 %imm12, 4095
+  br i1 %in_range, label %fast, label %large
+
+fast:
   %im = and i32 %imm12, 4095
   %is = shl i32 %im, 10
   %rs = shl i32 %rn, 5
@@ -266,11 +301,21 @@ entry:
   %w2 = or i32 %w1, %rd
   call void @jit_buf_emit_u32(ptr %jb, i32 %w2)
   ret void
+
+large:
+  %imm64 = zext i32 %imm12 to i64
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 15, i64 %imm64)
+  call void @arm64_emit_add_reg(ptr %jb, i32 %rd, i32 %rn, i32 15)
+  ret void
 }
 
-; SUB Xd, Xn, #imm12 -> 0xD1000000
+; SUB Xd, Xn, #imm12 -> 0xD1000000 (handles imm > 4095 safely via x15)
 define void @arm64_emit_sub_imm(ptr %jb, i32 %rd, i32 %rn, i32 %imm12) {
 entry:
+  %in_range = icmp ule i32 %imm12, 4095
+  br i1 %in_range, label %fast, label %large
+
+fast:
   %im = and i32 %imm12, 4095
   %is = shl i32 %im, 10
   %rs = shl i32 %rn, 5
@@ -279,6 +324,12 @@ entry:
   %w1 = or i32 %w0, %rs
   %w2 = or i32 %w1, %rd
   call void @jit_buf_emit_u32(ptr %jb, i32 %w2)
+  ret void
+
+large:
+  %imm64 = zext i32 %imm12 to i64
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 15, i64 %imm64)
+  call void @arm64_emit_sub_reg(ptr %jb, i32 %rd, i32 %rn, i32 15)
   ret void
 }
 
@@ -691,13 +742,17 @@ entry:
   %v_ptr = getelementptr %struct.BeamOp, ptr %op, i64 0, i32 1
   %tag = load i64, ptr %t_ptr, align 8
   %val = load i64, ptr %v_ptr, align 8
-  switch i64 %tag, label %load_nil [
+  switch i64 %tag, label %bad_op [
     i64 1, label %load_int
     i64 2, label %load_atom
     i64 3, label %load_x
     i64 4, label %load_y
     i64 8, label %load_lit
   ]
+
+bad_op:
+  call void @jit_buf_mark_overflow(ptr %jb)
+  ret void
 
 load_int:
   ; Small int: (val << 4) | 0xF
@@ -1466,15 +1521,15 @@ op_is_eq_exact:
   call void @arm64_emit_and_reg(ptr %jb, i32 9, i32 1, i32 10)
   call void @arm64_emit_cmp_reg(ptr %jb, i32 9, i32 10)
   call void @arm64_emit_bcond_label(ptr %jb, i32 0, i64 %ee_fail)
-  ; Both non-immediate (list/boxed): structural compare
+  ; Both non-immediate (list/boxed): exact structural equality (=:=)
   call void @arm64_emit_sync_out(ptr %jb)
-  %ee_cmp_i = ptrtoint ptr @jit_helper_term_cmp to i64
-  call void @arm64_emit_mov_imm64(ptr %jb, i32 9, i64 %ee_cmp_i)
+  %ee_eq_i = ptrtoint ptr @jit_helper_term_eq_exact to i64
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 9, i64 %ee_eq_i)
   call void @arm64_emit_blr(ptr %jb, i32 9)
   call void @arm64_emit_sync_in(ptr %jb)
   call void @arm64_emit_movz(ptr %jb, i32 10, i32 0, i32 0)
   call void @arm64_emit_cmp_reg(ptr %jb, i32 0, i32 10)
-  call void @arm64_emit_bcond_label(ptr %jb, i32 1, i64 %ee_fail)
+  call void @arm64_emit_bcond_label(ptr %jb, i32 0, i64 %ee_fail) ; b.eq 0 -> fail
   call void @arm64_patch_bcond_here(ptr %jb, i64 %ee_ok)
   br label %decode_loop
 
@@ -1488,7 +1543,28 @@ op_is_ne_exact:
   call void @arm64_emit_load_op(ptr %jb, ptr %mod, ptr %op1, i32 0)
   call void @arm64_emit_load_op(ptr %jb, ptr %mod, ptr %op2, i32 1)
   call void @arm64_emit_cmp_reg(ptr %jb, i32 0, i32 1)
-  call void @arm64_emit_bcond_label(ptr %jb, i32 0, i64 %nee_fail)
+  call void @arm64_emit_bcond_label(ptr %jb, i32 0, i64 %nee_fail) ; same word -> fail
+  ; If either is immediate (tag == 3) and words differ -> definitely not equal -> done!
+  call void @arm64_emit_movz(ptr %jb, i32 10, i32 3, i32 0)
+  call void @arm64_emit_and_reg(ptr %jb, i32 9, i32 0, i32 10)
+  call void @arm64_emit_cmp_reg(ptr %jb, i32 9, i32 10)
+  %nee_ok1 = call i64 @jit_buf_cursor(ptr %jb)
+  call void @arm64_emit_b_cond(ptr %jb, i32 0, i32 0)
+  call void @arm64_emit_and_reg(ptr %jb, i32 9, i32 1, i32 10)
+  call void @arm64_emit_cmp_reg(ptr %jb, i32 9, i32 10)
+  %nee_ok2 = call i64 @jit_buf_cursor(ptr %jb)
+  call void @arm64_emit_b_cond(ptr %jb, i32 0, i32 0)
+  ; Both non-immediate: structural exact equality check
+  call void @arm64_emit_sync_out(ptr %jb)
+  %nee_eq_i = ptrtoint ptr @jit_helper_term_eq_exact to i64
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 9, i64 %nee_eq_i)
+  call void @arm64_emit_blr(ptr %jb, i32 9)
+  call void @arm64_emit_sync_in(ptr %jb)
+  call void @arm64_emit_movz(ptr %jb, i32 10, i32 0, i32 0)
+  call void @arm64_emit_cmp_reg(ptr %jb, i32 0, i32 10)
+  call void @arm64_emit_bcond_label(ptr %jb, i32 1, i64 %nee_fail) ; b.ne 0 (equal) -> fail
+  call void @arm64_patch_bcond_here(ptr %jb, i64 %nee_ok1)
+  call void @arm64_patch_bcond_here(ptr %jb, i64 %nee_ok2)
   br label %decode_loop
 
 ; --- 45: is_integer Fail Src ---
@@ -1498,10 +1574,26 @@ op_is_integer:
   %ii_fail_p = getelementptr %struct.BeamOp, ptr %op0, i64 0, i32 1
   %ii_fail = load i64, ptr %ii_fail_p, align 8
   call void @arm64_emit_load_op(ptr %jb, ptr %mod, ptr %op1, i32 9)
+  ; Fast path: small int (v & 0xF) == 0xF
   call void @arm64_emit_movz(ptr %jb, i32 10, i32 15, i32 0)
   call void @arm64_emit_and_reg(ptr %jb, i32 11, i32 9, i32 10)
   call void @arm64_emit_cmp_reg(ptr %jb, i32 11, i32 10)
+  %ii_ok = call i64 @jit_buf_cursor(ptr %jb)
+  call void @arm64_emit_b_cond(ptr %jb, i32 0, i32 0) ; b.eq .done
+  ; Slow path: boxed bignum (v & 3) == 2 && (header & 0x3B) == 0x08
+  call void @arm64_emit_movz(ptr %jb, i32 10, i32 3, i32 0)
+  call void @arm64_emit_and_reg(ptr %jb, i32 11, i32 9, i32 10)
+  call void @arm64_emit_movz(ptr %jb, i32 10, i32 2, i32 0)
+  call void @arm64_emit_cmp_reg(ptr %jb, i32 11, i32 10)
   call void @arm64_emit_bcond_label(ptr %jb, i32 1, i64 %ii_fail)
+  call void @arm64_emit_sub_imm(ptr %jb, i32 9, i32 9, i32 2)
+  call void @arm64_emit_ldr(ptr %jb, i32 9, i32 9, i32 0)
+  call void @arm64_emit_movz(ptr %jb, i32 10, i32 59, i32 0) ; 0x3B
+  call void @arm64_emit_and_reg(ptr %jb, i32 9, i32 9, i32 10)
+  call void @arm64_emit_movz(ptr %jb, i32 10, i32 8, i32 0)  ; 0x08 (POS_BIG / NEG_BIG)
+  call void @arm64_emit_cmp_reg(ptr %jb, i32 9, i32 10)
+  call void @arm64_emit_bcond_label(ptr %jb, i32 1, i64 %ii_fail)
+  call void @arm64_patch_bcond_here(ptr %jb, i64 %ii_ok)
   br label %decode_loop
 
 ; --- 48: is_atom Fail Src ---
@@ -2018,7 +2110,9 @@ unsupported_op:
 ; =============================================================================
 finish_compile:
   %had_unsup = load i64, ptr %has_unsupported, align 8
-  %is_unsup = icmp ne i64 %had_unsup, 0
+  %had_ovf = call i64 @jit_buf_overflowed(ptr %jb)
+  %bad_comp = or i64 %had_unsup, %had_ovf
+  %is_unsup = icmp ne i64 %bad_comp, 0
   br i1 %is_unsup, label %abort_jit, label %patch_relocs
 
 abort_jit:

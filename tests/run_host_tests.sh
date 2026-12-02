@@ -21,6 +21,7 @@ TESTS=(
     t04_funs_exc
     t05_concurrency
     t06_jit_bench
+    t08_bug_hunt
 )
 
 PASS=0

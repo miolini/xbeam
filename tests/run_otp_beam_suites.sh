@@ -29,15 +29,17 @@ SUITES=(
     guard_SUITE
     exception_SUITE
     fun_SUITE
+    monitor_SUITE
+    bs_match_int_SUITE
 )
 
-echo "=== Compiling CT shims + 10 unmodified official Erlang/OTP 28 BEAM suites ==="
+echo "=== Compiling CT shims + 12 unmodified official Erlang/OTP 28 BEAM suites ==="
 "$ERLC" -o "$OUT_DIR" tests/ct.erl tests/test_server.erl tests/otp_ct_runner.erl
 for s in "${SUITES[@]}"; do
     "$ERLC" -o "$OUT_DIR" "$OTP_TEST_DIR/$s.erl" 2>/dev/null
 done
 
-echo "=== Running 41 official OTP 28 BEAM emulator testcases in xbeam (--smp 4 --numa 2) ==="
+echo "=== Running 50 official OTP 28 BEAM emulator testcases in xbeam (--smp 4 --numa 2) ==="
 OUTPUT=$("$XBEAM" --smp 4 --numa 2 \
     -pa "$OUT_DIR" \
     -pa "$OTP_STDLIB_EBIN" \
@@ -46,9 +48,9 @@ OUTPUT=$("$XBEAM" --smp 4 --numa 2 \
 
 echo "$OUTPUT"
 
-if echo "$OUTPUT" | grep -Fq "OTP_SUITES_SUMMARY suites=10 pass=41 fail=0"; then
-    echo "PASS [Official OTP 28 BEAM Emulator Suites] 41/41 testcases across 10 unmodified suites PASSED!"
+if echo "$OUTPUT" | grep -Fq "OTP_SUITES_SUMMARY suites=12 pass=50 fail=0"; then
+    echo "PASS [Official OTP 28 BEAM Emulator Suites] 50/50 testcases across 12 unmodified suites PASSED!"
 else
-    echo "FAIL [Official OTP 28 BEAM Emulator Suites] expected pass=41 fail=0"
+    echo "FAIL [Official OTP 28 BEAM Emulator Suites] expected pass=50 fail=0"
     exit 1
 fi
