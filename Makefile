@@ -107,7 +107,7 @@ $(UNI_X86_ELF): $(COMMON_IR) $(UNI_X86_IR) $(UNI_X86_LD)
 	python3 scripts/pack_bundle.py $(BUNDLE_X86_LL) $(BUNDLE_BEAMS)
 	$(LLVM_LINK) $(COMMON_IR) $(UNI_X86_IR) $(BUNDLE_X86_LL) -o $(BUILD_DIR)/unikernel-x86_64/xbeam.bc
 	$(OPT) $(OPT_LEVEL) $(BUILD_DIR)/unikernel-x86_64/xbeam.bc -o $(BUILD_DIR)/unikernel-x86_64/xbeam.opt.bc
-	$(LLC) -mtriple=x86_64-unknown-none-elf -relocation-model=static -code-model=small -mattr=-red-zone -filetype=obj \
+	$(LLC) -mtriple=x86_64-unknown-none-elf -relocation-model=static -code-model=small -filetype=obj \
 		$(BUILD_DIR)/unikernel-x86_64/xbeam.opt.bc -o $(BUILD_DIR)/unikernel-x86_64/xbeam.o
 	$(LLD) -T $(UNI_X86_LD) -nostdlib --gc-sections \
 		$(BUILD_DIR)/unikernel-x86_64/xbeam.o -o $(UNI_X86_ELF)

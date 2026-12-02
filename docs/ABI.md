@@ -313,6 +313,7 @@ declare i64  @gc_collect(ptr %proc, i64 %need_words, i64 %live_x) ; 0=ok
 ; Slice return codes: 0=YIELD (reductions exhausted), 1=WAIT (blocked on receive),
 ;                     2=EXIT (process terminated), 3=TRAP
 declare i64  @beam_exec_slice(ptr %proc)
+declare i64  @beam_interp_fallback(ptr %proc)             ; JIT fallback to interpreter at proc->ip
 declare i64  @bif_dispatch(ptr %proc, i64 %mod_atom, i64 %fun_atom, i64 %arity)
 declare i64  @term_compare(i64 %a, i64 %b)                ; -1, 0, +1
 declare void @term_print(i64 %term)

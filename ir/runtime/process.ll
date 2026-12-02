@@ -1,0 +1,1154 @@
+; =============================================================================
+; xbeam SMP/NUMA Runtime — Lightweight Process Lifecycle, Mailbox & Registry
+; =============================================================================
+; Target-independent LLVM 23 IR (opaque pointers, no target triple/datalayout).
+; Adheres strictly to docs/ABI.md.
+
+%struct.Process = type {
+  i64,            ; 0  (+0)    pid           - tagged local PID
+  i64,            ; 1  (+8)    status        - 0=FREE, 1=RUNNABLE, 2=RUNNING, 3=WAITING, 4=EXITED, 5=SUSPENDED
+  i64,            ; 2  (+16)   fcalls        - remaining reductions (default slice = 4000)
+  i64,            ; 3  (+24)   flags         - bit0=trap_exit, bit1=exiting
+  ptr,            ; 4  (+32)   heap          - active heap base
+  ptr,            ; 5  (+40)   htop          - heap allocation cursor (grows up)
+  ptr,            ; 6  (+48)   stop          - stack pointer (grows down from hend)
+  ptr,            ; 7  (+56)   hend          - end of heap+stack region
+  i64,            ; 8  (+64)   heap_sz       - total words in heap+stack
+  ptr,            ; 9  (+72)   old_heap      - old-generation heap base
+  ptr,            ; 10 (+80)   old_htop      - old-generation allocation cursor
+  ptr,            ; 11 (+88)   old_hend      - old-generation end
+  ptr,            ; 12 (+96)   cp            - continuation pointer (return address)
+  ptr,            ; 13 (+104)  ip            - current instruction pointer (bytecode or JIT)
+  ptr,            ; 14 (+112)  current_mod   - %struct.Module*
+  i64,            ; 15 (+120)  arity         - live X register count across yields
+  i64,            ; 16 (+128)  exc_class     - exception class atom (0 = none)
+  i64,            ; 17 (+136)  exc_reason    - exception reason Eterm
+  i64,            ; 18 (+144)  catches       - active catch depth
+  ptr,            ; 19 (+152)  mbuf_head     - mailbox head (%struct.Message*)
+  ptr,            ; 20 (+160)  mbuf_tail     - mailbox tail (%struct.Message*)
+  ptr,            ; 21 (+168)  mbuf_save     - mailbox receive cursor (%struct.Message*)
+  i64,            ; 22 (+176)  mbuf_lock     - atomic spinlock (0=unlocked, 1=locked)
+  i64,            ; 23 (+184)  mbuf_len      - number of queued messages
+  i64,            ; 24 (+192)  timeout_ns    - receive timeout deadline in ns (0 = none)
+  ptr,            ; 25 (+200)  scheduler     - owning %struct.Scheduler*
+  i64,            ; 26 (+208)  numa_node     - home NUMA node ID
+  ptr,            ; 27 (+216)  rq_next       - next %struct.Process* in run queue
+  ptr,            ; 28 (+224)  links         - linked/monitored PIDs list (%struct.LinkNode*)
+  ptr,            ; 29 (+232)  pdict         - process dictionary pointer
+  [256 x i64],    ; 30 (+240)  xregs         - X0..X255 BEAM registers (2048 bytes)
+  [16 x double]   ; 31 (+2288) fregs         - F0..F15 float registers (128 bytes)
+}
+
+%struct.Message = type {
+  ptr,            ; 0 (+0)  next       - next %struct.Message*
+  i64,            ; 1 (+8)  term       - tagged Eterm payload
+  ptr,            ; 2 (+16) heap_base  - off-heap fragment base (or null)
+  i64             ; 3 (+24) heap_words - size of off-heap fragment in words
+}
+
+%struct.NumaNode = type {
+  i64,            ; 0 (+0)  node_id
+  i64,            ; 1 (+8)  cpu_count
+  ptr,            ; 2 (+16) schedulers
+  ptr,            ; 3 (+24) mem_pool
+  i64,            ; 4 (+32) mem_pool_lock
+  i64,            ; 5 (+40) alloc_pages_total
+  i64,            ; 6 (+48) proc_count
+  i64             ; 7 (+56) reserved
+}
+
+%struct.Export = type {
+  i64,            ; 0 (+0)  mod_atom
+  i64,            ; 1 (+8)  fun_atom
+  i64,            ; 2 (+16) arity
+  i64,            ; 3 (+24) label
+  ptr,            ; 4 (+32) module
+  ptr,            ; 5 (+40) code_ptr
+  ptr,            ; 6 (+48) jit_ptr
+  ptr             ; 7 (+56) bif_ptr
+}
+
+; Internal link/monitor list node (32 bytes)
+%struct.LinkNode = type {
+  ptr,            ; 0 (+0)  next
+  i64,            ; 1 (+8)  kind       - 0=link, 1=monitor_out, 2=monitor_in
+  i64,            ; 2 (+16) target_pid - tagged PID
+  i64             ; 3 (+24) ref_term   - monitor ref Eterm (0 for links)
+}
+
+; External declarations: NUMA allocator (ir/runtime/numa.ll)
+declare i64  @numa_node_count()
+declare ptr  @numa_get_node(i64 %node_id)
+declare ptr  @numa_alloc_pages(i64 %numa_node, i64 %num_pages)
+declare void @numa_free_pages(i64 %numa_node, ptr %addr, i64 %num_pages)
+declare ptr  @numa_alloc_bytes(i64 %numa_node, i64 %bytes)
+declare ptr  @numa_alloc_msg(i64 %numa_node)
+declare void @numa_free_msg(i64 %numa_node, ptr %msg)
+declare void @rt_memzero(ptr %dst, i64 %bytes)
+
+; External declarations: Scheduler (ir/runtime/scheduler.ll)
+declare void @sched_enqueue(ptr %proc)
+
+; External declarations: Core BEAM VM (ir/core/)
+declare ptr  @beam_find_export(i64 %mod_atom, i64 %fun_atom, i64 %arity)
+
+; =============================================================================
+; Global Process Table & Process Registry
+; =============================================================================
+
+; Lock-free 65536-slot PID -> %struct.Process* table (512 KB in BSS)
+@g_proc_table = global [65536 x ptr] zeroinitializer, align 8
+@g_next_pid   = global i64 1, align 8
+@g_alive_procs = global i64 0, align 8
+
+; Process name registry (1024 entries: atom -> pid)
+@g_reg_atoms  = global [1024 x i64] zeroinitializer, align 8
+@g_reg_pids   = global [1024 x i64] zeroinitializer, align 8
+@g_reg_lock   = global i64 0, align 8
+
+; =============================================================================
+; Internal Spinlock Helpers
+; =============================================================================
+
+define internal void @proc_spin_lock(ptr %lock_ptr) #0 {
+entry:
+  br label %try_lock
+
+try_lock:
+  %old = atomicrmw xchg ptr %lock_ptr, i64 1 acquire, align 8
+  %ok = icmp eq i64 %old, 0
+  br i1 %ok, label %done, label %spin
+
+spin:
+  %v = load atomic i64, ptr %lock_ptr monotonic, align 8
+  %free = icmp eq i64 %v, 0
+  br i1 %free, label %try_lock, label %spin
+
+done:
+  ret void
+}
+
+define internal void @proc_spin_unlock(ptr %lock_ptr) #0 {
+entry:
+  store atomic i64 0, ptr %lock_ptr release, align 8
+  ret void
+}
+
+; =============================================================================
+; Initialization & Process Count
+; =============================================================================
+
+define void @proc_init() #0 {
+entry:
+  store atomic i64 1, ptr @g_next_pid release, align 8
+  store atomic i64 0, ptr @g_alive_procs release, align 8
+  store atomic i64 0, ptr @g_reg_lock release, align 8
+  ret void
+}
+
+define i64 @proc_alive_count() #0 {
+entry:
+  %c = load atomic i64, ptr @g_alive_procs acquire, align 8
+  ret i64 %c
+}
+
+; =============================================================================
+; NUMA-Aware Placement Policy for Spawn
+; =============================================================================
+; Prefers parent's local NUMA node by default, and load-balances across NUMA
+; nodes when parent's node has > 1 more active processes than the least-loaded
+; node.
+
+define internal i64 @proc_pick_numa_node(ptr %parent) #0 {
+entry:
+  %nnodes = call i64 @numa_node_count()
+  %single = icmp ule i64 %nnodes, 1
+  br i1 %single, label %ret_zero, label %check_parent
+
+ret_zero:
+  ret i64 0
+
+check_parent:
+  %no_parent = icmp eq ptr %parent, null
+  br i1 %no_parent, label %ret_zero, label %scan_init
+
+scan_init:
+  %pnode_ptr = getelementptr inbounds %struct.Process, ptr %parent, i64 0, i32 26
+  %pnode = load i64, ptr %pnode_ptr, align 8
+  %pnode_struct = call ptr @numa_get_node(i64 %pnode)
+  %pcnt_ptr = getelementptr inbounds %struct.NumaNode, ptr %pnode_struct, i64 0, i32 6
+  %parent_cnt = load atomic i64, ptr %pcnt_ptr monotonic, align 8
+  br label %scan_loop
+
+scan_loop:
+  %i = phi i64 [ 0, %scan_init ], [ %i_next, %scan_loop ]
+  %best_node = phi i64 [ %pnode, %scan_init ], [ %best_node_next, %scan_loop ]
+  %best_cnt = phi i64 [ %parent_cnt, %scan_init ], [ %best_cnt_next, %scan_loop ]
+
+  %nstruct = call ptr @numa_get_node(i64 %i)
+  %cnt_ptr = getelementptr inbounds %struct.NumaNode, ptr %nstruct, i64 0, i32 6
+  %cnt = load atomic i64, ptr %cnt_ptr monotonic, align 8
+
+  %is_less = icmp slt i64 %cnt, %best_cnt
+  %best_node_next = select i1 %is_less, i64 %i, i64 %best_node
+  %best_cnt_next = select i1 %is_less, i64 %cnt, i64 %best_cnt
+
+  %i_next = add nuw i64 %i, 1
+  %more = icmp ult i64 %i_next, %nnodes
+  br i1 %more, label %scan_loop, label %decide
+
+decide:
+  ; Balance across NUMA nodes if parent node has > 1 more process than min node
+  %threshold = add i64 %best_cnt_next, 1
+  %should_balance = icmp sgt i64 %parent_cnt, %threshold
+  %chosen = select i1 %should_balance, i64 %best_node_next, i64 %pnode
+  ret i64 %chosen
+}
+
+; =============================================================================
+; Process Lookup (ABI: @proc_lookup)
+; =============================================================================
+
+define ptr @proc_lookup(i64 %pid) #0 {
+entry:
+  ; Verify TAG_IMMED1_PID (low 4 bits == 0x3)
+  %tag = and i64 %pid, 15
+  %is_pid = icmp eq i64 %tag, 3
+  br i1 %is_pid, label %lookup, label %ret_null
+
+lookup:
+  %pid_num = lshr i64 %pid, 4
+  %slot = and i64 %pid_num, 65535
+  %slot_ptr = getelementptr inbounds [65536 x ptr], ptr @g_proc_table, i64 0, i64 %slot
+  %proc = load atomic ptr, ptr %slot_ptr acquire, align 8
+  %is_null = icmp eq ptr %proc, null
+  br i1 %is_null, label %ret_null, label %verify
+
+verify:
+  %p_pid_ptr = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 0
+  %p_pid = load i64, ptr %p_pid_ptr, align 8
+  %pid_match = icmp eq i64 %p_pid, %pid
+  br i1 %pid_match, label %check_alive, label %ret_null
+
+check_alive:
+  %st_ptr = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 1
+  %st = load atomic i64, ptr %st_ptr monotonic, align 8
+  %exited = icmp eq i64 %st, 4
+  br i1 %exited, label %ret_null, label %ret_proc
+
+ret_proc:
+  ret ptr %proc
+
+ret_null:
+  ret ptr null
+}
+
+; =============================================================================
+; Process Spawn (ABI: @proc_spawn)
+; =============================================================================
+
+define i64 @proc_spawn(ptr %parent, i64 %mod_atom, i64 %fun_atom, i64 %arity, ptr %args) #0 {
+entry:
+  ; Resolve target MFA export
+  %exp = call ptr @beam_find_export(i64 %mod_atom, i64 %fun_atom, i64 %arity)
+  %no_exp = icmp eq ptr %exp, null
+  br i1 %no_exp, label %ret_fail, label %alloc_pcb
+
+alloc_pcb:
+  %target_node = call i64 @proc_pick_numa_node(ptr %parent)
+
+  ; Allocate 1 page (4096 bytes) for %struct.Process (2416 bytes, zero-initialized)
+  %proc = call ptr @numa_alloc_pages(i64 %target_node, i64 1)
+  %no_pcb = icmp eq ptr %proc, null
+  br i1 %no_pcb, label %ret_fail, label %alloc_heap
+
+alloc_heap:
+  ; Allocate 2 pages (8192 bytes = 1024 words) for initial heap+stack
+  %heap = call ptr @numa_alloc_pages(i64 %target_node, i64 2)
+  %no_heap = icmp eq ptr %heap, null
+  br i1 %no_heap, label %fail_free_pcb, label %init_proc
+
+fail_free_pcb:
+  call void @numa_free_pages(i64 %target_node, ptr %proc, i64 1)
+  br label %ret_fail
+
+init_proc:
+  ; Assign unique tagged PID: (pid_num << 4) | 3
+  %pid_num = atomicrmw add ptr @g_next_pid, i64 1 monotonic, align 8
+  %pid_shifted = shl i64 %pid_num, 4
+  %pid = or i64 %pid_shifted, 3
+
+  ; Initialize %struct.Process fields
+  %f_pid = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 0
+  store i64 %pid, ptr %f_pid, align 8
+
+  %f_status = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 1
+  store atomic i64 1, ptr %f_status release, align 8  ; 1 = RUNNABLE
+
+  %f_fcalls = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 2
+  store i64 4000, ptr %f_fcalls, align 8
+
+  ; Heap + stack growing toward each other (8192 bytes = 1024 words)
+  %hend = getelementptr inbounds i8, ptr %heap, i64 8192
+  %f_heap = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 4
+  store ptr %heap, ptr %f_heap, align 8
+  %f_htop = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 5
+  store ptr %heap, ptr %f_htop, align 8
+  %f_stop = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 6
+  store ptr %hend, ptr %f_stop, align 8
+  %f_hend = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 7
+  store ptr %hend, ptr %f_hend, align 8
+  %f_heap_sz = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 8
+  store i64 1024, ptr %f_heap_sz, align 8
+
+  ; Set entry point from %struct.Export
+  %exp_mod_ptr = getelementptr inbounds %struct.Export, ptr %exp, i64 0, i32 4
+  %exp_mod = load ptr, ptr %exp_mod_ptr, align 8
+  %exp_code_ptr = getelementptr inbounds %struct.Export, ptr %exp, i64 0, i32 5
+  %exp_code = load ptr, ptr %exp_code_ptr, align 8
+
+  %f_cp = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 12
+  store ptr null, ptr %f_cp, align 8
+  %f_ip = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 13
+  store ptr %exp_code, ptr %f_ip, align 8
+  %f_mod = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 14
+  store ptr %exp_mod, ptr %f_mod, align 8
+
+  %f_arity = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 15
+  store i64 %arity, ptr %f_arity, align 8
+
+  %f_numa = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 26
+  store i64 %target_node, ptr %f_numa, align 8
+
+  ; Copy arguments into xregs[0..arity-1]
+  %has_args = icmp ne ptr %args, null
+  %pos_arity = icmp sgt i64 %arity, 0
+  %do_copy = and i1 %has_args, %pos_arity
+  br i1 %do_copy, label %copy_args_init, label %register_proc
+
+copy_args_init:
+  %gt_max = icmp sgt i64 %arity, 256
+  %copy_cnt = select i1 %gt_max, i64 256, i64 %arity
+  br label %copy_args_loop
+
+copy_args_loop:
+  %ai = phi i64 [ 0, %copy_args_init ], [ %ai_next, %copy_args_loop ]
+  %src_arg_ptr = getelementptr inbounds i64, ptr %args, i64 %ai
+  %arg_val = load i64, ptr %src_arg_ptr, align 8
+  %dst_xreg = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 30, i64 %ai
+  store i64 %arg_val, ptr %dst_xreg, align 8
+  %ai_next = add nuw i64 %ai, 1
+  %more_args = icmp ult i64 %ai_next, %copy_cnt
+  br i1 %more_args, label %copy_args_loop, label %register_proc
+
+register_proc:
+  ; Insert into lock-free global process table
+  %slot = and i64 %pid_num, 65535
+  %slot_ptr = getelementptr inbounds [65536 x ptr], ptr @g_proc_table, i64 0, i64 %slot
+  store atomic ptr %proc, ptr %slot_ptr release, align 8
+
+  ; Increment global alive count & NUMA node proc_count
+  %old_alive = atomicrmw add ptr @g_alive_procs, i64 1 seq_cst, align 8
+  %node_struct = call ptr @numa_get_node(i64 %target_node)
+  %ncnt_ptr = getelementptr inbounds %struct.NumaNode, ptr %node_struct, i64 0, i32 6
+  %old_ncnt = atomicrmw add ptr %ncnt_ptr, i64 1 monotonic, align 8
+
+  ; Schedule on a scheduler belonging to target_node
+  call void @sched_enqueue(ptr %proc)
+  ret i64 %pid
+
+ret_fail:
+  ret i64 0
+}
+
+; =============================================================================
+; Deep Term Copy for Cross-Process Messaging (Isolated Heaps)
+; =============================================================================
+
+define internal i64 @term_copy_size(i64 %term) #0 {
+entry:
+  %ptag = and i64 %term, 3
+  %is_list = icmp eq i64 %ptag, 1
+  br i1 %is_list, label %size_list, label %check_boxed
+
+check_boxed:
+  %is_boxed = icmp eq i64 %ptag, 2
+  br i1 %is_boxed, label %size_boxed, label %ret_zero
+
+ret_zero:
+  ret i64 0
+
+size_list:
+  ; Iteratively walk list spine to avoid deep recursion on long lists
+  br label %list_loop
+
+list_loop:
+  %cur = phi i64 [ %term, %size_list ], [ %tail, %list_cont ]
+  %acc = phi i64 [ 0, %size_list ], [ %acc_next, %list_cont ]
+  %cell_int = and i64 %cur, -4
+  %cell_ptr = inttoptr i64 %cell_int to ptr
+  %hd = load i64, ptr %cell_ptr, align 8
+  %tl_ptr = getelementptr inbounds i64, ptr %cell_ptr, i64 1
+  %tail = load i64, ptr %tl_ptr, align 8
+
+  %hd_sz = call i64 @term_copy_size(i64 %hd)
+  %acc1 = add i64 %acc, 2
+  %acc_next = add i64 %acc1, %hd_sz
+
+  %tl_tag = and i64 %tail, 3
+  %tl_is_list = icmp eq i64 %tl_tag, 1
+  br i1 %tl_is_list, label %list_cont, label %list_end
+
+list_cont:
+  br label %list_loop
+
+list_end:
+  %tl_sz = call i64 @term_copy_size(i64 %tail)
+  %total = add i64 %acc_next, %tl_sz
+  ret i64 %total
+
+size_boxed:
+  %b_int = and i64 %term, -4
+  %b_ptr = inttoptr i64 %b_int to ptr
+  %hdr = load i64, ptr %b_ptr, align 8
+  %subtag = and i64 %hdr, 63
+  %arity = lshr i64 %hdr, 6
+  %base_sz = add i64 %arity, 1
+
+  ; Tuple (TAG_HEADER_ARITYVAL = 0x00)
+  %is_tuple = icmp eq i64 %subtag, 0
+  br i1 %is_tuple, label %scan_tuple, label %check_map
+
+scan_tuple:
+  %tup_empty = icmp eq i64 %arity, 0
+  br i1 %tup_empty, label %ret_base, label %tuple_loop
+
+tuple_loop:
+  %ti = phi i64 [ 1, %scan_tuple ], [ %ti_next, %tuple_loop ]
+  %tacc = phi i64 [ %base_sz, %scan_tuple ], [ %tacc_next, %tuple_loop ]
+  %ep = getelementptr inbounds i64, ptr %b_ptr, i64 %ti
+  %ev = load i64, ptr %ep, align 8
+  %esz = call i64 @term_copy_size(i64 %ev)
+  %tacc_next = add i64 %tacc, %esz
+  %ti_next = add nuw i64 %ti, 1
+  %tmore = icmp ule i64 %ti_next, %arity
+  br i1 %tmore, label %tuple_loop, label %tuple_done
+
+tuple_done:
+  ret i64 %tacc_next
+
+check_map:
+  ; Map (TAG_HEADER_MAP = 0x2C = 44): word 1 is size, words 2..1+2*size are keys & values
+  %is_map = icmp eq i64 %subtag, 44
+  br i1 %is_map, label %scan_map, label %check_fun
+
+scan_map:
+  %msz_ptr = getelementptr inbounds i64, ptr %b_ptr, i64 1
+  %msz = load i64, ptr %msz_ptr, align 8
+  %mcount = shl i64 %msz, 1
+  %m_empty = icmp eq i64 %mcount, 0
+  br i1 %m_empty, label %ret_base, label %map_loop
+
+map_loop:
+  %mi = phi i64 [ 0, %scan_map ], [ %mi_next, %map_loop ]
+  %macc = phi i64 [ %base_sz, %scan_map ], [ %macc_next, %map_loop ]
+  %m_idx = add i64 %mi, 2
+  %mp = getelementptr inbounds i64, ptr %b_ptr, i64 %m_idx
+  %mv = load i64, ptr %mp, align 8
+  %msz_e = call i64 @term_copy_size(i64 %mv)
+  %macc_next = add i64 %macc, %msz_e
+  %mi_next = add nuw i64 %mi, 1
+  %mmore = icmp ult i64 %mi_next, %mcount
+  br i1 %mmore, label %map_loop, label %map_done
+
+map_done:
+  ret i64 %macc_next
+
+check_fun:
+  ; Fun (TAG_HEADER_FUN = 0x14 = 20): free vars start at word 3
+  %is_fun = icmp eq i64 %subtag, 20
+  br i1 %is_fun, label %scan_fun, label %check_subbits
+
+scan_fun:
+  %has_free = icmp ugt i64 %arity, 2
+  br i1 %has_free, label %fun_loop, label %ret_base
+
+fun_loop:
+  %fi = phi i64 [ 3, %scan_fun ], [ %fi_next, %fun_loop ]
+  %facc = phi i64 [ %base_sz, %scan_fun ], [ %facc_next, %fun_loop ]
+  %fp = getelementptr inbounds i64, ptr %b_ptr, i64 %fi
+  %fv = load i64, ptr %fp, align 8
+  %fsz = call i64 @term_copy_size(i64 %fv)
+  %facc_next = add i64 %facc, %fsz
+  %fi_next = add nuw i64 %fi, 1
+  %fmore = icmp ule i64 %fi_next, %arity
+  br i1 %fmore, label %fun_loop, label %fun_done
+
+fun_done:
+  ret i64 %facc_next
+
+check_subbits:
+  ; Sub-bitstring (TAG_HEADER_SUB_BITS = 0x24 = 36): word 3 is orig_boxed_term
+  %is_sub = icmp eq i64 %subtag, 36
+  br i1 %is_sub, label %scan_sub, label %ret_base
+
+scan_sub:
+  %orig_ptr = getelementptr inbounds i64, ptr %b_ptr, i64 3
+  %orig = load i64, ptr %orig_ptr, align 8
+  %orig_sz = call i64 @term_copy_size(i64 %orig)
+  %sub_tot = add i64 %base_sz, %orig_sz
+  ret i64 %sub_tot
+
+ret_base:
+  ; Float, Bignum, Ref, HeapBits, BinRef: flat 1 + arity words
+  ret i64 %base_sz
+}
+
+define internal i64 @term_copy_into(i64 %term, ptr %cursor_ptr) #0 {
+entry:
+  %ptag = and i64 %term, 3
+  %is_list = icmp eq i64 %ptag, 1
+  br i1 %is_list, label %copy_list, label %check_boxed
+
+check_boxed:
+  %is_boxed = icmp eq i64 %ptag, 2
+  br i1 %is_boxed, label %copy_boxed, label %ret_immed
+
+ret_immed:
+  ret i64 %term
+
+copy_list:
+  ; Allocate first cons cell and copy spine iteratively
+  %first_dst = load ptr, ptr %cursor_ptr, align 8
+  %first_next = getelementptr inbounds i64, ptr %first_dst, i64 2
+  store ptr %first_next, ptr %cursor_ptr, align 8
+  %first_int = ptrtoint ptr %first_dst to i64
+  %first_tagged = or i64 %first_int, 1
+  br label %list_loop
+
+list_loop:
+  %cur_src = phi i64 [ %term, %copy_list ], [ %tail_src, %list_next_cell ]
+  %cur_dst = phi ptr [ %first_dst, %copy_list ], [ %new_cell, %list_next_cell ]
+
+  %src_int = and i64 %cur_src, -4
+  %src_ptr = inttoptr i64 %src_int to ptr
+  %hd_src = load i64, ptr %src_ptr, align 8
+  %tl_src_ptr = getelementptr inbounds i64, ptr %src_ptr, i64 1
+  %tail_src = load i64, ptr %tl_src_ptr, align 8
+
+  %hd_copy = call i64 @term_copy_into(i64 %hd_src, ptr %cursor_ptr)
+  store i64 %hd_copy, ptr %cur_dst, align 8
+
+  %tl_tag = and i64 %tail_src, 3
+  %tl_is_list = icmp eq i64 %tl_tag, 1
+  br i1 %tl_is_list, label %list_next_cell, label %list_tail_done
+
+list_next_cell:
+  %new_cell = load ptr, ptr %cursor_ptr, align 8
+  %after_new = getelementptr inbounds i64, ptr %new_cell, i64 2
+  store ptr %after_new, ptr %cursor_ptr, align 8
+  %nc_int = ptrtoint ptr %new_cell to i64
+  %nc_tagged = or i64 %nc_int, 1
+  %dst_tl_ptr1 = getelementptr inbounds i64, ptr %cur_dst, i64 1
+  store i64 %nc_tagged, ptr %dst_tl_ptr1, align 8
+  br label %list_loop
+
+list_tail_done:
+  %tl_copy = call i64 @term_copy_into(i64 %tail_src, ptr %cursor_ptr)
+  %dst_tl_ptr2 = getelementptr inbounds i64, ptr %cur_dst, i64 1
+  store i64 %tl_copy, ptr %dst_tl_ptr2, align 8
+  ret i64 %first_tagged
+
+copy_boxed:
+  %b_int = and i64 %term, -4
+  %b_ptr = inttoptr i64 %b_int to ptr
+  %hdr = load i64, ptr %b_ptr, align 8
+  %subtag = and i64 %hdr, 63
+  %arity = lshr i64 %hdr, 6
+  %nwords = add i64 %arity, 1
+
+  ; Reserve 1 + arity words at cursor
+  %dst = load ptr, ptr %cursor_ptr, align 8
+  %after = getelementptr inbounds i64, ptr %dst, i64 %nwords
+  store ptr %after, ptr %cursor_ptr, align 8
+  store i64 %hdr, ptr %dst, align 8
+
+  %dst_int = ptrtoint ptr %dst to i64
+  %dst_tagged = or i64 %dst_int, 2
+
+  ; Tuple (0x00)
+  %is_tuple = icmp eq i64 %subtag, 0
+  br i1 %is_tuple, label %cp_tuple, label %cp_check_map
+
+cp_tuple:
+  %te = icmp eq i64 %arity, 0
+  br i1 %te, label %cp_ret, label %cp_tuple_loop
+
+cp_tuple_loop:
+  %ti = phi i64 [ 1, %cp_tuple ], [ %ti_next, %cp_tuple_loop ]
+  %sp = getelementptr inbounds i64, ptr %b_ptr, i64 %ti
+  %sv = load i64, ptr %sp, align 8
+  %cv = call i64 @term_copy_into(i64 %sv, ptr %cursor_ptr)
+  %dp = getelementptr inbounds i64, ptr %dst, i64 %ti
+  store i64 %cv, ptr %dp, align 8
+  %ti_next = add nuw i64 %ti, 1
+  %tm = icmp ule i64 %ti_next, %arity
+  br i1 %tm, label %cp_tuple_loop, label %cp_ret
+
+cp_check_map:
+  ; Map (0x2C = 44)
+  %is_map = icmp eq i64 %subtag, 44
+  br i1 %is_map, label %cp_map, label %cp_check_fun
+
+cp_map:
+  %ms_sp = getelementptr inbounds i64, ptr %b_ptr, i64 1
+  %msz = load i64, ptr %ms_sp, align 8
+  %ms_dp = getelementptr inbounds i64, ptr %dst, i64 1
+  store i64 %msz, ptr %ms_dp, align 8
+  %mcnt = shl i64 %msz, 1
+  %me = icmp eq i64 %mcnt, 0
+  br i1 %me, label %cp_ret, label %cp_map_loop
+
+cp_map_loop:
+  %mi = phi i64 [ 0, %cp_map ], [ %mi_next, %cp_map_loop ]
+  %midx = add i64 %mi, 2
+  %msp = getelementptr inbounds i64, ptr %b_ptr, i64 %midx
+  %msv = load i64, ptr %msp, align 8
+  %mcv = call i64 @term_copy_into(i64 %msv, ptr %cursor_ptr)
+  %mdp = getelementptr inbounds i64, ptr %dst, i64 %midx
+  store i64 %mcv, ptr %mdp, align 8
+  %mi_next = add nuw i64 %mi, 1
+  %mm = icmp ult i64 %mi_next, %mcnt
+  br i1 %mm, label %cp_map_loop, label %cp_ret
+
+cp_check_fun:
+  ; Fun (0x14 = 20): copy words 1 & 2 raw, deep-copy free vars 3..arity
+  %is_fun = icmp eq i64 %subtag, 20
+  br i1 %is_fun, label %cp_fun, label %cp_check_sub
+
+cp_fun:
+  %f1s = getelementptr inbounds i64, ptr %b_ptr, i64 1
+  %f1v = load i64, ptr %f1s, align 8
+  %f1d = getelementptr inbounds i64, ptr %dst, i64 1
+  store i64 %f1v, ptr %f1d, align 8
+  %f2s = getelementptr inbounds i64, ptr %b_ptr, i64 2
+  %f2v = load i64, ptr %f2s, align 8
+  %f2d = getelementptr inbounds i64, ptr %dst, i64 2
+  store i64 %f2v, ptr %f2d, align 8
+  %fhas = icmp ugt i64 %arity, 2
+  br i1 %fhas, label %cp_fun_loop, label %cp_ret
+
+cp_fun_loop:
+  %fi = phi i64 [ 3, %cp_fun ], [ %fi_next, %cp_fun_loop ]
+  %fsp = getelementptr inbounds i64, ptr %b_ptr, i64 %fi
+  %fsv = load i64, ptr %fsp, align 8
+  %fcv = call i64 @term_copy_into(i64 %fsv, ptr %cursor_ptr)
+  %fdp = getelementptr inbounds i64, ptr %dst, i64 %fi
+  store i64 %fcv, ptr %fdp, align 8
+  %fi_next = add nuw i64 %fi, 1
+  %fm = icmp ule i64 %fi_next, %arity
+  br i1 %fm, label %cp_fun_loop, label %cp_ret
+
+cp_check_sub:
+  ; Sub-bitstring (0x24 = 36): words 1,2 raw, word 3 deep-copied
+  %is_sub = icmp eq i64 %subtag, 36
+  br i1 %is_sub, label %cp_sub, label %cp_flat
+
+cp_sub:
+  %s1s = getelementptr inbounds i64, ptr %b_ptr, i64 1
+  %s1v = load i64, ptr %s1s, align 8
+  %s1d = getelementptr inbounds i64, ptr %dst, i64 1
+  store i64 %s1v, ptr %s1d, align 8
+  %s2s = getelementptr inbounds i64, ptr %b_ptr, i64 2
+  %s2v = load i64, ptr %s2s, align 8
+  %s2d = getelementptr inbounds i64, ptr %dst, i64 2
+  store i64 %s2v, ptr %s2d, align 8
+  %s3s = getelementptr inbounds i64, ptr %b_ptr, i64 3
+  %s3v = load i64, ptr %s3s, align 8
+  %s3c = call i64 @term_copy_into(i64 %s3v, ptr %cursor_ptr)
+  %s3d = getelementptr inbounds i64, ptr %dst, i64 3
+  store i64 %s3c, ptr %s3d, align 8
+  br label %cp_ret
+
+cp_flat:
+  %flat_empty = icmp eq i64 %arity, 0
+  br i1 %flat_empty, label %cp_ret, label %cp_flat_loop
+
+cp_flat_loop:
+  %wi = phi i64 [ 1, %cp_flat ], [ %wi_next, %cp_flat_loop ]
+  %wsp = getelementptr inbounds i64, ptr %b_ptr, i64 %wi
+  %wsv = load i64, ptr %wsp, align 8
+  %wdp = getelementptr inbounds i64, ptr %dst, i64 %wi
+  store i64 %wsv, ptr %wdp, align 8
+  %wi_next = add nuw i64 %wi, 1
+  %wm = icmp ule i64 %wi_next, %arity
+  br i1 %wm, label %cp_flat_loop, label %cp_ret
+
+cp_ret:
+  ret i64 %dst_tagged
+}
+
+; =============================================================================
+; Message Send (ABI: @proc_send)
+; =============================================================================
+
+define i64 @proc_send(i64 %dest_pid, i64 %msg_term) #0 {
+entry:
+  %dest = call ptr @proc_lookup(i64 %dest_pid)
+  %is_dead = icmp eq ptr %dest, null
+  br i1 %is_dead, label %done, label %alloc_msg
+
+alloc_msg:
+  %dnode_ptr = getelementptr inbounds %struct.Process, ptr %dest, i64 0, i32 26
+  %dnode = load i64, ptr %dnode_ptr, align 8
+
+  %msg = call ptr @numa_alloc_msg(i64 %dnode)
+  %no_msg = icmp eq ptr %msg, null
+  br i1 %no_msg, label %done, label %check_copy
+
+check_copy:
+  %ptag = and i64 %msg_term, 3
+  %is_heap_term = icmp eq i64 %ptag, 1
+  %is_boxed = icmp eq i64 %ptag, 2
+  %need_copy = or i1 %is_heap_term, %is_boxed
+  br i1 %need_copy, label %do_copy, label %store_immed
+
+do_copy:
+  %words = call i64 @term_copy_size(i64 %msg_term)
+  %has_words = icmp ugt i64 %words, 0
+  br i1 %has_words, label %alloc_frag, label %store_immed
+
+alloc_frag:
+  %bytes = shl i64 %words, 3
+  %frag = call ptr @numa_alloc_bytes(i64 %dnode, i64 %bytes)
+  %frag_ok = icmp ne ptr %frag, null
+  br i1 %frag_ok, label %copy_frag, label %store_immed
+
+copy_frag:
+  %cursor = alloca ptr, align 8
+  store ptr %frag, ptr %cursor, align 8
+  %copied = call i64 @term_copy_into(i64 %msg_term, ptr %cursor)
+  %m_next1 = getelementptr inbounds %struct.Message, ptr %msg, i64 0, i32 0
+  store ptr null, ptr %m_next1, align 8
+  %m_term1 = getelementptr inbounds %struct.Message, ptr %msg, i64 0, i32 1
+  store i64 %copied, ptr %m_term1, align 8
+  %m_base1 = getelementptr inbounds %struct.Message, ptr %msg, i64 0, i32 2
+  store ptr %frag, ptr %m_base1, align 8
+  %m_words1 = getelementptr inbounds %struct.Message, ptr %msg, i64 0, i32 3
+  store i64 %words, ptr %m_words1, align 8
+  br label %enqueue_msg
+
+store_immed:
+  %m_next0 = getelementptr inbounds %struct.Message, ptr %msg, i64 0, i32 0
+  store ptr null, ptr %m_next0, align 8
+  %m_term0 = getelementptr inbounds %struct.Message, ptr %msg, i64 0, i32 1
+  store i64 %msg_term, ptr %m_term0, align 8
+  %m_base0 = getelementptr inbounds %struct.Message, ptr %msg, i64 0, i32 2
+  store ptr null, ptr %m_base0, align 8
+  %m_words0 = getelementptr inbounds %struct.Message, ptr %msg, i64 0, i32 3
+  store i64 0, ptr %m_words0, align 8
+  br label %enqueue_msg
+
+enqueue_msg:
+  %lock_ptr = getelementptr inbounds %struct.Process, ptr %dest, i64 0, i32 22
+  call void @proc_spin_lock(ptr %lock_ptr)
+
+  %head_ptr = getelementptr inbounds %struct.Process, ptr %dest, i64 0, i32 19
+  %tail_ptr = getelementptr inbounds %struct.Process, ptr %dest, i64 0, i32 20
+  %save_ptr = getelementptr inbounds %struct.Process, ptr %dest, i64 0, i32 21
+  %len_ptr  = getelementptr inbounds %struct.Process, ptr %dest, i64 0, i32 23
+
+  %old_tail = load ptr, ptr %tail_ptr, align 8
+  %was_empty = icmp eq ptr %old_tail, null
+  br i1 %was_empty, label %append_empty, label %append_nonempty
+
+append_empty:
+  store ptr %msg, ptr %head_ptr, align 8
+  store ptr %msg, ptr %tail_ptr, align 8
+  store ptr %msg, ptr %save_ptr, align 8
+  br label %append_done
+
+append_nonempty:
+  %ot_next = getelementptr inbounds %struct.Message, ptr %old_tail, i64 0, i32 0
+  store ptr %msg, ptr %ot_next, align 8
+  store ptr %msg, ptr %tail_ptr, align 8
+  %cur_save = load ptr, ptr %save_ptr, align 8
+  %save_is_null = icmp eq ptr %cur_save, null
+  br i1 %save_is_null, label %set_save, label %append_done
+
+set_save:
+  store ptr %msg, ptr %save_ptr, align 8
+  br label %append_done
+
+append_done:
+  %old_len = load i64, ptr %len_ptr, align 8
+  %new_len = add i64 %old_len, 1
+  store i64 %new_len, ptr %len_ptr, align 8
+  call void @proc_spin_unlock(ptr %lock_ptr)
+
+  ; Wake destination if it was WAITING (status 3 -> 1)
+  %st_ptr = getelementptr inbounds %struct.Process, ptr %dest, i64 0, i32 1
+  %cmpx = cmpxchg ptr %st_ptr, i64 3, i64 1 acq_rel acquire, align 8
+  %woke = extractvalue { i64, i1 } %cmpx, 1
+  br i1 %woke, label %do_wake, label %done
+
+do_wake:
+  call void @sched_enqueue(ptr %dest)
+  br label %done
+
+done:
+  ret i64 %msg_term
+}
+
+; =============================================================================
+; Process Registry (register / whereis / unregister)
+; =============================================================================
+
+define i64 @proc_register(i64 %name_atom, i64 %pid) #0 {
+entry:
+  call void @proc_spin_lock(ptr @g_reg_lock)
+  br label %check_dup_loop
+
+check_dup_loop:
+  %ci = phi i64 [ 0, %entry ], [ %ci_next, %check_dup_next ]
+  %free_slot = phi i64 [ -1, %entry ], [ %free_slot_next, %check_dup_next ]
+  %ap = getelementptr inbounds [1024 x i64], ptr @g_reg_atoms, i64 0, i64 %ci
+  %a = load i64, ptr %ap, align 8
+  %is_dup = icmp eq i64 %a, %name_atom
+  br i1 %is_dup, label %fail_unlock, label %check_empty
+
+check_empty:
+  %is_empty = icmp eq i64 %a, 0
+  %no_free_yet = icmp eq i64 %free_slot, -1
+  %take_free = and i1 %is_empty, %no_free_yet
+  %free_slot_next = select i1 %take_free, i64 %ci, i64 %free_slot
+  br label %check_dup_next
+
+check_dup_next:
+  %ci_next = add nuw i64 %ci, 1
+  %more = icmp ult i64 %ci_next, 1024
+  br i1 %more, label %check_dup_loop, label %insert
+
+insert:
+  %has_slot = icmp sge i64 %free_slot_next, 0
+  br i1 %has_slot, label %do_insert, label %fail_unlock
+
+do_insert:
+  %ins_a = getelementptr inbounds [1024 x i64], ptr @g_reg_atoms, i64 0, i64 %free_slot_next
+  %ins_p = getelementptr inbounds [1024 x i64], ptr @g_reg_pids, i64 0, i64 %free_slot_next
+  store i64 %name_atom, ptr %ins_a, align 8
+  store i64 %pid, ptr %ins_p, align 8
+  call void @proc_spin_unlock(ptr @g_reg_lock)
+  ret i64 1
+
+fail_unlock:
+  call void @proc_spin_unlock(ptr @g_reg_lock)
+  ret i64 0
+}
+
+define i64 @proc_whereis(i64 %name_atom) #0 {
+entry:
+  call void @proc_spin_lock(ptr @g_reg_lock)
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i_next, %next ]
+  %ap = getelementptr inbounds [1024 x i64], ptr @g_reg_atoms, i64 0, i64 %i
+  %a = load i64, ptr %ap, align 8
+  %match = icmp eq i64 %a, %name_atom
+  br i1 %match, label %found, label %next
+
+found:
+  %pp = getelementptr inbounds [1024 x i64], ptr @g_reg_pids, i64 0, i64 %i
+  %pid = load i64, ptr %pp, align 8
+  call void @proc_spin_unlock(ptr @g_reg_lock)
+  ret i64 %pid
+
+next:
+  %i_next = add nuw i64 %i, 1
+  %more = icmp ult i64 %i_next, 1024
+  br i1 %more, label %loop, label %not_found
+
+not_found:
+  call void @proc_spin_unlock(ptr @g_reg_lock)
+  ; Atom 'undefined' = 0x10B = 267
+  ret i64 267
+}
+
+define i64 @proc_unregister(i64 %name_atom) #0 {
+entry:
+  call void @proc_spin_lock(ptr @g_reg_lock)
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i_next, %next ]
+  %ap = getelementptr inbounds [1024 x i64], ptr @g_reg_atoms, i64 0, i64 %i
+  %a = load i64, ptr %ap, align 8
+  %match = icmp eq i64 %a, %name_atom
+  br i1 %match, label %found, label %next
+
+found:
+  store i64 0, ptr %ap, align 8
+  %pp = getelementptr inbounds [1024 x i64], ptr @g_reg_pids, i64 0, i64 %i
+  store i64 0, ptr %pp, align 8
+  call void @proc_spin_unlock(ptr @g_reg_lock)
+  ret i64 1
+
+next:
+  %i_next = add nuw i64 %i, 1
+  %more = icmp ult i64 %i_next, 1024
+  br i1 %more, label %loop, label %not_found
+
+not_found:
+  call void @proc_spin_unlock(ptr @g_reg_lock)
+  ret i64 0
+}
+
+define internal void @proc_unregister_pid(i64 %pid) #0 {
+entry:
+  call void @proc_spin_lock(ptr @g_reg_lock)
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i_next, %next ]
+  %pp = getelementptr inbounds [1024 x i64], ptr @g_reg_pids, i64 0, i64 %i
+  %p = load i64, ptr %pp, align 8
+  %match = icmp eq i64 %p, %pid
+  br i1 %match, label %clear, label %next
+
+clear:
+  store i64 0, ptr %pp, align 8
+  %ap = getelementptr inbounds [1024 x i64], ptr @g_reg_atoms, i64 0, i64 %i
+  store i64 0, ptr %ap, align 8
+  br label %next
+
+next:
+  %i_next = add nuw i64 %i, 1
+  %more = icmp ult i64 %i_next, 1024
+  br i1 %more, label %loop, label %done
+
+done:
+  call void @proc_spin_unlock(ptr @g_reg_lock)
+  ret void
+}
+
+; =============================================================================
+; Links & Monitors
+; =============================================================================
+
+define internal void @proc_add_link_node(ptr %proc, i64 %kind, i64 %target_pid, i64 %ref_term) #0 {
+entry:
+  %n_ptr = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 26
+  %node_id = load i64, ptr %n_ptr, align 8
+  %ln = call ptr @numa_alloc_bytes(i64 %node_id, i64 32)
+  %ok = icmp ne ptr %ln, null
+  br i1 %ok, label %fill, label %done
+
+fill:
+  %links_ptr = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 28
+  %old_head = load ptr, ptr %links_ptr, align 8
+  %f_next = getelementptr inbounds %struct.LinkNode, ptr %ln, i64 0, i32 0
+  store ptr %old_head, ptr %f_next, align 8
+  %f_kind = getelementptr inbounds %struct.LinkNode, ptr %ln, i64 0, i32 1
+  store i64 %kind, ptr %f_kind, align 8
+  %f_tpid = getelementptr inbounds %struct.LinkNode, ptr %ln, i64 0, i32 2
+  store i64 %target_pid, ptr %f_tpid, align 8
+  %f_ref = getelementptr inbounds %struct.LinkNode, ptr %ln, i64 0, i32 3
+  store i64 %ref_term, ptr %f_ref, align 8
+  store ptr %ln, ptr %links_ptr, align 8
+  br label %done
+
+done:
+  ret void
+}
+
+define i64 @proc_link(ptr %proc, i64 %target_pid) #0 {
+entry:
+  %target = call ptr @proc_lookup(i64 %target_pid)
+  %dead = icmp eq ptr %target, null
+  br i1 %dead, label %ret_fail, label %do_link
+
+do_link:
+  %my_pid_ptr = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 0
+  %my_pid = load i64, ptr %my_pid_ptr, align 8
+  call void @proc_add_link_node(ptr %proc, i64 0, i64 %target_pid, i64 0)
+  call void @proc_add_link_node(ptr %target, i64 0, i64 %my_pid, i64 0)
+  ret i64 1
+
+ret_fail:
+  ret i64 0
+}
+
+define i64 @proc_monitor(ptr %proc, i64 %target_pid, i64 %ref_term) #0 {
+entry:
+  %target = call ptr @proc_lookup(i64 %target_pid)
+  %dead = icmp eq ptr %target, null
+  br i1 %dead, label %ret_dead, label %do_mon
+
+do_mon:
+  %my_pid_ptr = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 0
+  %my_pid = load i64, ptr %my_pid_ptr, align 8
+  call void @proc_add_link_node(ptr %proc, i64 1, i64 %target_pid, i64 %ref_term)
+  call void @proc_add_link_node(ptr %target, i64 2, i64 %my_pid, i64 %ref_term)
+  ret i64 1
+
+ret_dead:
+  ret i64 0
+}
+
+; =============================================================================
+; Process Exit (ABI: @proc_exit)
+; =============================================================================
+
+define void @proc_exit(ptr %proc, i64 %reason) #0 {
+entry:
+  %is_null = icmp eq ptr %proc, null
+  br i1 %is_null, label %done, label %mark_exited
+
+mark_exited:
+  %st_ptr = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 1
+  %old_st = atomicrmw xchg ptr %st_ptr, i64 4 acq_rel, align 8
+  %already = icmp eq i64 %old_st, 4
+  br i1 %already, label %done, label %cleanup_tables
+
+cleanup_tables:
+  %pid_ptr = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 0
+  %pid = load i64, ptr %pid_ptr, align 8
+  %pid_num = lshr i64 %pid, 4
+  %slot = and i64 %pid_num, 65535
+  %slot_ptr = getelementptr inbounds [65536 x ptr], ptr @g_proc_table, i64 0, i64 %slot
+  %cmpx = cmpxchg ptr %slot_ptr, ptr %proc, ptr null acq_rel acquire, align 8
+
+  ; Unregister any registered name for this PID
+  call void @proc_unregister_pid(i64 %pid)
+
+  ; Decrement alive counts
+  %old_alive = atomicrmw sub ptr @g_alive_procs, i64 1 seq_cst, align 8
+  %node_ptr = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 26
+  %node_id = load i64, ptr %node_ptr, align 8
+  %nstruct = call ptr @numa_get_node(i64 %node_id)
+  %ncnt_ptr = getelementptr inbounds %struct.NumaNode, ptr %nstruct, i64 0, i32 6
+  %old_ncnt = atomicrmw sub ptr %ncnt_ptr, i64 1 monotonic, align 8
+
+  ; Notify linked / monitoring processes
+  %links_ptr = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 28
+  %first_link = load ptr, ptr %links_ptr, align 8
+  store ptr null, ptr %links_ptr, align 8
+  br label %link_loop
+
+link_loop:
+  %cur_ln = phi ptr [ %first_link, %cleanup_tables ], [ %next_ln, %link_next ]
+  %ln_done = icmp eq ptr %cur_ln, null
+  br i1 %ln_done, label %drain_mailbox, label %handle_link
+
+handle_link:
+  %ln_next_ptr = getelementptr inbounds %struct.LinkNode, ptr %cur_ln, i64 0, i32 0
+  %next_ln = load ptr, ptr %ln_next_ptr, align 8
+  %ln_kind_ptr = getelementptr inbounds %struct.LinkNode, ptr %cur_ln, i64 0, i32 1
+  %ln_kind = load i64, ptr %ln_kind_ptr, align 8
+  %ln_tpid_ptr = getelementptr inbounds %struct.LinkNode, ptr %cur_ln, i64 0, i32 2
+  %ln_tpid = load i64, ptr %ln_tpid_ptr, align 8
+
+  ; kind 0 = link: propagate abnormal exit (reason != normal 0x30B = 779)
+  %is_link = icmp eq i64 %ln_kind, 0
+  %is_abnormal = icmp ne i64 %reason, 779
+  %prop_exit = and i1 %is_link, %is_abnormal
+  br i1 %prop_exit, label %do_prop_exit, label %check_mon_in
+
+do_prop_exit:
+  %tproc = call ptr @proc_lookup(i64 %ln_tpid)
+  %t_alive = icmp ne ptr %tproc, null
+  br i1 %t_alive, label %check_trap_exit, label %link_next
+
+check_trap_exit:
+  %tflags_ptr = getelementptr inbounds %struct.Process, ptr %tproc, i64 0, i32 3
+  %tflags = load i64, ptr %tflags_ptr, align 8
+  %traps = and i64 %tflags, 1
+  %does_trap = icmp ne i64 %traps, 0
+  br i1 %does_trap, label %send_exit_msg, label %kill_target
+
+send_exit_msg:
+  %s1 = call i64 @proc_send(i64 %ln_tpid, i64 %reason)
+  br label %link_next
+
+kill_target:
+  call void @proc_exit(ptr %tproc, i64 %reason)
+  br label %link_next
+
+check_mon_in:
+  %is_mon = icmp eq i64 %ln_kind, 2
+  br i1 %is_mon, label %send_down_msg, label %link_next
+
+send_down_msg:
+  %s2 = call i64 @proc_send(i64 %ln_tpid, i64 %reason)
+  br label %link_next
+
+link_next:
+  br label %link_loop
+
+drain_mailbox:
+  %mlock = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 22
+  call void @proc_spin_lock(ptr %mlock)
+  %mhead_ptr = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 19
+  %mtail_ptr = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 20
+  %msave_ptr = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 21
+  %mlen_ptr  = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 23
+  %mhead = load ptr, ptr %mhead_ptr, align 8
+  store ptr null, ptr %mhead_ptr, align 8
+  store ptr null, ptr %mtail_ptr, align 8
+  store ptr null, ptr %msave_ptr, align 8
+  store i64 0, ptr %mlen_ptr, align 8
+  call void @proc_spin_unlock(ptr %mlock)
+  br label %msg_free_loop
+
+msg_free_loop:
+  %cur_m = phi ptr [ %mhead, %drain_mailbox ], [ %next_m, %msg_free_body ]
+  %m_done = icmp eq ptr %cur_m, null
+  br i1 %m_done, label %free_heaps, label %msg_free_body
+
+msg_free_body:
+  %mn_ptr = getelementptr inbounds %struct.Message, ptr %cur_m, i64 0, i32 0
+  %next_m = load ptr, ptr %mn_ptr, align 8
+  call void @numa_free_msg(i64 %node_id, ptr %cur_m)
+  br label %msg_free_loop
+
+free_heaps:
+  ; Free active heap pages back to NUMA node pool
+  %heap_ptr = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 4
+  %heap = load ptr, ptr %heap_ptr, align 8
+  %has_heap = icmp ne ptr %heap, null
+  br i1 %has_heap, label %do_free_heap, label %check_old_heap
+
+do_free_heap:
+  %hsz_ptr = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 8
+  %hsz = load i64, ptr %hsz_ptr, align 8
+  %hbytes = shl i64 %hsz, 3
+  %hbytes_p = add i64 %hbytes, 4095
+  %hpages = lshr i64 %hbytes_p, 12
+  store ptr null, ptr %heap_ptr, align 8
+  call void @numa_free_pages(i64 %node_id, ptr %heap, i64 %hpages)
+  br label %check_old_heap
+
+check_old_heap:
+  %oheap_ptr = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 9
+  %oheap = load ptr, ptr %oheap_ptr, align 8
+  %has_oheap = icmp ne ptr %oheap, null
+  br i1 %has_oheap, label %do_free_oheap, label %done
+
+do_free_oheap:
+  %ohend_ptr = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 11
+  %ohend = load ptr, ptr %ohend_ptr, align 8
+  %o_start = ptrtoint ptr %oheap to i64
+  %o_end = ptrtoint ptr %ohend to i64
+  %o_bytes = sub i64 %o_end, %o_start
+  %o_bytes_p = add i64 %o_bytes, 4095
+  %o_pages = lshr i64 %o_bytes_p, 12
+  store ptr null, ptr %oheap_ptr, align 8
+  call void @numa_free_pages(i64 %node_id, ptr %oheap, i64 %o_pages)
+  br label %done
+
+done:
+  ret void
+}
+
+attributes #0 = { "no-builtins" }
