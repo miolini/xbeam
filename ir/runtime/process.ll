@@ -621,8 +621,8 @@ alloc_pcb:
   br i1 %no_pcb, label %ret_fail, label %alloc_heap
 
 alloc_heap:
-  ; Allocate 2 pages (8192 bytes = 1024 words) for initial heap+stack
-  %heap = call ptr @numa_alloc_pages(i64 %target_node, i64 2)
+  ; Allocate 16 pages (65536 bytes = 8192 words) for initial heap+stack
+  %heap = call ptr @numa_alloc_pages(i64 %target_node, i64 16)
   %no_heap = icmp eq ptr %heap, null
   br i1 %no_heap, label %fail_free_pcb, label %init_proc
 
@@ -644,7 +644,7 @@ init_proc:
   %f_fcalls = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 2
   store i64 4000, ptr %f_fcalls, align 8
 
-  %hend = getelementptr inbounds i8, ptr %heap, i64 8192
+  %hend = getelementptr inbounds i8, ptr %heap, i64 65536
   %f_heap = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 4
   store ptr %heap, ptr %f_heap, align 8
   %f_htop = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 5
@@ -654,7 +654,7 @@ init_proc:
   %f_hend = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 7
   store ptr %hend, ptr %f_hend, align 8
   %f_heap_sz = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 8
-  store i64 1024, ptr %f_heap_sz, align 8
+  store i64 8192, ptr %f_heap_sz, align 8
 
   %exp_mod_ptr = getelementptr inbounds %struct.Export, ptr %exp, i64 0, i32 4
   %exp_mod = load ptr, ptr %exp_mod_ptr, align 8

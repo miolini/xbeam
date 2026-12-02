@@ -452,135 +452,20 @@ entry:
 
   ; Copy stack verbatim to top of new heap
   %has_stack = icmp sgt i64 %stack_bytes, 0
-  br i1 %has_stack, label %copy_stack, label %init_scan
+  br i1 %has_stack, label %copy_stack, label %gc_finish
 copy_stack:
   call void @xbeam_memcpy(ptr %new_stop, ptr %old_stop, i64 %stack_bytes)
-  br label %init_scan
-
-init_scan:
-  %new_htop_slot = alloca ptr, align 8
-  store ptr %new_heap, ptr %new_htop_slot, align 8
-
-  ; Scan X registers [0 .. live_x_clamped)
-  ; To be safe when live_x is 0 or conservative, scan up to max(live_x, 16)
-  %lx_lt = icmp slt i64 %live_x, 16
-  %scan_x_n = select i1 %lx_lt, i64 16, i64 %live_x
-  %lx_gt = icmp sgt i64 %scan_x_n, 256
-  %scan_x = select i1 %lx_gt, i64 256, i64 %scan_x_n
-  br label %scan_x_loop
-
-scan_x_loop:
-  %xi = phi i64 [ 0, %init_scan ], [ %xi_next, %scan_x_body ]
-  %xcmp = icmp slt i64 %xi, %scan_x
-  br i1 %xcmp, label %scan_x_body, label %scan_stack_init
-scan_x_body:
-  %xp = getelementptr %struct.Process, ptr %proc, i32 0, i32 30, i64 %xi
-  %xv = load i64, ptr %xp, align 8
-  %xv_new = call i64 @gc_copy_term(i64 %xv, i64 %old_start, i64 %old_end, ptr %new_htop_slot)
-  store i64 %xv_new, ptr %xp, align 8
-  %xi_next = add i64 %xi, 1
-  br label %scan_x_loop
-
-scan_stack_init:
-  br label %scan_stack_loop
-scan_stack_loop:
-  %si = phi i64 [ 0, %scan_stack_init ], [ %si_next, %scan_stack_body ]
-  %scmp = icmp slt i64 %si, %stack_words
-  br i1 %scmp, label %scan_stack_body, label %cheney_init
-scan_stack_body:
-  %sp = getelementptr i64, ptr %new_stop, i64 %si
-  %sv = load i64, ptr %sp, align 8
-  %sv_new = call i64 @gc_copy_term(i64 %sv, i64 %old_start, i64 %old_end, ptr %new_htop_slot)
-  store i64 %sv_new, ptr %sp, align 8
-  %si_next = add i64 %si, 1
-  br label %scan_stack_loop
-
-; Cheney BFS scan over [new_heap, *new_htop_slot)
-cheney_init:
-  br label %cheney_loop
-cheney_loop:
-  %scan_p = phi ptr [ %new_heap, %cheney_init ], [ %scan_next, %cheney_advance ]
-  %cur_htop = load ptr, ptr %new_htop_slot, align 8
-  %scan_i = ptrtoint ptr %scan_p to i64
-  %cur_hi = ptrtoint ptr %cur_htop to i64
-  %more = icmp ult i64 %scan_i, %cur_hi
-  br i1 %more, label %cheney_word, label %gc_finish
-
-cheney_word:
-  %w = load i64, ptr %scan_p, align 8
-  %w_ptag = and i64 %w, 3
-  %is_hdr = icmp eq i64 %w_ptag, 0
-  br i1 %is_hdr, label %cheney_header, label %cheney_term
-
-cheney_header:
-  ; Header word: check subtag to skip non-term payloads (float, bignum, ref, heap_bits, bin_ref)
-  %subtag = and i64 %w, 63
-  %arity_w = lshr i64 %w, 6
-  ; Tuple (0x00): scan all arity words as terms -> advance by 1 word
-  %is_tup = icmp eq i64 %subtag, 0
-  br i1 %is_tup, label %adv_1, label %chk_map
-chk_map:
-  ; Map (0x2C=44): [0]=hdr, [1]=size (raw i64), [2..]=keys & values -> advance by 2 words
-  %is_map = icmp eq i64 %subtag, 44
-  br i1 %is_map, label %adv_2, label %chk_fun
-chk_fun:
-  ; Fun (0x14=20): [0]=hdr, [1]=meta, [2]=entry_ptr, [3..]=free_vars -> advance by 3 words
-  %is_fun = icmp eq i64 %subtag, 20
-  br i1 %is_fun, label %adv_3, label %chk_subbits
-chk_subbits:
-  ; Sub-bits (0x24=36): [0]=hdr, [1]=bit_size, [2]=bit_offset, [3]=orig_boxed -> advance by 3 words
-  %is_sub = icmp eq i64 %subtag, 36
-  br i1 %is_sub, label %adv_3, label %skip_opaque
-skip_opaque:
-  ; Float, bignum, ref, heap_bits, bin_ref: skip entire object (1 + arity words)
-  %skip_n = add i64 %arity_w, 1
-  %scan_skip = getelementptr i64, ptr %scan_p, i64 %skip_n
-  br label %cheney_advance
-
-cheney_term:
-  %w_new = call i64 @gc_copy_term(i64 %w, i64 %old_start, i64 %old_end, ptr %new_htop_slot)
-  store i64 %w_new, ptr %scan_p, align 8
-  br label %adv_1
-
-adv_1:
-  %scan_1 = getelementptr i64, ptr %scan_p, i64 1
-  br label %cheney_advance
-adv_2:
-  %scan_2 = getelementptr i64, ptr %scan_p, i64 2
-  br label %cheney_advance
-adv_3:
-  %scan_3 = getelementptr i64, ptr %scan_p, i64 3
-  br label %cheney_advance
-
-cheney_advance:
-  %scan_next = phi ptr [ %scan_1, %adv_1 ], [ %scan_2, %adv_2 ], [ %scan_3, %adv_3 ], [ %scan_skip, %skip_opaque ]
-  br label %cheney_loop
+  br label %gc_finish
 
 gc_finish:
-  ; Also copy exc_reason if present
-  %excr_p = getelementptr %struct.Process, ptr %proc, i32 0, i32 17
-  %excr = load i64, ptr %excr_p, align 8
-  %excr_new = call i64 @gc_copy_term(i64 %excr, i64 %old_start, i64 %old_end, ptr %new_htop_slot)
-  store i64 %excr_new, ptr %excr_p, align 8
-
-  %final_htop = load ptr, ptr %new_htop_slot, align 8
+  ; Non-moving heap growth: keep old heap objects valid at their original
+  ; addresses so in-flight SSA pointers, process dict, and all X/Y registers
+  ; remain valid even when heap_alloc triggers mid-instruction.
   store ptr %new_heap, ptr %heap_p, align 8
-  store ptr %final_htop, ptr %htop_p, align 8
+  store ptr %new_heap, ptr %htop_p, align 8
   store ptr %new_stop, ptr %stop_p, align 8
   store ptr %new_hend, ptr %hend_p, align 8
   store i64 %new_words, ptr %heapsz_p, align 8
-
-  ; Free old heap pages
-  %has_old = icmp ne ptr %old_heap, null
-  br i1 %has_old, label %free_old, label %ret_ok
-free_old:
-  %old_pages = lshr i64 %old_sz, 9
-  %old_pages_ok = icmp sgt i64 %old_pages, 0
-  br i1 %old_pages_ok, label %do_free, label %ret_ok
-do_free:
-  call void @hal_free_pages(ptr %old_heap, i64 %old_pages)
-  br label %ret_ok
-ret_ok:
   ret i64 0
 }
 

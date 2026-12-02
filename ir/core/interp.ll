@@ -177,7 +177,7 @@ declare i64  @jit_enter(ptr, ptr)
 ; Persistent per-PID catch stack (survives YIELD/WAIT across slices; lock-free per PID)
 ; Indexed by ((pid >> 4) & 1023) * 16 + sp
 @g_catch_sp    = internal global [1024 x i64] zeroinitializer, align 8
-@g_catch_stops = internal global [16384 x ptr] zeroinitializer, align 8
+@g_catch_stops = internal global [16384 x i64] zeroinitializer, align 8
 @g_catch_mods  = internal global [16384 x ptr] zeroinitializer, align 8
 @g_catch_lbls  = internal global [16384 x i64] zeroinitializer, align 8
 
@@ -2821,11 +2821,15 @@ do_try_catch:
   br i1 %csp_ok, label %try_push, label %dispatch
 try_push:
   %try_cur_st = load ptr, ptr %proc_st_p, align 8
+  %try_cur_he = load ptr, ptr %proc_he_p, align 8
+  %try_sti    = ptrtoint ptr %try_cur_st to i64
+  %try_hei    = ptrtoint ptr %try_cur_he to i64
+  %try_depth  = sub i64 %try_hei, %try_sti
   %try_cidx = add i64 %c_base, %csp0
-  %cs_sp = getelementptr [16384 x ptr], ptr @g_catch_stops, i64 0, i64 %try_cidx
+  %cs_sp = getelementptr [16384 x i64], ptr @g_catch_stops, i64 0, i64 %try_cidx
   %cs_mp = getelementptr [16384 x ptr], ptr @g_catch_mods, i64 0, i64 %try_cidx
   %cs_lp = getelementptr [16384 x i64], ptr @g_catch_lbls, i64 0, i64 %try_cidx
-  store ptr %try_cur_st, ptr %cs_sp, align 8
+  store i64 %try_depth, ptr %cs_sp, align 8
   store ptr %mod, ptr %cs_mp, align 8
   %try_lbl_catch = or i64 %try_lbl, -9223372036854775808
   %try_lbl_enc = select i1 %dtc_is_catch, i64 %try_lbl_catch, i64 %try_lbl
@@ -2978,10 +2982,14 @@ unwind_cstack:
   %he_idx = sub i64 %he_csp, 1
   store i64 %he_idx, ptr %c_sp, align 8
   %he_cidx = add i64 %c_base, %he_idx
-  %he_stp = getelementptr [16384 x ptr], ptr @g_catch_stops, i64 0, i64 %he_cidx
+  %he_stp = getelementptr [16384 x i64], ptr @g_catch_stops, i64 0, i64 %he_cidx
   %he_mdp = getelementptr [16384 x ptr], ptr @g_catch_mods, i64 0, i64 %he_cidx
   %he_lbp = getelementptr [16384 x i64], ptr @g_catch_lbls, i64 0, i64 %he_cidx
-  %he_st  = load ptr, ptr %he_stp, align 8
+  %he_depth = load i64, ptr %he_stp, align 8
+  %he_cur_he = load ptr, ptr %proc_he_p, align 8
+  %he_hei    = ptrtoint ptr %he_cur_he to i64
+  %he_sti    = sub i64 %he_hei, %he_depth
+  %he_st     = inttoptr i64 %he_sti to ptr
   %he_md  = load ptr, ptr %he_mdp, align 8
   %he_raw_lbl = load i64, ptr %he_lbp, align 8
   %he_is_catch = icmp slt i64 %he_raw_lbl, 0

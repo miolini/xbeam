@@ -1,6 +1,7 @@
 # Build artifacts
 build/
 examples/phoenix_hello/ebin/
+examples/openriak/ebin/
 *.o
 *.bc
 *.s

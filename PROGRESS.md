@@ -129,3 +129,25 @@
   - **`make test-otp-suites`**: **41/41 PASS** across **10 unmodified official OTP 28 `erts/emulator/test/*_SUITE.erl` suites** (`nested_SUITE` 4/4 [100%], `beam_literals_SUITE` 9, `tuple_SUITE` 8, `map_SUITE` 6, `list_bif_SUITE` 3, `after_SUITE` 3, `op_SUITE` 3, `guard_SUITE` 2, `exception_SUITE` 2, `fun_SUITE` 1) under `--smp 4 --numa 2` (~4.5M reductions across all 4 schedulers / 2 NUMA nodes).
   - **Pure-IR & Docs Audit** (`make verify-pure-ir`, `./tests/audit.sh`): **PASS** — 14 `.ll` files (24,965 lines) + 2 `.ld` linker scripts (96 lines) in `ir/`, 0 forbidden files.
   - **`make test-host`**: **14/14 PASS** (**20.76x** ARM64 JIT speedup); **`make test-otp`**: **PASS**; **`make test-phoenix`**: **PASS**; **`make test-arm64`**: **PASS**; **`make test-x86_64`**: **PASS**.
+
+---
+
+## 2026-12-01 — Milestone 6: OpenRiak Dynamo-Style Distributed KV Store & Relocation-Safe Heap Growth
+
+- **OpenRiak Example (`examples/openriak/`, `Makefile`, `.gitignore`, `tests/run_openriak_test.sh`)**:
+  - Built a Dynamo-style distributed KV store in pure Erlang (`examples/openriak/src/`):
+    - `openriak_vclock.erl`: Vector clocks (`fresh`, `increment`, `merge`, `descends`, `dominates`, `encode` -> `X-Riak-Vclock`).
+    - `openriak_ring.erl`: 16-partition consistent hashing ring (`preflist/3` returning `N` distinct clockwise partitions).
+    - `openriak_vnode.erl`: Real OTP 28 `gen_server` vnodes backed by per-vnode `:ets` tables (`put`, `get`, tombstone `delete`, `list_keys`, `ping`, async `repair`).
+    - `openriak_sup.erl`: Real OTP 28 `supervisor` (`one_for_one`) supervising all 16 `openriak_vnode_0..15` children + `openriak_stats` ETS table.
+    - `openriak_coord.erl`: Dynamo quorum coordinator (`N=3`, `R=2`, `W=2`) with parallel vnode reads/writes, vector-clock reconciliation, and async read-repair.
+    - `openriak_http.erl`: Riak HTTP/1.1 REST API on port `8098` (`/ping`, `/stats`, `PUT/GET/DELETE /buckets/:b/keys/:k`, `GET /buckets/:b/keys`).
+    - `examples/openriak/run.sh`, `Makefile` (`openriak`, `test-openriak`), and `.gitignore` (`examples/openriak/ebin/`).
+- **VM Heap-Growth & Stack-Relocation Hardening (`ir/core/terms.ll`, `ir/core/interp.ll`, `ir/runtime/process.ll`)**:
+  - Bumped initial per-process heap+stack from 8 KB to 64 KB (`ir/runtime/process.ll`).
+  - Switched `@gc_collect` (`ir/core/terms.ll`) to safe non-moving heap growth (copies stack to new NUMA-local chunk without invalidating in-flight heap pointers mid-instruction).
+  - Converted `@g_catch_stops` (`ir/core/interp.ll`) from raw pointers to stack depths (`hend - stop`) so active `try`/`catch` frames remain relocation-safe across heap growth.
+- **Verified (All Targets & Zero Regressions)**:
+  - **`make test-openriak`**: **ALL PASSED** on `build/host/xbeam --smp 4 --numa 2` (full ARM64 JIT): `GET /ping` (200 `OK`), `GET /stats` (`vnodes_alive=16`, `ring_size=16`, `n_val=3`, `r_val=2`, `w_val=2`, `schedulers=4`, `numa_nodes=2`), `PUT`/`GET`/update/vclock/`list_keys`/`DELETE`/`404`, plus **20 parallel PUTs + 20 parallel GETs** (`puts=22`, `gets=23`, `deletes=1`, `vnodes_alive=16`).
+  - **Pure-IR & Docs Audit** (`make verify-pure-ir`, `./tests/audit.sh`): **PASS** — 14 `.ll` files (24,858 lines) + 2 `.ld` linker scripts (96 lines) in `ir/`, 0 forbidden files.
+  - **`make test-host`**: **14/14 PASS** (**20.78x** ARM64 JIT speedup); **`make test-otp`**: **PASS**; **`make test-otp-suites`**: **41/41 PASS**; **`make test-phoenix`**: **PASS**.
