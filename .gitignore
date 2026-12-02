@@ -12,6 +12,7 @@ examples/selfhost_compiler/ebin/
 examples/membrane/ebin/
 examples/dist_erlang/ebin/
 examples/repl/ebin/
+examples/otp_dist_wire/ebin/
 benchmarks/*.beam
 *.o
 *.bc

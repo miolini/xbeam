@@ -113,6 +113,17 @@
   i64             ; 1 (+8) val
 }
 
+%struct.FunEntry = type {
+  i64, i64, i64, i64, i64, i64
+}
+
+%struct.Message = type {
+  ptr,            ; 0 (+0)  next
+  i64,            ; 1 (+8)  term
+  ptr,            ; 2 (+16) heap_base
+  i64             ; 3 (+24) heap_words
+}
+
 ; -----------------------------------------------------------------------------
 ; External Declarations (HAL, Core, Backends)
 ; -----------------------------------------------------------------------------
@@ -122,6 +133,11 @@ declare void @hal_free_pages(ptr, i64)
 declare ptr  @hal_alloc_jit_pages(i64)
 declare void @hal_jit_write_protect(i64)
 declare void @hal_icache_invalidate(ptr, i64)
+declare i64  @atom_intern(ptr, i64)
+
+@.jit_str_badmap = private unnamed_addr constant [6 x i8] c"badmap"
+@.jit_str_badkey = private unnamed_addr constant [6 x i8] c"badkey"
+@.jit_str_try_clause = private unnamed_addr constant [10 x i8] c"try_clause"
 
 declare ptr  @atom_name(i64, ptr)
 declare ptr  @beam_find_export(i64, i64, i64)
@@ -133,6 +149,10 @@ declare i64  @beam_interp_fallback(ptr)
 declare i64  @bif_dispatch(ptr, i64, i64, i64)
 declare i64  @term_compare(i64, i64)
 declare i64  @term_eq_exact(i64, i64)
+declare i64  @term_map_get(i64, i64, ptr)
+declare i64  @term_map_put(ptr, i64, i64, i64)
+declare i64  @beam_call_fun_sync(ptr, i64, i64, ptr)
+declare i64  @hal_time_ns()
 declare i64  @proc_send(i64, i64)
 
 declare i64  @jit_arm64_compile_module(ptr)
@@ -147,6 +167,19 @@ declare i64  @jit_x86_64_compile_module(ptr)
 @jit_compiled_modules = internal global i64 0
 @jit_compiled_funcs   = internal global i64 0
 @jit_entries_count    = internal global i64 0
+
+; Per-PID JIT try/catch stack (indexed by ((pid >> 4) & 1023) * 16 + sp)
+@jit_catch_sp      = internal global [1024 x i64] zeroinitializer, align 8
+@jit_catch_stops   = internal global [16384 x ptr] zeroinitializer, align 8
+@jit_catch_addrs   = internal global [16384 x ptr] zeroinitializer, align 8
+@jit_catch_mods    = internal global [16384 x ptr] zeroinitializer, align 8
+@jit_catch_legacy  = internal global [16384 x i64] zeroinitializer, align 8
+@jit_catch_fromexc = internal global [1024 x i64] zeroinitializer, align 8
+@jit_try_mods      = internal global [256 x ptr] zeroinitializer, align 8
+@jit_try_mods_cnt  = internal global i64 0, align 8
+@jit_cp_jit        = internal global [4096 x ptr] zeroinitializer, align 8
+@jit_cp_bc         = internal global [4096 x ptr] zeroinitializer, align 8
+@jit_cp_cnt        = internal global i64 0, align 8
 
 ; -----------------------------------------------------------------------------
 ; Target-Independent Runtime Architecture Detection (ARM64 vs x86_64)
@@ -313,21 +346,213 @@ err:
   ret i64 1
 }
 
+define i64 @jit_register_try_mod(ptr %mod) {
+entry:
+  %c = atomicrmw add ptr @jit_try_mods_cnt, i64 1 monotonic, align 8
+  %ok = icmp ult i64 %c, 256
+  br i1 %ok, label %st, label %done
+st:
+  %p = getelementptr [256 x ptr], ptr @jit_try_mods, i64 0, i64 %c
+  store ptr %mod, ptr %p, align 8
+  br label %done
+done:
+  ret i64 0
+}
+
+define void @jit_register_cp_map(ptr %jit_cp, ptr %bc_cp) {
+entry:
+  %c = atomicrmw add ptr @jit_cp_cnt, i64 1 monotonic, align 8
+  %ok = icmp ult i64 %c, 4096
+  br i1 %ok, label %st, label %done
+st:
+  %jp = getelementptr [4096 x ptr], ptr @jit_cp_jit, i64 0, i64 %c
+  %bp = getelementptr [4096 x ptr], ptr @jit_cp_bc, i64 0, i64 %c
+  store ptr %jit_cp, ptr %jp, align 8
+  store ptr %bc_cp, ptr %bp, align 8
+  br label %done
+done:
+  ret void
+}
+
+define internal ptr @jit_lookup_bc_cp(ptr %jit_cp) {
+entry:
+  %cnt0 = load i64, ptr @jit_cp_cnt, align 8
+  %cap = icmp ugt i64 %cnt0, 4096
+  %cnt = select i1 %cap, i64 4096, i64 %cnt0
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i1, %next ]
+  %lt = icmp ult i64 %i, %cnt
+  br i1 %lt, label %chk, label %no
+chk:
+  %jp = getelementptr [4096 x ptr], ptr @jit_cp_jit, i64 0, i64 %i
+  %v = load ptr, ptr %jp, align 8
+  %eq = icmp eq ptr %v, %jit_cp
+  br i1 %eq, label %hit, label %next
+hit:
+  %bp = getelementptr [4096 x ptr], ptr @jit_cp_bc, i64 0, i64 %i
+  %bc = load ptr, ptr %bp, align 8
+  ret ptr %bc
+next:
+  %i1 = add i64 %i, 1
+  br label %loop
+no:
+  ret ptr null
+}
+
+; Deoptimize all native JIT return addresses (from ANY JIT module) on [proc->stop, proc->hend)
+; into BEAM bytecode CPs so the interpreter can resume and unwind cleanly after WAIT/YIELD!
+define internal void @jit_deopt_stack_cps(ptr %proc, ptr %mod) {
+entry:
+  %st_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 6
+  %he_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 7
+  %st = load ptr, ptr %st_p, align 8
+  %he = load ptr, ptr %he_p, align 8
+  %st_ok = icmp ne ptr %st, null
+  %he_ok = icmp ne ptr %he, null
+  %both = and i1 %st_ok, %he_ok
+  br i1 %both, label %loop, label %done
+loop:
+  %cur = phi ptr [ %st, %entry ], [ %nxt, %next ]
+  %cnt = phi i64 [ 0, %entry ], [ %cnt1, %next ]
+  %lt = icmp ult ptr %cur, %he
+  %under = icmp ult i64 %cnt, 65536
+  %go = and i1 %lt, %under
+  br i1 %go, label %body, label %done
+body:
+  %w = load ptr, ptr %cur, align 8
+  %wi = ptrtoint ptr %w to i64
+  %pt = and i64 %wi, 3
+  %is_cp = icmp eq i64 %pt, 0
+  %nn = icmp ne i64 %wi, 0
+  %chk = and i1 %is_cp, %nn
+  br i1 %chk, label %translate, label %next
+translate:
+  %bc = call ptr @jit_lookup_bc_cp(ptr %w)
+  %has_bc = icmp ne ptr %bc, null
+  br i1 %has_bc, label %store_bc, label %next
+store_bc:
+  store ptr %bc, ptr %cur, align 8
+  br label %next
+next:
+  %nxt = getelementptr ptr, ptr %cur, i64 1
+  %cnt1 = add i64 %cnt, 1
+  br label %loop
+done:
+  ret void
+}
+
+define internal i64 @jit_is_try_mod(ptr %mod) {
+entry:
+  %cnt0 = load i64, ptr @jit_try_mods_cnt, align 8
+  %cap = icmp ugt i64 %cnt0, 256
+  %cnt = select i1 %cap, i64 256, i64 %cnt0
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i1, %next ]
+  %lt = icmp ult i64 %i, %cnt
+  br i1 %lt, label %chk, label %no
+chk:
+  %p = getelementptr [256 x ptr], ptr @jit_try_mods, i64 0, i64 %i
+  %m = load ptr, ptr %p, align 8
+  %eq = icmp eq ptr %m, %mod
+  br i1 %eq, label %yes, label %next
+next:
+  %i1 = add i64 %i, 1
+  br label %loop
+yes:
+  ret i64 1
+no:
+  ret i64 0
+}
+
+define internal ptr @jit_find_bc_for_entry(ptr %mod, ptr %jit_entry) {
+entry:
+  %mn = icmp eq ptr %mod, null
+  br i1 %mn, label %no, label %init
+init:
+  %ne_p = getelementptr %struct.Module, ptr %mod, i64 0, i32 3
+  %ne = load i64, ptr %ne_p, align 8
+  %ex_p = getelementptr %struct.Module, ptr %mod, i64 0, i32 4
+  %ex = load ptr, ptr %ex_p, align 8
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %init ], [ %i1, %next ]
+  %lt = icmp ult i64 %i, %ne
+  br i1 %lt, label %chk, label %no
+chk:
+  %e = getelementptr %struct.Export, ptr %ex, i64 %i
+  %jp_p = getelementptr %struct.Export, ptr %e, i64 0, i32 6
+  %jp = load ptr, ptr %jp_p, align 8
+  %eq = icmp eq ptr %jp, %jit_entry
+  br i1 %eq, label %hit, label %next
+hit:
+  %cp_p = getelementptr %struct.Export, ptr %e, i64 0, i32 5
+  %cp = load ptr, ptr %cp_p, align 8
+  ret ptr %cp
+next:
+  %i1 = add i64 %i, 1
+  br label %loop
+no:
+  ret ptr null
+}
+
 define i64 @jit_enter(ptr %proc, ptr %native_entry) {
 entry:
-  %is_null = icmp eq ptr %native_entry, null
-  br i1 %is_null, label %fallback, label %verify_jit_ptr
+  %rc = call i64 @jit_enter_impl(ptr %proc, ptr %native_entry, ptr null)
+  ret i64 %rc
+}
 
-verify_jit_ptr:
+define internal i64 @jit_enter_impl(ptr %proc, ptr %native_entry, ptr %expected_cp) {
+entry:
+  %is_null = icmp eq ptr %native_entry, null
+  br i1 %is_null, label %fallback, label %chk_outer_interp_try
+
+chk_outer_interp_try:
+  %ot_cat_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 18
+  %ot_cat = load i64, ptr %ot_cat_p, align 8
+  %ot_has_cat = icmp sgt i64 %ot_cat, 0
+  br i1 %ot_has_cat, label %chk_ot_sp, label %enter_loop
+
+chk_ot_sp:
+  %ot_pid_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 0
+  %ot_pid = load i64, ptr %ot_pid_p, align 8
+  %ot_sh = lshr i64 %ot_pid, 4
+  %ot_idx = and i64 %ot_sh, 1023
+  %ot_sp_p = getelementptr [1024 x i64], ptr @jit_catch_sp, i64 0, i64 %ot_idx
+  %ot_sp = load i64, ptr %ot_sp_p, align 8
+  %ot_outer = icmp sgt i64 %ot_cat, %ot_sp
+  br i1 %ot_outer, label %chk_ot_mod, label %enter_loop
+
+chk_ot_mod:
+  %ot_cm_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 14
+  %ot_cm = load ptr, ptr %ot_cm_p, align 8
+  %ot_ist = call i64 @jit_is_try_mod(ptr %ot_cm)
+  %ot_need_fb = icmp ne i64 %ot_ist, 0
+  br i1 %ot_need_fb, label %ot_find_bc, label %enter_loop
+
+ot_find_bc:
+  %ot_bc = call ptr @jit_find_bc_for_entry(ptr %ot_cm, ptr %native_entry)
+  %ot_has_bc = icmp ne ptr %ot_bc, null
+  br i1 %ot_has_bc, label %ot_run_interp, label %enter_loop
+
+ot_run_interp:
+  %ot_ip_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 13
+  store ptr %ot_bc, ptr %ot_ip_p, align 8
+  %ot_rc = call i64 @beam_interp_fallback(ptr %proc)
+  ret i64 %ot_rc
+
+enter_loop:
+  %cur_entry = phi ptr [ %native_entry, %chk_outer_interp_try ], [ %native_entry, %chk_ot_sp ], [ %native_entry, %chk_ot_mod ], [ %native_entry, %ot_find_bc ], [ %catch_handler, %do_catch_jump ]
   %cm_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 14
   %cm = load ptr, ptr %cm_p, align 8
-  %is_jp = call i64 @jit_is_jit_ptr(ptr %cm, ptr %native_entry)
+  %is_jp = call i64 @jit_is_jit_ptr(ptr %cm, ptr %cur_entry)
   %ok_jp = icmp ne i64 %is_jp, 0
   br i1 %ok_jp, label %run_jit, label %fallback_interp
 
 fallback_interp:
   %ip_fb_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 13
-  store ptr %native_entry, ptr %ip_fb_p, align 8
+  store ptr %cur_entry, ptr %ip_fb_p, align 8
   %rc_fbi = call i64 @beam_interp_fallback(ptr %proc)
   ret i64 %rc_fbi
 
@@ -335,14 +560,35 @@ run_jit:
   ; Ensure current SMP thread has MAP_JIT pages in execute mode (Apple Silicon W^X)
   call void @hal_jit_write_protect(i64 1)
   %prev = atomicrmw add ptr @jit_entries_count, i64 1 monotonic, align 8
-  %rc = call i64 %native_entry(ptr %proc)
+  %rc = call i64 %cur_entry(ptr %proc)
   ; rc == 3 means JIT function returned to an interpreted caller's bytecode CP in proc->cp
   %is_ret_interp = icmp eq i64 %rc, 3
-  br i1 %is_ret_interp, label %ret_to_interp, label %ret_rc
+  br i1 %is_ret_interp, label %ret_to_interp, label %chk_exc_unwind
+
+chk_exc_unwind:
+  %is_exit = icmp eq i64 %rc, 2
+  br i1 %is_exit, label %try_catch_unwind, label %ret_rc
+
+try_catch_unwind:
+  %catch_handler = call ptr @jit_helper_catch_unwind(ptr %proc)
+  %has_handler = icmp ne ptr %catch_handler, null
+  br i1 %has_handler, label %do_catch_jump, label %ret_rc
+
+do_catch_jump:
+  br label %enter_loop
 
 ret_to_interp:
   %cp_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 12
   %ret_ip = load ptr, ptr %cp_p, align 8
+  %has_exp = icmp ne ptr %expected_cp, null
+  %hit_exp = icmp eq ptr %ret_ip, %expected_cp
+  %is_sub_ret = and i1 %has_exp, %hit_exp
+  br i1 %is_sub_ret, label %ret_sub_done, label %do_ret_to_interp
+
+ret_sub_done:
+  ret i64 3
+
+do_ret_to_interp:
   store ptr null, ptr %cp_p, align 8
   %ip_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 13
   store ptr %ret_ip, ptr %ip_p, align 8
@@ -1021,9 +1267,20 @@ entry:
   ret i64 %res
 }
 
-; Returns 1 if proc->cp or any slot in [proc->stop, proc->hend) points into mod->jit_buf
+; Returns 1 if proc->cp, any slot in [proc->stop, proc->hend) points into mod->jit_buf,
+; or the process has an active JIT try/catch frame on @jit_catch_sp.
 define internal i64 @jit_stack_has_jit_cp(ptr %proc, ptr %mod) {
 entry:
+  %pid_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 0
+  %pid = load i64, ptr %pid_p, align 8
+  %sh = lshr i64 %pid, 4
+  %idx = and i64 %sh, 1023
+  %csp_p = getelementptr [1024 x i64], ptr @jit_catch_sp, i64 0, i64 %idx
+  %csp = load i64, ptr %csp_p, align 8
+  %has_catch = icmp sgt i64 %csp, 0
+  br i1 %has_catch, label %ret_one, label %chk_cp
+
+chk_cp:
   %cp_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 12
   %cp = load ptr, ptr %cp_p, align 8
   %cp_j = call i64 @jit_is_jit_ptr(ptr %mod, ptr %cp)
@@ -1126,18 +1383,55 @@ check_jit:
   br i1 %use_jit, label %run_ext_jit, label %run_ext_interp
 
 run_ext_jit:
-  store ptr null, ptr %cp_ptr, align 8
+  ; Pass caller's bytecode continuation (%ret_bc_ip for non-tail, or translated %saved_cp for tail)
+  ; in proc->cp so that if the callee (or any nested callee) suspends on WAIT, its BEAM stack
+  ; already holds the real bytecode return address! On normal return, callee returns rc==3
+  ; matching %exp_cp and caller resumes immediately in native JIT at full speed!
+  %rj_is_nt = icmp ne ptr %ret_bc_ip, null
+  br i1 %rj_is_nt, label %rj_set_cp, label %rj_tail_cp
+
+rj_tail_cp:
+  %rj_sc_is_j = call i64 @jit_is_jit_ptr(ptr %mod, ptr %saved_cp)
+  %rj_sc_jb = icmp ne i64 %rj_sc_is_j, 0
+  br i1 %rj_sc_jb, label %rj_tail_lookup, label %rj_set_cp
+
+rj_tail_lookup:
+  %rj_sc_bc = call ptr @jit_lookup_bc_cp(ptr %saved_cp)
+  br label %rj_set_cp
+
+rj_set_cp:
+  %rj_exp_cp = phi ptr [ %ret_bc_ip, %run_ext_jit ], [ %saved_cp, %rj_tail_cp ], [ %rj_sc_bc, %rj_tail_lookup ]
+  store ptr %rj_exp_cp, ptr %cp_ptr, align 8
   br label %run_ext_jit_loop
 
 run_ext_jit_loop:
-  %rj_entry = phi ptr [ %jp, %run_ext_jit ], [ %rj_next_ip, %run_ext_jit_refill_go ]
-  %rc_j = call i64 @jit_enter(ptr %proc, ptr %rj_entry)
-  %is_norm_ret = icmp eq i64 %rc_j, 2
-  br i1 %is_norm_ret, label %jit_norm_ret, label %run_ext_jit_chk_yield
+  %rj_entry = phi ptr [ %jp, %rj_set_cp ], [ %rj_next_ip, %run_ext_jit_refill_go ], [ %rj_next_ip, %rj_deopt_yield ]
+  %rc_j = call i64 @jit_enter_impl(ptr %proc, ptr %rj_entry, ptr %rj_exp_cp)
+  %is_norm_3 = icmp eq i64 %rc_j, 3
+  br i1 %is_norm_3, label %jit_norm_ret, label %run_ext_jit_chk_2
+
+run_ext_jit_chk_2:
+  %is_rc_2 = icmp eq i64 %rc_j, 2
+  br i1 %is_rc_2, label %run_ext_jit_rc2, label %run_ext_jit_chk_yield
+
+run_ext_jit_rc2:
+  ; When %rj_exp_cp != null, rc==2 means either an exception OR callee deopted and ran
+  ; caller to process exit — NEVER re-enter caller's JIT frame!
+  %exp_is_null = icmp eq ptr %rj_exp_cp, null
+  br i1 %exp_is_null, label %jit_norm_ret, label %rj_restore_exit
+
+rj_restore_exit:
+  store ptr %saved_mod, ptr %cmod_ptr, align 8
+  store ptr %saved_cp, ptr %cp_ptr, align 8
+  br label %ret_exit
 
 run_ext_jit_chk_yield:
   %rj_is_yield = icmp eq i64 %rc_j, 0
-  br i1 %rj_is_yield, label %run_ext_jit_refill, label %propagate_status
+  br i1 %rj_is_yield, label %run_ext_jit_refill, label %rj_wait_deopt
+
+rj_wait_deopt:
+  call void @jit_deopt_stack_cps(ptr %proc, ptr %mod)
+  br label %propagate_status
 
 run_ext_jit_refill:
   %rj_st_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 1
@@ -1150,6 +1444,13 @@ run_ext_jit_refill_go:
   store i64 4000, ptr %rj_fc_p, align 8
   %rj_ip_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 13
   %rj_next_ip = load ptr, ptr %rj_ip_p, align 8
+  %rj_cm_now = load ptr, ptr %cmod_ptr, align 8
+  %rj_still_j = call i64 @jit_is_jit_ptr(ptr %rj_cm_now, ptr %rj_next_ip)
+  %rj_is_interp = icmp eq i64 %rj_still_j, 0
+  br i1 %rj_is_interp, label %rj_deopt_yield, label %run_ext_jit_loop
+
+rj_deopt_yield:
+  call void @jit_deopt_stack_cps(ptr %proc, ptr %mod)
   br label %run_ext_jit_loop
 
 jit_norm_ret:
@@ -1170,48 +1471,14 @@ run_ext_interp:
   br i1 %has_ret_bc, label %ext_interp_nontail, label %ext_interp_tail
 
 ext_interp_nontail:
-  ; Check if caller has any native JIT return address on its BEAM stack!
-  ; If YES: run interpreted callee as a nested sub-call (cp = null, looping on YIELD)
-  ; and return to JIT so the interpreter never pops a native JIT CP from the BEAM stack.
-  ; If NO (e.g. top-level Endpoint:start/0 -> Supervisor:start_link/0): hand off with
-  ; proc->cp = %ret_bc_ip so WAIT/YIELD resumes cleanly in the interpreter!
-  %has_jcp = call i64 @jit_stack_has_jit_cp(ptr %proc, ptr %mod)
-  %must_nest = icmp ne i64 %has_jcp, 0
-  br i1 %must_nest, label %ext_interp_nested_start, label %ext_interp_handoff
-
-ext_interp_handoff:
+  ; Deoptimize any native JIT return addresses on the BEAM stack into bytecode CPs
+  ; and hand off directly with proc->cp = %ret_bc_ip so WAIT, YIELD, normal return,
+  ; and exception unwinding into @jit_enter's @jit_catch_* all work seamlessly!
+  call void @jit_deopt_stack_cps(ptr %proc, ptr %mod)
   store ptr %ret_bc_ip, ptr %cp_ptr, align 8
   %rc_nt = call i64 @beam_interp_fallback(ptr %proc)
   %ret_nt = add i64 %rc_nt, 1
   ret i64 %ret_nt
-
-ext_interp_nested_start:
-  store ptr null, ptr %cp_ptr, align 8
-  br label %ext_interp_nested_loop
-
-ext_interp_nested_loop:
-  %rc_ns = call i64 @beam_interp_fallback(ptr %proc)
-  %ns_done = icmp eq i64 %rc_ns, 2
-  br i1 %ns_done, label %jit_norm_ret, label %ext_interp_nested_chk_yield
-
-ext_interp_nested_chk_yield:
-  %ns_yield = icmp eq i64 %rc_ns, 0
-  br i1 %ns_yield, label %ext_interp_nested_refill, label %ext_interp_nested_prop
-
-ext_interp_nested_refill:
-  %ns_st_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 1
-  %ns_st = load atomic i64, ptr %ns_st_p acquire, align 8
-  %ns_killed = icmp eq i64 %ns_st, 4
-  br i1 %ns_killed, label %ret_exit, label %ext_interp_nested_refill_go
-
-ext_interp_nested_refill_go:
-  %fc_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 2
-  store i64 4000, ptr %fc_p, align 8
-  br label %ext_interp_nested_loop
-
-ext_interp_nested_prop:
-  %ret_ns = add i64 %rc_ns, 1
-  ret i64 %ret_ns
 
 ext_interp_tail:
   ; Tail call_ext_only / call_ext_last:
@@ -1228,30 +1495,12 @@ ext_interp_tail_bccp:
   ret i64 %ret_tb
 
 ext_interp_tail_jitcp:
-  store ptr null, ptr %cp_ptr, align 8
-  br label %ext_interp_tail_jitcp_loop
-
-ext_interp_tail_jitcp_loop:
+  ; Deoptimize caller's native JIT return addresses (on stack + saved_cp) into BEAM bytecode CPs
+  ; BEFORE entering the interpreted callee, so YIELD/WAIT/return all resume seamlessly!
+  call void @jit_deopt_stack_cps(ptr %proc, ptr %mod)
+  %tj_bc_cp = call ptr @jit_lookup_bc_cp(ptr %saved_cp)
+  store ptr %tj_bc_cp, ptr %cp_ptr, align 8
   %rc_tj = call i64 @beam_interp_fallback(ptr %proc)
-  %tj_norm = icmp eq i64 %rc_tj, 2
-  br i1 %tj_norm, label %jit_norm_ret, label %ext_interp_tail_jitcp_chk_y
-
-ext_interp_tail_jitcp_chk_y:
-  %tj_yield = icmp eq i64 %rc_tj, 0
-  br i1 %tj_yield, label %ext_interp_tail_jitcp_refill, label %ext_interp_tail_jitcp_prop
-
-ext_interp_tail_jitcp_refill:
-  %tj_st_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 1
-  %tj_st = load atomic i64, ptr %tj_st_p acquire, align 8
-  %tj_killed = icmp eq i64 %tj_st, 4
-  br i1 %tj_killed, label %ret_exit, label %ext_interp_tail_jitcp_refill_go
-
-ext_interp_tail_jitcp_refill_go:
-  %tj_fc_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 2
-  store i64 4000, ptr %tj_fc_p, align 8
-  br label %ext_interp_tail_jitcp_loop
-
-ext_interp_tail_jitcp_prop:
   %ret_tj = add i64 %rc_tj, 1
   ret i64 %ret_tj
 
@@ -1509,4 +1758,575 @@ ret_mul:
 
 ret_other:
   ret i64 0
+}
+
+; -----------------------------------------------------------------------------
+; Milestone 14: Map, Closure, Receive & Try/Catch Runtime Helpers for JIT
+; -----------------------------------------------------------------------------
+
+; --- Maps ---
+; Validate map_term is a map, check key existence if is_exact != 0, then put key=>val.
+; Returns updated map term, or 0 on error (sets error:{badmap, M} or error:{badkey, K}).
+define i64 @jit_helper_map_put(ptr %proc, i64 %map_term, i64 %key, i64 %val, i64 %is_exact) {
+entry:
+  %t2 = and i64 %map_term, 3
+  %is_box = icmp eq i64 %t2, 2
+  br i1 %is_box, label %chk_hdr, label %err_badmap
+
+chk_hdr:
+  %raw = sub i64 %map_term, 2
+  %hp = inttoptr i64 %raw to ptr
+  %hdr = load i64, ptr %hp, align 8
+  %sub = and i64 %hdr, 63
+  %is_map = icmp eq i64 %sub, 44 ; TAG_HEADER_MAP = 0x2C
+  br i1 %is_map, label %chk_exact, label %err_badmap
+
+chk_exact:
+  %ex = icmp ne i64 %is_exact, 0
+  br i1 %ex, label %verify_key, label %do_put
+
+verify_key:
+  %dummy = alloca i64, align 8
+  %found = call i64 @term_map_get(i64 %map_term, i64 %key, ptr %dummy)
+  %ok = icmp ne i64 %found, 0
+  br i1 %ok, label %do_put, label %err_badkey
+
+do_put:
+  %res = call i64 @term_map_put(ptr %proc, i64 %map_term, i64 %key, i64 %val)
+  ret i64 %res
+
+err_badmap:
+  %a_bm = call i64 @atom_intern(ptr @.jit_str_badmap, i64 6)
+  call void @jit_helper_raise_tagged(ptr %proc, i64 %a_bm, i64 %map_term)
+  ret i64 0
+
+err_badkey:
+  %a_bk = call i64 @atom_intern(ptr @.jit_str_badkey, i64 6)
+  call void @jit_helper_raise_tagged(ptr %proc, i64 %a_bk, i64 %key)
+  ret i64 0
+}
+
+; Lookup key in map: returns 1 if found (storing value into proc->xregs[255]), else 0.
+define i64 @jit_helper_map_get_elem(ptr %proc, i64 %map_term, i64 %key) {
+entry:
+  %t2 = and i64 %map_term, 3
+  %is_box = icmp eq i64 %t2, 2
+  br i1 %is_box, label %chk_hdr, label %not_found
+
+chk_hdr:
+  %raw = sub i64 %map_term, 2
+  %hp = inttoptr i64 %raw to ptr
+  %hdr = load i64, ptr %hp, align 8
+  %sub = and i64 %hdr, 63
+  %is_map = icmp eq i64 %sub, 44
+  br i1 %is_map, label %do_get, label %not_found
+
+do_get:
+  %slot = getelementptr %struct.Process, ptr %proc, i64 0, i32 30, i64 255
+  %found = call i64 @term_map_get(i64 %map_term, i64 %key, ptr %slot)
+  ret i64 %found
+
+not_found:
+  ret i64 0
+}
+
+; --- Closures ---
+; Allocate a fun closure object on heap (header + meta + entry_ptr), returning raw untagged ptr.
+define ptr @jit_helper_make_fun_raw(ptr %proc, ptr %mod, i64 %fun_idx, i64 %num_free) {
+entry:
+  %funs_p = getelementptr %struct.Module, ptr %mod, i64 0, i32 16
+  %funs = load ptr, ptr %funs_p, align 8
+  %fe = getelementptr %struct.FunEntry, ptr %funs, i64 %fun_idx
+  %ar_p = getelementptr %struct.FunEntry, ptr %fe, i64 0, i32 1
+  %lb_p = getelementptr %struct.FunEntry, ptr %fe, i64 0, i32 2
+  %tot_ar = load i64, ptr %ar_p, align 8
+  %lbl = load i64, ptr %lb_p, align 8
+  %call_ar = sub i64 %tot_ar, %num_free
+  %lbls_p = getelementptr %struct.Module, ptr %mod, i64 0, i32 10
+  %lbls = load ptr, ptr %lbls_p, align 8
+  %ep = getelementptr ptr, ptr %lbls, i64 %lbl
+  %entry_ptr = load ptr, ptr %ep, align 8
+  %entry_i = ptrtoint ptr %entry_ptr to i64
+
+  %words = add i64 %num_free, 3
+  %obj = call ptr @heap_alloc(ptr %proc, i64 %words)
+  %har = add i64 %num_free, 2
+  %hsh = shl i64 %har, 6
+  %hdr = or i64 %hsh, 20 ; TAG_HEADER_FUN = 0x14
+  store i64 %hdr, ptr %obj, align 8
+  %nf_sh = shl i64 %num_free, 32
+  %meta = or i64 %nf_sh, %call_ar
+  %mp = getelementptr i64, ptr %obj, i64 1
+  %epp = getelementptr i64, ptr %obj, i64 2
+  store i64 %meta, ptr %mp, align 8
+  store i64 %entry_i, ptr %epp, align 8
+  ret ptr %obj
+}
+
+; Call closure %fun_term with %arity args in proc->xregs[0..arity-1].
+; Stores result in proc->xregs[0]. Returns 1 on ok, 0 on exception.
+define i64 @jit_helper_call_fun(ptr %proc, i64 %fun_term, i64 %arity) {
+entry:
+  %x0_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 30, i64 0
+  %res = call i64 @beam_call_fun_sync(ptr %proc, i64 %fun_term, i64 %arity, ptr %x0_p)
+  %ec_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 16
+  %ec = load i64, ptr %ec_p, align 8
+  %has_exc = icmp ne i64 %ec, 0
+  br i1 %has_exc, label %failed, label %ok
+
+ok:
+  store i64 %res, ptr %x0_p, align 8
+  ret i64 1
+
+failed:
+  ret i64 0
+}
+
+; --- Mailbox / Receive Helpers ---
+define internal void @jit_mbuf_lock(ptr %proc) {
+entry:
+  %lp = getelementptr %struct.Process, ptr %proc, i64 0, i32 22
+  br label %spin
+spin:
+  %res = cmpxchg ptr %lp, i64 0, i64 1 acquire monotonic
+  %ok = extractvalue { i64, i1 } %res, 1
+  br i1 %ok, label %done, label %spin
+done:
+  ret void
+}
+
+define internal void @jit_mbuf_unlock(ptr %proc) {
+entry:
+  %lp = getelementptr %struct.Process, ptr %proc, i64 0, i32 22
+  store atomic i64 0, ptr %lp release, align 8
+  ret void
+}
+
+; Peek current message at proc->mbuf_save: returns 1 if message present (in xregs[255]), else 0.
+define i64 @jit_helper_loop_rec(ptr %proc) {
+entry:
+  call void @jit_mbuf_lock(ptr %proc)
+  %sp = getelementptr %struct.Process, ptr %proc, i64 0, i32 21
+  %msg = load ptr, ptr %sp, align 8
+  %has = icmp ne ptr %msg, null
+  br i1 %has, label %got, label %empty
+
+got:
+  %tp = getelementptr %struct.Message, ptr %msg, i64 0, i32 1
+  %term = load i64, ptr %tp, align 8
+  call void @jit_mbuf_unlock(ptr %proc)
+  %dst = getelementptr %struct.Process, ptr %proc, i64 0, i32 30, i64 255
+  store i64 %term, ptr %dst, align 8
+  ret i64 1
+
+empty:
+  call void @jit_mbuf_unlock(ptr %proc)
+  ret i64 0
+}
+
+; Advance proc->mbuf_save to next message in mailbox.
+define void @jit_helper_loop_rec_end(ptr %proc) {
+entry:
+  call void @jit_mbuf_lock(ptr %proc)
+  %sp = getelementptr %struct.Process, ptr %proc, i64 0, i32 21
+  %cur = load ptr, ptr %sp, align 8
+  %nn = icmp ne ptr %cur, null
+  br i1 %nn, label %adv, label %done
+
+adv:
+  %nxt = load ptr, ptr %cur, align 8
+  store ptr %nxt, ptr %sp, align 8
+  br label %done
+
+done:
+  call void @jit_mbuf_unlock(ptr %proc)
+  ret void
+}
+
+; Unlink matched message from mailbox, reset mbuf_save = mbuf_head, clear timeout.
+define void @jit_helper_remove_message(ptr %proc) {
+entry:
+  call void @jit_mbuf_lock(ptr %proc)
+  %hp = getelementptr %struct.Process, ptr %proc, i64 0, i32 19
+  %tp = getelementptr %struct.Process, ptr %proc, i64 0, i32 20
+  %sp = getelementptr %struct.Process, ptr %proc, i64 0, i32 21
+  %lp = getelementptr %struct.Process, ptr %proc, i64 0, i32 23
+  %top = getelementptr %struct.Process, ptr %proc, i64 0, i32 24
+  %flp = getelementptr %struct.Process, ptr %proc, i64 0, i32 3
+
+  %head = load ptr, ptr %hp, align 8
+  %save = load ptr, ptr %sp, align 8
+  %sn = icmp eq ptr %save, null
+  %tgt = select i1 %sn, ptr %head, ptr %save
+  %has = icmp ne ptr %tgt, null
+  br i1 %has, label %unlink, label %reset
+
+unlink:
+  %nxt = load ptr, ptr %tgt, align 8
+  %is_h = icmp eq ptr %tgt, %head
+  br i1 %is_h, label %pop_h, label %find_p
+
+pop_h:
+  store ptr %nxt, ptr %hp, align 8
+  %emp = icmp eq ptr %nxt, null
+  br i1 %emp, label %clr_t, label %dec_l
+
+clr_t:
+  store ptr null, ptr %tp, align 8
+  br label %dec_l
+
+find_p:
+  br label %fp_loop
+
+fp_loop:
+  %cur = phi ptr [ %head, %find_p ], [ %cn, %fp_next ]
+  %c_nn = icmp ne ptr %cur, null
+  br i1 %c_nn, label %fp_chk, label %dec_l
+
+fp_chk:
+  %cn = load ptr, ptr %cur, align 8
+  %eq = icmp eq ptr %cn, %tgt
+  br i1 %eq, label %fp_found, label %fp_next
+
+fp_next:
+  br label %fp_loop
+
+fp_found:
+  store ptr %nxt, ptr %cur, align 8
+  %is_t = icmp eq ptr %nxt, null
+  br i1 %is_t, label %upd_t, label %dec_l
+
+upd_t:
+  store ptr %cur, ptr %tp, align 8
+  br label %dec_l
+
+dec_l:
+  %mlen = load i64, ptr %lp, align 8
+  %pos = icmp sgt i64 %mlen, 0
+  %nl = sub i64 %mlen, 1
+  %fl = select i1 %pos, i64 %nl, i64 0
+  store i64 %fl, ptr %lp, align 8
+  br label %reset
+
+reset:
+  %nh = load ptr, ptr %hp, align 8
+  store ptr %nh, ptr %sp, align 8
+  store i64 0, ptr %top, align 8
+  %dummy_fl = atomicrmw and ptr %flp, i64 -5 acq_rel, align 8
+  call void @jit_mbuf_unlock(ptr %proc)
+  ret void
+}
+
+; Reset mbuf_save = mbuf_head and clear timeout (for timeout / recv_marker_use).
+define void @jit_helper_timeout(ptr %proc) {
+entry:
+  call void @jit_mbuf_lock(ptr %proc)
+  %hp = getelementptr %struct.Process, ptr %proc, i64 0, i32 19
+  %sp = getelementptr %struct.Process, ptr %proc, i64 0, i32 21
+  %top = getelementptr %struct.Process, ptr %proc, i64 0, i32 24
+  %flp = getelementptr %struct.Process, ptr %proc, i64 0, i32 3
+  %head = load ptr, ptr %hp, align 8
+  store ptr %head, ptr %sp, align 8
+  store i64 0, ptr %top, align 8
+  %dummy_fl = atomicrmw and ptr %flp, i64 -5 acq_rel, align 8
+  call void @jit_mbuf_unlock(ptr %proc)
+  ret void
+}
+
+; Evaluate wait_timeout: returns 0 if timed out (continue to after-clause), 1 if must WAIT.
+define i64 @jit_helper_wait_timeout(ptr %proc, i64 %timeout_term) {
+entry:
+  %is_inf = icmp eq i64 %timeout_term, 1163 ; 'infinity'
+  br i1 %is_inf, label %block, label %check_ms
+
+check_ms:
+  %ms = ashr i64 %timeout_term, 4
+  %is_z = icmp sle i64 %ms, 0
+  br i1 %is_z, label %timed_out, label %check_armed
+
+check_armed:
+  %flp = getelementptr %struct.Process, ptr %proc, i64 0, i32 3
+  %top = getelementptr %struct.Process, ptr %proc, i64 0, i32 24
+  %fl = load atomic i64, ptr %flp acquire, align 8
+  %armed = and i64 %fl, 4
+  %is_armed = icmp ne i64 %armed, 0
+  %now = call i64 @hal_time_ns()
+  br i1 %is_armed, label %chk_deadline, label %arm_it
+
+arm_it:
+  %ns = mul i64 %ms, 1000000
+  %dl = add i64 %now, %ns
+  store i64 %dl, ptr %top, align 8
+  %dummy_or = atomicrmw or ptr %flp, i64 4 acq_rel, align 8
+  br label %block
+
+chk_deadline:
+  %cur_dl = load i64, ptr %top, align 8
+  %expired = icmp sge i64 %now, %cur_dl
+  br i1 %expired, label %timed_out, label %block
+
+timed_out:
+  ret i64 0
+
+block:
+  ret i64 1
+}
+
+; --- JIT Try/Catch Stack Helpers ---
+; Returns 0 if pushed natively (continue in JIT), or (interp_rc + 1) if handed off to
+; interpreter because an outer interpreted try/catch is active on @g_catch_sp.
+define i64 @jit_helper_catch_push(ptr %proc, ptr %mod, ptr %handler_addr, i64 %is_legacy, ptr %bc_ip) {
+entry:
+  %pid_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 0
+  %pid = load i64, ptr %pid_p, align 8
+  %sh = lshr i64 %pid, 4
+  %idx = and i64 %sh, 1023
+  %sp_p = getelementptr [1024 x i64], ptr @jit_catch_sp, i64 0, i64 %idx
+  %sp = load i64, ptr %sp_p, align 8
+  %cat_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 18
+  %cat = load i64, ptr %cat_p, align 8
+  ; If an outer interpreted try/catch is active (catches > jit_catch_sp) and we have no
+  ; native JIT return address on the BEAM stack, hand off to interpreter so this try/catch
+  ; pushes onto @g_catch_sp in proper LIFO order above the outer interpreted catch!
+  %outer_interp = icmp sgt i64 %cat, %sp
+  br i1 %outer_interp, label %chk_handoff, label %chk_cap
+
+chk_handoff:
+  %has_jcp = call i64 @jit_stack_has_jit_cp(ptr %proc, ptr %mod)
+  %can_ho = icmp eq i64 %has_jcp, 0
+  br i1 %can_ho, label %do_handoff, label %chk_cap
+
+do_handoff:
+  %rc_ho = call i64 @jit_helper_interp_fallback(ptr %proc, ptr %mod, ptr %bc_ip)
+  %ret_ho = add i64 %rc_ho, 1
+  ret i64 %ret_ho
+
+chk_cap:
+  %ok = icmp ult i64 %sp, 16
+  br i1 %ok, label %do_push, label %done
+
+do_push:
+  %base = mul i64 %idx, 16
+  %slot = add i64 %base, %sp
+  %st_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 6
+  %st = load ptr, ptr %st_p, align 8
+  %cm_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 14
+  %cm = load ptr, ptr %cm_p, align 8
+  %cs_p = getelementptr [16384 x ptr], ptr @jit_catch_stops, i64 0, i64 %slot
+  %ca_p = getelementptr [16384 x ptr], ptr @jit_catch_addrs, i64 0, i64 %slot
+  %cmod_p = getelementptr [16384 x ptr], ptr @jit_catch_mods, i64 0, i64 %slot
+  %cl_p = getelementptr [16384 x i64], ptr @jit_catch_legacy, i64 0, i64 %slot
+  store ptr %st, ptr %cs_p, align 8
+  store ptr %handler_addr, ptr %ca_p, align 8
+  store ptr %cm, ptr %cmod_p, align 8
+  store i64 %is_legacy, ptr %cl_p, align 8
+  %sp1 = add i64 %sp, 1
+  store i64 %sp1, ptr %sp_p, align 8
+  %cat1 = add i64 %cat, 1
+  store i64 %cat1, ptr %cat_p, align 8
+  br label %done
+
+done:
+  ret i64 0
+}
+
+define void @jit_helper_catch_pop(ptr %proc) {
+entry:
+  %pid_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 0
+  %pid = load i64, ptr %pid_p, align 8
+  %sh = lshr i64 %pid, 4
+  %idx = and i64 %sh, 1023
+  %sp_p = getelementptr [1024 x i64], ptr @jit_catch_sp, i64 0, i64 %idx
+  %sp = load i64, ptr %sp_p, align 8
+  %has = icmp sgt i64 %sp, 0
+  br i1 %has, label %do_pop, label %done
+
+do_pop:
+  %sp1 = sub i64 %sp, 1
+  store i64 %sp1, ptr %sp_p, align 8
+  %cat_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 18
+  %cat = load i64, ptr %cat_p, align 8
+  %cpos = icmp sgt i64 %cat, 0
+  %cat1 = sub i64 %cat, 1
+  %cat_n = select i1 %cpos, i64 %cat1, i64 0
+  store i64 %cat_n, ptr %cat_p, align 8
+  br label %done
+
+done:
+  ret void
+}
+
+define void @jit_helper_catch_end_pop(ptr %proc) {
+entry:
+  %pid_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 0
+  %pid = load i64, ptr %pid_p, align 8
+  %sh = lshr i64 %pid, 4
+  %idx = and i64 %sh, 1023
+  %fe_p = getelementptr [1024 x i64], ptr @jit_catch_fromexc, i64 0, i64 %idx
+  %fe = load i64, ptr %fe_p, align 8
+  %from_exc = icmp ne i64 %fe, 0
+  br i1 %from_exc, label %clear_flag, label %do_pop
+
+clear_flag:
+  store i64 0, ptr %fe_p, align 8
+  ret void
+
+do_pop:
+  call void @jit_helper_catch_pop(ptr %proc)
+  ret void
+}
+
+; Unwind JIT try/catch stack on exception (proc->exc_class != 0).
+; Returns native handler address to jump to, or null if no JIT catch handler active!
+define ptr @jit_helper_catch_unwind(ptr %proc) {
+entry:
+  %ec_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 16
+  %ec = load i64, ptr %ec_p, align 8
+  %has_exc = icmp ne i64 %ec, 0
+  br i1 %has_exc, label %chk_sp, label %ret_null
+
+chk_sp:
+  %pid_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 0
+  %pid = load i64, ptr %pid_p, align 8
+  %sh = lshr i64 %pid, 4
+  %idx = and i64 %sh, 1023
+  %sp_p = getelementptr [1024 x i64], ptr @jit_catch_sp, i64 0, i64 %idx
+  %sp = load i64, ptr %sp_p, align 8
+  %has_h = icmp sgt i64 %sp, 0
+  br i1 %has_h, label %do_unwind, label %ret_null
+
+do_unwind:
+  %sp1 = sub i64 %sp, 1
+  store i64 %sp1, ptr %sp_p, align 8
+  %base = mul i64 %idx, 16
+  %slot = add i64 %base, %sp1
+  %cs_p = getelementptr [16384 x ptr], ptr @jit_catch_stops, i64 0, i64 %slot
+  %ca_p = getelementptr [16384 x ptr], ptr @jit_catch_addrs, i64 0, i64 %slot
+  %cmod_p = getelementptr [16384 x ptr], ptr @jit_catch_mods, i64 0, i64 %slot
+  %cl_p = getelementptr [16384 x i64], ptr @jit_catch_legacy, i64 0, i64 %slot
+  %saved_stop = load ptr, ptr %cs_p, align 8
+  %handler_addr = load ptr, ptr %ca_p, align 8
+  %saved_mod = load ptr, ptr %cmod_p, align 8
+  %is_leg = load i64, ptr %cl_p, align 8
+
+  ; Restore BEAM stack pointer, current_mod & decrement proc->catches
+  %st_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 6
+  store ptr %saved_stop, ptr %st_p, align 8
+  %cm_rst_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 14
+  store ptr %saved_mod, ptr %cm_rst_p, align 8
+  %cat_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 18
+  %cat = load i64, ptr %cat_p, align 8
+  %cpos = icmp sgt i64 %cat, 0
+  %cat1 = sub i64 %cat, 1
+  %cat_n = select i1 %cpos, i64 %cat1, i64 0
+  store i64 %cat_n, ptr %cat_p, align 8
+  ; Read exc_reason and clear exc_class/reason
+  %er_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 17
+  %er = load i64, ptr %er_p, align 8
+  store i64 0, ptr %ec_p, align 8
+  store i64 0, ptr %er_p, align 8
+
+  %x0_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 30, i64 0
+  %x1_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 30, i64 1
+  %x2_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 30, i64 2
+  %leg_b = icmp ne i64 %is_leg, 0
+  br i1 %leg_b, label %legacy_fmt, label %try_fmt
+
+try_fmt:
+  store i64 %ec, ptr %x0_p, align 8
+  store i64 %er, ptr %x1_p, align 8
+  store i64 59, ptr %x2_p, align 8 ; [] stacktrace
+  ret ptr %handler_addr
+
+legacy_fmt:
+  %fe_set_p = getelementptr [1024 x i64], ptr @jit_catch_fromexc, i64 0, i64 %idx
+  store i64 1, ptr %fe_set_p, align 8
+  ; throw (1035) -> X0 = er; exit (971) -> {'EXIT', er}; error (203) -> {'EXIT', {er, []}}
+  %is_thr = icmp eq i64 %ec, 1035
+  br i1 %is_thr, label %leg_throw, label %leg_chk_exit
+
+leg_throw:
+  store i64 %er, ptr %x0_p, align 8
+  ret ptr %handler_addr
+
+leg_chk_exit:
+  %is_ex = icmp eq i64 %ec, 971
+  br i1 %is_ex, label %leg_exit, label %leg_err
+
+leg_exit:
+  %t1 = call ptr @heap_alloc(ptr %proc, i64 3)
+  store i64 128, ptr %t1, align 8 ; tuple arity 2
+  %t1_1 = getelementptr i64, ptr %t1, i64 1
+  %t1_2 = getelementptr i64, ptr %t1, i64 2
+  store i64 1547, ptr %t1_1, align 8 ; 'EXIT'
+  store i64 %er, ptr %t1_2, align 8
+  %t1_i = ptrtoint ptr %t1 to i64
+  %t1_b = or i64 %t1_i, 2
+  store i64 %t1_b, ptr %x0_p, align 8
+  ret ptr %handler_addr
+
+leg_err:
+  %ti = call ptr @heap_alloc(ptr %proc, i64 3)
+  store i64 128, ptr %ti, align 8
+  %ti_1 = getelementptr i64, ptr %ti, i64 1
+  %ti_2 = getelementptr i64, ptr %ti, i64 2
+  store i64 %er, ptr %ti_1, align 8
+  store i64 59, ptr %ti_2, align 8
+  %ti_i = ptrtoint ptr %ti to i64
+  %ti_b = or i64 %ti_i, 2
+  %to = call ptr @heap_alloc(ptr %proc, i64 3)
+  store i64 128, ptr %to, align 8
+  %to_1 = getelementptr i64, ptr %to, i64 1
+  %to_2 = getelementptr i64, ptr %to, i64 2
+  store i64 1547, ptr %to_1, align 8 ; 'EXIT'
+  store i64 %ti_b, ptr %to_2, align 8
+  %to_i = ptrtoint ptr %to to i64
+  %to_b = or i64 %to_i, 2
+  store i64 %to_b, ptr %x0_p, align 8
+  ret ptr %handler_addr
+
+ret_null:
+  ret ptr null
+}
+
+; Raise error:{tag_atom, val} (for badmatch, case_end, try_case_end)
+define void @jit_helper_raise_tagged(ptr %proc, i64 %tag_atom, i64 %val) {
+entry:
+  %t = call ptr @heap_alloc(ptr %proc, i64 3)
+  store i64 128, ptr %t, align 8 ; tuple arity 2
+  %t1 = getelementptr i64, ptr %t, i64 1
+  %t2 = getelementptr i64, ptr %t, i64 2
+  store i64 %tag_atom, ptr %t1, align 8
+  store i64 %val, ptr %t2, align 8
+  %ti = ptrtoint ptr %t to i64
+  %tb = or i64 %ti, 2
+  %ec_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 16
+  %er_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 17
+  store i64 203, ptr %ec_p, align 8 ; 'error'
+  store i64 %tb, ptr %er_p, align 8
+  ret void
+}
+
+; Raise error:{try_clause, val} (opcode 107: try_case_end)
+define void @jit_helper_raise_try_clause(ptr %proc, i64 %val) {
+entry:
+  %a_tc = call i64 @atom_intern(ptr @.jit_str_try_clause, i64 10)
+  call void @jit_helper_raise_tagged(ptr %proc, i64 %a_tc, i64 %val)
+  ret void
+}
+
+; Raise explicit exception (opcode 108: raise Stacktrace Reason, or if_end)
+define void @jit_helper_raise_exc(ptr %proc, i64 %exc_class, i64 %exc_reason) {
+entry:
+  %is_err = icmp eq i64 %exc_class, 203
+  %is_ex = icmp eq i64 %exc_class, 971
+  %is_thr = icmp eq i64 %exc_class, 1035
+  %v1 = or i1 %is_err, %is_ex
+  %v2 = or i1 %v1, %is_thr
+  %cls = select i1 %v2, i64 %exc_class, i64 203
+  %ec_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 16
+  %er_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 17
+  store i64 %cls, ptr %ec_p, align 8
+  store i64 %exc_reason, ptr %er_p, align 8
+  ret void
 }

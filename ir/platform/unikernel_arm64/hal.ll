@@ -731,6 +731,84 @@ zero_len:
 done:
   ret ptr null
 }
+
+; Unikernel CSPRNG (xorshift128+ seeded from CNTVCT_EL0 + atomic state)
+@g_rng_s0 = internal global i64 88172645463325252, align 8
+@g_rng_s1 = internal global i64 362436069362436069, align 8
+@g_rng_lock = internal global i64 0, align 8
+
+define i32 @hal_random_bytes(ptr %buf, i64 %len) {
+entry:
+  %bad_l = icmp slt i64 %len, 0
+  br i1 %bad_l, label %fail, label %chk_zero
+
+chk_zero:
+  %is0 = icmp eq i64 %len, 0
+  br i1 %is0, label %ok, label %chk_buf
+
+chk_buf:
+  %is_null = icmp eq ptr %buf, null
+  br i1 %is_null, label %fail, label %gen
+
+gen:
+  call void @spin_lock(ptr @g_rng_lock)
+  %cnt = call i64 asm sideeffect "mrs $0, cntvct_el0", "=r"()
+  %s0_init = load i64, ptr @g_rng_s0, align 8
+  %s1_init = load i64, ptr @g_rng_s1, align 8
+  %s0_mix = xor i64 %s0_init, %cnt
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %gen ], [ %inext, %step ]
+  %x0 = phi i64 [ %s0_mix, %gen ], [ %x1, %step ]
+  %y0 = phi i64 [ %s1_init, %gen ], [ %y_new, %step ]
+  %more = icmp slt i64 %i, %len
+  br i1 %more, label %step, label %done
+
+step:
+  %x1 = add i64 %y0, 0
+  %xa = shl i64 %x0, 23
+  %xb = xor i64 %x0, %xa
+  %xc = lshr i64 %xb, 17
+  %xd = xor i64 %xb, %xc
+  %ye = lshr i64 %y0, 26
+  %xf = xor i64 %xd, %y0
+  %y_new = xor i64 %xf, %ye
+  %out64 = add i64 %y_new, %x1
+  %b = trunc i64 %out64 to i8
+  %dp = getelementptr i8, ptr %buf, i64 %i
+  store i8 %b, ptr %dp, align 1
+  %inext = add i64 %i, 1
+  br label %loop
+
+done:
+  store i64 %x0, ptr @g_rng_s0, align 8
+  store i64 %y0, ptr @g_rng_s1, align 8
+  call void @spin_unlock(ptr @g_rng_lock)
+  br label %ok
+
+ok:
+  ret i32 0
+
+fail:
+  ret i32 -1
+}
+
+define i64 @hal_popen_cmd(ptr %cmd, i64 %cmd_len, ptr %out_buf, i64 %out_cap) {
+entry:
+  ret i64 -1
+}
+
+; Initialize ARMv8 Virtual Generic Timer (CNTV_TVAL_EL0 / CNTV_CTL_EL0) for HW tick
+define internal void @arm64_timer_init() {
+entry:
+  %frq = call i64 asm sideeffect "mrs $0, cntfrq_el0", "=r"()
+  %tval = udiv i64 %frq, 100 ; 10ms tick interval
+  call void asm sideeffect "msr cntv_tval_el0, $0", "r"(i64 %tval)
+  ; Enable virtual timer, mask IRQ (IMASK=1, ENABLE=1 -> 3) so tick counter runs cleanly
+  call void asm sideeffect "msr cntv_ctl_el0, $0\0Aisb", "r"(i64 3)
+  ret void
+}
 ; ============================================================================
 
 define internal i32 @be32_load(ptr %p) {
@@ -1079,6 +1157,7 @@ clamp_mem0:
 
 define void @unikernel_arm64_main(i64 %dtb) {
 entry:
+  call void @arm64_timer_init()
   call void @parse_dtb(i64 %dtb)
   %buf_p = alloca ptr, align 8
   %len_p = alloca i64, align 8

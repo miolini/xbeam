@@ -302,3 +302,25 @@
 - **Verified (ALL 20/20 Targets Passing — 100%)**:
   - `./tests/audit.sh` & `make verify-pure-ir`: **PASS** — **21 `.ll` files (40,278 lines) + 2 `.ld` linker scripts (96 lines)** in `ir/`, 0 forbidden files.
   - All 4 new Milestone 13 targets (`test-roadmap`, `test-unikernel-net`, `test-dist`, `test-repl`) + all 16 existing targets (`test-host` 18/18, `test-otp`, `test-otp-suites` 50/50, `test-phoenix`, `test-openriak`, `test-rabbitmq`, `test-ra-raft`, `test-emqx-mqtt`, `test-cowboy-ws`, `test-couchdb`, `test-broadway-oban`, `test-selfhost-compiler`, `test-membrane`, `test-arm64`, `test-x86_64`, `verify-pure-ir`): **ALL PASS**.
+
+---
+
+## 2026-12-02 — Milestone 14: All 8 Production Gaps Closed (Wire OTP Distribution, TLS 1.3 Crypto, UDP/Ports, Generational GC, Atomics, Expanded JIT, VirtIO-Blk Unikernels; 23/23 Targets Passing)
+
+- **Platform HALs, UDP, CSPRNG, OS Ports & Bare-Metal VirtIO-Blk (`docs/ABI.md`, `ir/platform/`)**:
+  - Host macOS HAL (`ir/platform/host_darwin_arm64/hal.ll`): Added `@hal_udp_{open,send,recv,close}`, `@hal_random_bytes` (`arc4random_buf`), and `@hal_popen_cmd` (`popen`/`fread`/`pclose`).
+  - Bare-metal ARM64 & x86_64 Unikernels (`ir/platform/unikernel_{arm64,x86_64}/virtio_blk.ll`, `virtio_net.ll`, `ramfs.ll`, `hal.ll`): Pure LLVM IR VirtIO-MMIO & VirtIO-PCI block drivers with `"XBLKFS01"` persistent superblock surviving cold VM reboots (seamless fallback to RAMFS), UDP over VirtIO-Net, CSPRNG, and hardware timer ticks.
+- **TLS 1.3 AEAD & Public-Key Cryptography (`ir/core/crypto.ll` — 3,671 lines)**:
+  - Implemented pure LLVM IR `AES-128/256-GCM`, `ChaCha20-Poly1305` (with tag verification / tamper rejection), `X25519` ECDH, and `Ed25519` keygen/sign/verify.
+- **Generational Copying GC & Lock-Free `atomics`/`counters` (`ir/runtime/process.ll`)**:
+  - Upgraded `@gc_reclaim_copy` to full Generational Minor + Major Cheney copying GC (promoting young survivors into `old_heap`, reclaiming both young & old page-allocated heaps on major GC, `@gc_get_gen_stats`).
+  - Implemented lock-free 64-bit atomic arrays (`@atomics_{new,size,get,put,add_get,exchange,cas}`).
+- **Core VM Production BIFs & Auto-`ProcBin` (`ir/core/{bifs,sys_bifs,ets,loader,interp,terms}.ll`)**:
+  - Wired `gen_udp`, `os:cmd/1`, `erlang:open_port/2`, `crypto:strong_rand_bytes/1`, `crypto:crypto_one_time_aead/6,7`, `crypto:{generate_key,compute_key,sign,verify}`, `atomics:*`, `counters:*`, float format/parse (`float_to_{binary,list}`, `{binary,list}_to_float`), multi-byte UTF-8 `unicode`, OTP boot hooks (`prim_file`, `init:get_status`, `erts_code_purger`), auto-`ProcBin` (>64 B), ETS page reclamation, and distribution ETF tags `NEW_PID_EXT (88)` & `NEWER_REFERENCE_EXT (90)`.
+- **Expanded ARM64 & x86_64 JIT (`ir/jit/{jit_core,jit_arm64,jit_x86_64}.ll`)**:
+  - Added JIT support for maps (`is_map`, `put_map_assoc`/`exact`, `get_map_elements`, `has_map_fields`), closures (`make_fun3`, `call_fun`/`call_fun2`, `is_function`/`2`), `try`/`catch`/`raise`, `receive`, and cross-module OSR stack CP deopt (`@jit_deopt_stack_cps`).
+- **Wire-Compatible OTP 28 Distribution v6 (`examples/otp_dist_wire/`, `Makefile`, `.gitignore`)**:
+  - Live clustering between `build/host/xbeam` and a real stock Erlang/OTP 28 `erl -sname stock_otp` node via EPMD (`ALIVE2_REQ`/`PORT_PLEASE2_REQ`), MD5 challenge-response handshake, and `rex` RPC (`lists:sum([10,20,30]) -> 60`).
+- **Verified (ALL 23/23 Targets Passing — 100%)**:
+  - `./tests/audit.sh` & `make verify-pure-ir`: **PASS** — **23 `.ll` files (48,649 lines) + 2 `.ld` linker scripts (96 lines)** in `ir/`, 0 forbidden files.
+  - `make test-prod-gaps` (PASS JIT & `--no-jit`), `make test-otp-dist-wire` (`{ok,otp_wire_verified,stock_otp,60}`), `make test-unikernel-blk` (persisted `/disk/persist.txt` across cold ARM64 HVF reboot), plus all 19 existing targets (`test-host` 18/18 at **23.21x** ARM64 JIT speedup, `test-otp-suites` 50/50, `test-selfhost-compiler` `mods=19 funcs=270 entries=4792`, `test-arm64`, `test-x86_64`, etc.): **23/23 PASS**.

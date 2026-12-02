@@ -55,6 +55,14 @@ declare ptr  @memset(ptr, i32, i64)
 @g_conn_rx_tail    = internal global [8 x i64] zeroinitializer, align 8
 @g_conn_fin        = internal global [8 x i64] zeroinitializer, align 8
 
+@g_udp_port        = internal global i16 0, align 2
+@g_udp_rx_ready    = internal global i64 0, align 8
+@g_udp_rx_len      = internal global i64 0, align 8
+@g_udp_rx_ip       = internal global i32 0, align 4
+@g_udp_rx_port     = internal global i16 0, align 2
+@g_udp_rx_mac      = internal global [6 x i8] [ i8 -1, i8 -1, i8 -1, i8 -1, i8 -1, i8 -1 ], align 1
+@g_udp_rx_buf      = internal global [2048 x i8] zeroinitializer, align 8
+
 ; ----------------------------------------------------------------------------
 ; Port I/O, Spinlock, Byte-Order & Checksum Helpers
 ; ----------------------------------------------------------------------------
@@ -703,14 +711,61 @@ chk_ip:
   %ihl_ok = icmp sge i64 %ihl, 20
   %proto_p = getelementptr i8, ptr %ip, i64 9
   %proto = load i8, ptr %proto_p, align 1
-  %is_tcp = icmp eq i8 %proto, 6
   %dip_p = getelementptr i8, ptr %ip, i64 16
   %dip = call i32 @get_be32(ptr %dip_p)
   %is_us = icmp eq i32 %dip, 167772687
   %a1 = and i1 %is_v4, %ihl_ok
-  %a2 = and i1 %is_tcp, %is_us
-  %ok1 = and i1 %a1, %a2
-  br i1 %ok1, label %parse_tcp, label %done
+  %ok_base = and i1 %a1, %is_us
+  br i1 %ok_base, label %chk_proto, label %done
+
+chk_proto:
+  %is_tcp = icmp eq i8 %proto, 6
+  br i1 %is_tcp, label %parse_tcp, label %chk_udp
+
+chk_udp:
+  %is_udp = icmp eq i8 %proto, 17
+  br i1 %is_udp, label %parse_udp, label %done
+
+parse_udp:
+  %uoff = add i64 14, %ihl
+  %umin = add i64 %uoff, 8
+  %uok = icmp sle i64 %umin, %flen
+  br i1 %uok, label %do_udp, label %done
+
+do_udp:
+  %uhdr = getelementptr i8, ptr %frame, i64 %uoff
+  %usport = call i16 @get_be16(ptr %uhdr)
+  %udport_p = getelementptr i8, ptr %uhdr, i64 2
+  %udport = call i16 @get_be16(ptr %udport_p)
+  %ulen_p = getelementptr i8, ptr %uhdr, i64 4
+  %ulen16 = call i16 @get_be16(ptr %ulen_p)
+  %ulen = zext i16 %ulen16 to i64
+  %bound_p = load i16, ptr @g_udp_port, align 2
+  %match_up = icmp eq i16 %udport, %bound_p
+  %up_nz = icmp ne i16 %bound_p, 0
+  %ulen_ok = icmp sge i64 %ulen, 8
+  %u1 = and i1 %match_up, %up_nz
+  %u2 = and i1 %u1, %ulen_ok
+  br i1 %u2, label %take_udp, label %done
+
+take_udp:
+  %uplen0 = sub i64 %ulen, 8
+  %umax = sub i64 %flen, %umin
+  %uclamp1 = icmp sgt i64 %uplen0, %umax
+  %uplen1 = select i1 %uclamp1, i64 %umax, i64 %uplen0
+  %uclamp2 = icmp sgt i64 %uplen1, 2048
+  %uplen = select i1 %uclamp2, i64 2048, i64 %uplen1
+  %usip_p = getelementptr i8, ptr %ip, i64 12
+  %usip = call i32 @get_be32(ptr %usip_p)
+  store i32 %usip, ptr @g_udp_rx_ip, align 4
+  store i16 %usport, ptr @g_udp_rx_port, align 2
+  %usrc_mac = getelementptr i8, ptr %frame, i64 6
+  %umc1 = call ptr @memcpy(ptr @g_udp_rx_mac, ptr %usrc_mac, i64 6)
+  %udata = getelementptr i8, ptr %frame, i64 %umin
+  %umc2 = call ptr @memcpy(ptr @g_udp_rx_buf, ptr %udata, i64 %uplen)
+  store i64 %uplen, ptr @g_udp_rx_len, align 8
+  store i64 1, ptr @g_udp_rx_ready, align 8
+  br label %done
 
 parse_tcp:
   %ip_len_p = getelementptr i8, ptr %ip, i64 2
@@ -1292,4 +1347,222 @@ done:
 define i32 @hal_tcp_connect(ptr %host, i64 %host_len, i32 %port) {
 entry:
   ret i32 -1
+}
+
+; ----------------------------------------------------------------------------
+; Public HAL UDP Socket API (IPv4 proto 17 over VirtIO-PCI Net)
+; ----------------------------------------------------------------------------
+
+define i32 @hal_udp_open(i32 %port) {
+entry:
+  %b1 = icmp slt i32 %port, 0
+  %b2 = icmp sgt i32 %port, 65535
+  %bad = or i1 %b1, %b2
+  br i1 %bad, label %fail, label %do_init
+
+do_init:
+  call void @net_lock()
+  %ok = call i1 @vnet_init_locked()
+  br i1 %ok, label %bind_p, label %unlock_fail
+
+bind_p:
+  %is0 = icmp eq i32 %port, 0
+  %p32 = select i1 %is0, i32 50000, i32 %port
+  %p16 = trunc i32 %p32 to i16
+  store i16 %p16, ptr @g_udp_port, align 2
+  store i64 0, ptr @g_udp_rx_ready, align 8
+  call void @net_unlock()
+  ret i32 10
+
+unlock_fail:
+  call void @net_unlock()
+  br label %fail
+
+fail:
+  ret i32 -1
+}
+
+define i64 @hal_udp_send(i32 %fd, ptr %host, i64 %hlen, i32 %port, ptr %buf, i64 %len) {
+entry:
+  %b1 = icmp ne i32 %fd, 10
+  %b2 = icmp sle i32 %port, 0
+  %b3 = icmp sgt i32 %port, 65535
+  %b4 = icmp slt i64 %len, 0
+  %b5 = icmp sgt i64 %len, 1400
+  %ba = or i1 %b1, %b2
+  %bb = or i1 %b3, %b4
+  %bc = or i1 %ba, %bb
+  %bad = or i1 %bc, %b5
+  br i1 %bad, label %fail, label %do_send
+
+do_send:
+  call void @net_lock()
+  %rdy = load i64, ptr @g_vnet_ready, align 8
+  %ok = icmp ne i64 %rdy, 0
+  br i1 %ok, label %build, label %unlock_fail
+
+build:
+  %tx = getelementptr [1600 x i8], ptr @g_tx_frame, i64 0, i64 0
+  %c1 = call ptr @memcpy(ptr %tx, ptr @g_udp_rx_mac, i64 6)
+  %tx6 = getelementptr i8, ptr %tx, i64 6
+  %c2 = call ptr @memcpy(ptr %tx6, ptr @g_our_mac, i64 6)
+  %tx12 = getelementptr i8, ptr %tx, i64 12
+  call void @put_be16(ptr %tx12, i16 2048)
+
+  %ip = getelementptr i8, ptr %tx, i64 14
+  store i8 69, ptr %ip, align 1
+  %ip1 = getelementptr i8, ptr %ip, i64 1
+  store i8 0, ptr %ip1, align 1
+  %udp_len = add i64 8, %len
+  %ip_tot = add i64 20, %udp_len
+  %ip_tot16 = trunc i64 %ip_tot to i16
+  %ip2 = getelementptr i8, ptr %ip, i64 2
+  call void @put_be16(ptr %ip2, i16 %ip_tot16)
+  %id = load i16, ptr @g_ip_id, align 2
+  %id2 = add i16 %id, 1
+  store i16 %id2, ptr @g_ip_id, align 2
+  %ip4 = getelementptr i8, ptr %ip, i64 4
+  call void @put_be16(ptr %ip4, i16 %id)
+  %ip6 = getelementptr i8, ptr %ip, i64 6
+  call void @put_be16(ptr %ip6, i16 16384)
+  %ip8 = getelementptr i8, ptr %ip, i64 8
+  store i8 64, ptr %ip8, align 1
+  %ip9 = getelementptr i8, ptr %ip, i64 9
+  store i8 17, ptr %ip9, align 1
+  %ip10 = getelementptr i8, ptr %ip, i64 10
+  call void @put_be16(ptr %ip10, i16 0)
+  %ip12 = getelementptr i8, ptr %ip, i64 12
+  call void @put_be32(ptr %ip12, i32 167772687)
+  %dip_v = load i32, ptr @g_udp_rx_ip, align 4
+  %dip_nz = icmp ne i32 %dip_v, 0
+  %dip = select i1 %dip_nz, i32 %dip_v, i32 167772674
+  %ip16 = getelementptr i8, ptr %ip, i64 16
+  call void @put_be32(ptr %ip16, i32 %dip)
+  %ip_sum = call i64 @cksum_add(ptr %ip, i64 20, i64 0)
+  %ip_ck = call i16 @cksum_fold(i64 %ip_sum)
+  call void @put_be16(ptr %ip10, i16 %ip_ck)
+
+  %udp = getelementptr i8, ptr %tx, i64 34
+  %sport = load i16, ptr @g_udp_port, align 2
+  %dport = trunc i32 %port to i16
+  %ulen16 = trunc i64 %udp_len to i16
+  call void @put_be16(ptr %udp, i16 %sport)
+  %u2 = getelementptr i8, ptr %udp, i64 2
+  call void @put_be16(ptr %u2, i16 %dport)
+  %u4 = getelementptr i8, ptr %udp, i64 4
+  call void @put_be16(ptr %u4, i16 %ulen16)
+  %u6 = getelementptr i8, ptr %udp, i64 6
+  call void @put_be16(ptr %u6, i16 0)
+  %has_d = icmp sgt i64 %len, 0
+  br i1 %has_d, label %cp_d, label %tx_now
+
+cp_d:
+  %u8 = getelementptr i8, ptr %udp, i64 8
+  %mc = call ptr @memcpy(ptr %u8, ptr %buf, i64 %len)
+  br label %tx_now
+
+tx_now:
+  %flen = add i64 14, %ip_tot
+  call void @vnet_send_eth(ptr %tx, i64 %flen)
+  call void @net_unlock()
+  ret i64 %len
+
+unlock_fail:
+  call void @net_unlock()
+  br label %fail
+
+fail:
+  ret i64 -1
+}
+
+define i64 @hal_udp_recv(i32 %fd, ptr %buf, i64 %len, ptr %out_ip, ptr %out_port, i32 %timeout_ms) {
+entry:
+  %b1 = icmp ne i32 %fd, 10
+  %b2 = icmp eq ptr %buf, null
+  %b3 = icmp sle i64 %len, 0
+  %ba = or i1 %b1, %b2
+  %bad = or i1 %ba, %b3
+  br i1 %bad, label %fail, label %start
+
+start:
+  %t0 = call i64 @hal_time_ns()
+  %to64 = sext i32 %timeout_ms to i64
+  %to_ns = mul i64 %to64, 1000000
+  %deadline = add i64 %t0, %to_ns
+  br label %loop
+
+loop:
+  call void @net_lock()
+  call void @net_poll_locked()
+  %rdy = load i64, ptr @g_udp_rx_ready, align 8
+  %has = icmp ne i64 %rdy, 0
+  br i1 %has, label %take, label %chk_time
+
+take:
+  %rlen = load i64, ptr @g_udp_rx_len, align 8
+  %gt = icmp sgt i64 %rlen, %len
+  %n = select i1 %gt, i64 %len, i64 %rlen
+  %mc = call ptr @memcpy(ptr %buf, ptr @g_udp_rx_buf, i64 %n)
+  %rip = load i32, ptr @g_udp_rx_ip, align 4
+  %rp16 = load i16, ptr @g_udp_rx_port, align 2
+  %rp32 = zext i16 %rp16 to i32
+  store i64 0, ptr @g_udp_rx_ready, align 8
+  call void @net_unlock()
+  %has_ip = icmp ne ptr %out_ip, null
+  br i1 %has_ip, label %st_ip, label %chk_pt
+
+st_ip:
+  store i32 %rip, ptr %out_ip, align 4
+  br label %chk_pt
+
+chk_pt:
+  %has_pt = icmp ne ptr %out_port, null
+  br i1 %has_pt, label %st_pt, label %done
+
+st_pt:
+  store i32 %rp32, ptr %out_port, align 4
+  br label %done
+
+done:
+  ret i64 %n
+
+chk_time:
+  call void @net_unlock()
+  %imm = icmp eq i32 %timeout_ms, 0
+  br i1 %imm, label %timeout, label %chk_inf
+
+chk_inf:
+  %inf = icmp slt i32 %timeout_ms, 0
+  br i1 %inf, label %y_loop, label %chk_dead
+
+chk_dead:
+  %now = call i64 @hal_time_ns()
+  %exp = icmp uge i64 %now, %deadline
+  br i1 %exp, label %timeout, label %y_loop
+
+y_loop:
+  call void @hal_yield()
+  br label %loop
+
+timeout:
+  ret i64 -2
+
+fail:
+  ret i64 -1
+}
+
+define void @hal_udp_close(i32 %fd) {
+entry:
+  %ok = icmp eq i32 %fd, 10
+  br i1 %ok, label %do_c, label %done
+
+do_c:
+  call void @net_lock()
+  store i16 0, ptr @g_udp_port, align 2
+  store i64 0, ptr @g_udp_rx_ready, align 8
+  call void @net_unlock()
+  br label %done
+
+done:
+  ret void
 }

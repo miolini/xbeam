@@ -10,8 +10,11 @@ target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:
 declare ptr @hal_alloc_pages(i64, i64)
 declare ptr @memcpy(ptr, ptr, i64)
 declare ptr @memset(ptr, i32, i64)
+declare i1  @vblk_load_all(ptr, ptr, ptr, ptr, ptr)
+declare void @vblk_flush_slot(i64, i64, i64, ptr, i64, ptr)
 
 @g_ramfs_lock      = internal global i64 0, align 8
+@g_ramfs_blk_init  = internal global i64 0, align 8
 @g_ramfs_used      = internal global [32 x i64] zeroinitializer, align 8
 @g_ramfs_name_len  = internal global [32 x i64] zeroinitializer, align 8
 @g_ramfs_names     = internal global [32 x [256 x i8]] zeroinitializer, align 8
@@ -46,6 +49,36 @@ done:
 define internal void @ramfs_unlock() {
 entry:
   store atomic i64 0, ptr @g_ramfs_lock release, align 8
+  ret void
+}
+
+define internal void @ramfs_ensure_blk_locked() {
+entry:
+  %done = load i64, ptr @g_ramfs_blk_init, align 8
+  %is_done = icmp ne i64 %done, 0
+  br i1 %is_done, label %ret_bb, label %do_load
+
+do_load:
+  store i64 1, ptr @g_ramfs_blk_init, align 8
+  %r = call i1 @vblk_load_all(ptr @g_ramfs_used, ptr @g_ramfs_name_len, ptr @g_ramfs_names, ptr @g_ramfs_size, ptr @g_ramfs_data)
+  br label %ret_bb
+
+ret_bb:
+  ret void
+}
+
+define internal void @ramfs_flush_slot_locked(i64 %slot) {
+entry:
+  %up = getelementptr [32 x i64], ptr @g_ramfs_used, i64 0, i64 %slot
+  %lp = getelementptr [32 x i64], ptr @g_ramfs_name_len, i64 0, i64 %slot
+  %np = getelementptr [32 x [256 x i8]], ptr @g_ramfs_names, i64 0, i64 %slot, i64 0
+  %sp = getelementptr [32 x i64], ptr @g_ramfs_size, i64 0, i64 %slot
+  %dp = getelementptr [32 x ptr], ptr @g_ramfs_data, i64 0, i64 %slot
+  %u = load i64, ptr %up, align 8
+  %nl = load i64, ptr %lp, align 8
+  %sz = load i64, ptr %sp, align 8
+  %data = load ptr, ptr %dp, align 8
+  call void @vblk_flush_slot(i64 %slot, i64 %u, i64 %nl, ptr %np, i64 %sz, ptr %data)
   ret void
 }
 
@@ -203,6 +236,7 @@ chk_nul:
 
 locked:
   call void @ramfs_lock()
+  call void @ramfs_ensure_blk_locked()
   %slot0 = call i64 @ramfs_find_locked(ptr %path, i64 %path_len)
   %found = icmp sge i64 %slot0, 0
   br i1 %found, label %chk_trunc, label %try_create
@@ -225,6 +259,7 @@ chk_trunc:
 do_trunc:
   %sp = getelementptr [32 x i64], ptr @g_ramfs_size, i64 0, i64 %slot0
   store i64 0, ptr %sp, align 8
+  call void @ramfs_flush_slot_locked(i64 %slot0)
   br label %alloc_fd
 
 alloc_fd:
@@ -385,6 +420,7 @@ write_body:
   %grew = icmp sgt i64 %end_off, %old_sz
   %new_sz = select i1 %grew, i64 %end_off, i64 %old_sz
   store i64 %new_sz, ptr %sp, align 8
+  call void @ramfs_flush_slot_locked(i64 %slot)
   call void @ramfs_unlock()
   ret i64 %len
 
@@ -454,6 +490,7 @@ chk_nul:
 
 locked:
   call void @ramfs_lock()
+  call void @ramfs_ensure_blk_locked()
   %slot = call i64 @ramfs_find_locked(ptr %path, i64 %path_len)
   %found = icmp sge i64 %slot, 0
   br i1 %found, label %do_del, label %unlock_fail
@@ -463,6 +500,7 @@ do_del:
   store i64 0, ptr %up, align 8
   %sp = getelementptr [32 x i64], ptr @g_ramfs_size, i64 0, i64 %slot
   store i64 0, ptr %sp, align 8
+  call void @ramfs_flush_slot_locked(i64 %slot)
   call void @ramfs_unlock()
   ret i32 0
 

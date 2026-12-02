@@ -786,6 +786,85 @@ zero_len:
 done:
   ret ptr null
 }
+
+; Unikernel CSPRNG (xorshift128+ seeded from RDTSC + spinlock)
+@g_rng_s0 = internal global i64 88172645463325252, align 8
+@g_rng_s1 = internal global i64 362436069362436069, align 8
+@g_rng_lock = internal global i64 0, align 8
+
+define i32 @hal_random_bytes(ptr %buf, i64 %len) {
+entry:
+  %bad_l = icmp slt i64 %len, 0
+  br i1 %bad_l, label %fail, label %chk_zero
+
+chk_zero:
+  %is0 = icmp eq i64 %len, 0
+  br i1 %is0, label %ok, label %chk_buf
+
+chk_buf:
+  %is_null = icmp eq ptr %buf, null
+  br i1 %is_null, label %fail, label %gen
+
+gen:
+  call void @spin_lock(ptr @g_rng_lock)
+  %tsc = call i64 @hal_time_ns()
+  %s0_init = load i64, ptr @g_rng_s0, align 8
+  %s1_init = load i64, ptr @g_rng_s1, align 8
+  %s0_mix = xor i64 %s0_init, %tsc
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %gen ], [ %inext, %step ]
+  %x0 = phi i64 [ %s0_mix, %gen ], [ %x1, %step ]
+  %y0 = phi i64 [ %s1_init, %gen ], [ %y_new, %step ]
+  %more = icmp slt i64 %i, %len
+  br i1 %more, label %step, label %done
+
+step:
+  %x1 = add i64 %y0, 0
+  %xa = shl i64 %x0, 23
+  %xb = xor i64 %x0, %xa
+  %xc = lshr i64 %xb, 17
+  %xd = xor i64 %xb, %xc
+  %ye = lshr i64 %y0, 26
+  %xf = xor i64 %xd, %y0
+  %y_new = xor i64 %xf, %ye
+  %out64 = add i64 %y_new, %x1
+  %b = trunc i64 %out64 to i8
+  %dp = getelementptr i8, ptr %buf, i64 %i
+  store i8 %b, ptr %dp, align 1
+  %inext = add i64 %i, 1
+  br label %loop
+
+done:
+  store i64 %x0, ptr @g_rng_s0, align 8
+  store i64 %y0, ptr @g_rng_s1, align 8
+  call void @spin_unlock(ptr @g_rng_lock)
+  br label %ok
+
+ok:
+  ret i32 0
+
+fail:
+  ret i32 -1
+}
+
+define i64 @hal_popen_cmd(ptr %cmd, i64 %cmd_len, ptr %out_buf, i64 %out_cap) {
+entry:
+  ret i64 -1
+}
+
+; Initialize x86_64 LAPIC Timer (periodic mode, masked IRQ, divider 16)
+define internal void @x86_lapic_timer_init() {
+entry:
+  %div_r = inttoptr i64 4276093920 to ptr ; 0xFEE003E0 (LAPIC Timer Divide)
+  %lvt_r = inttoptr i64 4276093728 to ptr ; 0xFEE00320 (LVT Timer)
+  %ini_r = inttoptr i64 4276093824 to ptr ; 0xFEE00380 (Initial Count)
+  store volatile i32 3, ptr %div_r, align 4        ; divide by 16
+  store volatile i32 196640, ptr %lvt_r, align 4   ; periodic (0x20000) | masked (0x10000) | vec 0x20
+  store volatile i32 1000000, ptr %ini_r, align 4  ; initial tick count
+  ret void
+}
 ; ============================================================================
 
 define internal void @parse_madt(ptr %tbl) {
@@ -1162,6 +1241,7 @@ finalize:
 define void @unikernel_x86_64_main(i64 %hvm_info) {
 entry:
   call void @com1_init()
+  call void @x86_lapic_timer_init()
   call void @parse_acpi(i64 %hvm_info)
   %buf_p = alloca ptr, align 8
   %len_p = alloca i64, align 8

@@ -29,6 +29,7 @@
 }
 
 declare ptr  @hal_alloc_pages(i64, i64)
+declare void @hal_free_pages(ptr, i64)
 declare ptr  @atom_name(i64, ptr)
 declare i64  @atom_intern(ptr, i64)
 declare ptr  @heap_alloc(ptr, i64)
@@ -469,7 +470,7 @@ find_slot_n:
   br label %find_slot
 alloc_slot:
   %tid_v = add i64 %si, 1
-  %ents_mem = call ptr @ets_arena_alloc(i64 8192)
+  %ents_mem = call ptr @hal_alloc_pages(i64 2, i64 0)
   %is_nm_v = load i64, ptr %opt_named, align 8
   %is_nm_nz = icmp ne i64 %is_nm_v, 0
   %nm_store = select i1 %is_nm_nz, i64 %a0, i64 0
@@ -641,10 +642,19 @@ b_del_tab:
   %dt_lk = getelementptr %struct.EtsTable, ptr %dl_tab, i32 0, i32 5
   call void @spin_lock(ptr %dt_lk)
   %dt_cnp = getelementptr %struct.EtsTable, ptr %dl_tab, i32 0, i32 6
+  %dt_enp = getelementptr %struct.EtsTable, ptr %dl_tab, i32 0, i32 7
+  %dt_ents = load ptr, ptr %dt_enp, align 8
+  store ptr null, ptr %dt_enp, align 8
   store i64 0, ptr %dt_cnp, align 8
   store i64 0, ptr %dl_tab, align 8
   call void @spin_unlock(ptr %dt_lk)
   call void @spin_unlock(ptr @g_ets_lock)
+  %dt_has_ents = icmp ne ptr %dt_ents, null
+  br i1 %dt_has_ents, label %b_del_free, label %b_del_ret
+b_del_free:
+  call void @hal_free_pages(ptr %dt_ents, i64 2)
+  br label %b_del_ret
+b_del_ret:
   ret i64 75
 b_del_key:
   %dl_lk = getelementptr %struct.EtsTable, ptr %dl_tab, i32 0, i32 5

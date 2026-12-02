@@ -98,6 +98,12 @@ declare i64  @bif_dispatch(ptr, i64, i64, i64)
 @.nl_unicode = private unnamed_addr constant [7 x i8]  c"unicode"
 @.nl_math    = private unnamed_addr constant [4 x i8]  c"math"
 @.nl_app     = private unnamed_addr constant [11 x i8] c"application"
+@.nl_genudp  = private unnamed_addr constant [7 x i8]  c"gen_udp"
+@.nl_atomics = private unnamed_addr constant [7 x i8]  c"atomics"
+@.nl_cntrs   = private unnamed_addr constant [8 x i8]  c"counters"
+@.nl_pfile   = private unnamed_addr constant [9 x i8]  c"prim_file"
+@.nl_purger  = private unnamed_addr constant [16 x i8] c"erts_code_purger"
+@.nl_peval   = private unnamed_addr constant [9 x i8]  c"prim_eval"
 @.nl_lists   = private unnamed_addr constant [5 x i8]  c"lists"
 @.nl_maps    = private unnamed_addr constant [4 x i8]  c"maps"
 
@@ -1330,10 +1336,91 @@ read_tag:
     i64 110, label %etf_small_big
     i64 111, label %etf_large_big
     i64 113, label %etf_export
+    i64 88,  label %etf_new_pid
+    i64 103, label %etf_old_pid
+    i64 90,  label %etf_newer_ref
   ]
 
 etf_bad:
   ret i64 0
+
+etf_new_pid:
+  ; NEW_PID_EXT (88): NodeAtom, ID(u32 BE), Serial(u32 BE), Creation(u32 BE)
+  %np_node = call i64 @etf_decode_term(ptr %pp, i64 %end_i)
+  %np_nok = icmp ne i64 %np_node, 0
+  br i1 %np_nok, label %np_read, label %etf_bad
+np_read:
+  %np_p = load ptr, ptr %pp, align 8
+  %np_ok = call i1 @etf_has(ptr %np_p, i64 %end_i, i64 12)
+  br i1 %np_ok, label %np_go, label %etf_bad
+np_go:
+  %np_id = call i64 @read_u32_be(ptr %np_p)
+  %np_end = getelementptr i8, ptr %np_p, i64 12
+  store ptr %np_end, ptr %pp, align 8
+  %np_sh = shl i64 %np_id, 4
+  %np_pid = or i64 %np_sh, 3
+  ret i64 %np_pid
+
+etf_old_pid:
+  ; PID_EXT (103): NodeAtom, ID(u32 BE), Serial(u32 BE), Creation(u8)
+  %op_node = call i64 @etf_decode_term(ptr %pp, i64 %end_i)
+  %op_nok = icmp ne i64 %op_node, 0
+  br i1 %op_nok, label %op_read, label %etf_bad
+op_read:
+  %op_p = load ptr, ptr %pp, align 8
+  %op_ok = call i1 @etf_has(ptr %op_p, i64 %end_i, i64 9)
+  br i1 %op_ok, label %op_go, label %etf_bad
+op_go:
+  %op_id = call i64 @read_u32_be(ptr %op_p)
+  %op_end = getelementptr i8, ptr %op_p, i64 9
+  store ptr %op_end, ptr %pp, align 8
+  %op_sh = shl i64 %op_id, 4
+  %op_pid = or i64 %op_sh, 3
+  ret i64 %op_pid
+
+etf_newer_ref:
+  ; NEWER_REFERENCE_EXT (90): Len(u16 BE), NodeAtom, Creation(u32 BE), Len*4 ID bytes
+  %nr_p0 = load ptr, ptr %pp, align 8
+  %nr_ok0 = call i1 @etf_has(ptr %nr_p0, i64 %end_i, i64 2)
+  br i1 %nr_ok0, label %nr_len_step, label %etf_bad
+nr_len_step:
+  %nr_len = call i64 @read_u16_be(ptr %nr_p0)
+  %nr_p1 = getelementptr i8, ptr %nr_p0, i64 2
+  store ptr %nr_p1, ptr %pp, align 8
+  %nr_node = call i64 @etf_decode_term(ptr %pp, i64 %end_i)
+  %nr_nok = icmp ne i64 %nr_node, 0
+  br i1 %nr_nok, label %nr_body, label %etf_bad
+nr_body:
+  %nr_id_bytes = shl i64 %nr_len, 2
+  %nr_need = add i64 %nr_id_bytes, 4
+  %nr_p2 = load ptr, ptr %pp, align 8
+  %nr_ok2 = call i1 @etf_has(ptr %nr_p2, i64 %end_i, i64 %nr_need)
+  br i1 %nr_ok2, label %nr_go, label %etf_bad
+nr_go:
+  %nr_end = getelementptr i8, ptr %nr_p2, i64 %nr_need
+  store ptr %nr_end, ptr %pp, align 8
+  %nr_has1 = icmp sge i64 %nr_len, 1
+  br i1 %nr_has1, label %nr_r0, label %nr_z0
+nr_r0:
+  %nr_id0p = getelementptr i8, ptr %nr_p2, i64 4
+  %nr_id0 = call i64 @read_u32_be(ptr %nr_id0p)
+  %nr_has2 = icmp sge i64 %nr_len, 2
+  br i1 %nr_has2, label %nr_r1, label %nr_fin0
+nr_r1:
+  %nr_id1p = getelementptr i8, ptr %nr_p2, i64 8
+  %nr_id1 = call i64 @read_u32_be(ptr %nr_id1p)
+  %nr_id1_sh = shl i64 %nr_id1, 18
+  %nr_comb = or i64 %nr_id0, %nr_id1_sh
+  br label %nr_fin
+nr_fin0:
+  br label %nr_fin
+nr_z0:
+  br label %nr_fin
+nr_fin:
+  %nr_val = phi i64 [ %nr_comb, %nr_r1 ], [ %nr_id0, %nr_fin0 ], [ 1, %nr_z0 ]
+  %nr_sh = shl i64 %nr_val, 6
+  %nr_ref = or i64 %nr_sh, 43
+  ret i64 %nr_ref
 
 etf_export:
   ; EXPORT_EXT (113): ModAtom, FunAtom, ArityInt -> 4-word lazy export fun
@@ -2472,6 +2559,12 @@ chk_n2:
   %b14 = call i1 @ldr_streq(ptr %nptr, i64 %nlen, ptr @.nl_unicode, i64 7)
   %b15 = call i1 @ldr_streq(ptr %nptr, i64 %nlen, ptr @.nl_math, i64 4)
   %b16 = call i1 @ldr_streq(ptr %nptr, i64 %nlen, ptr @.nl_app, i64 11)
+  %b17 = call i1 @ldr_streq(ptr %nptr, i64 %nlen, ptr @.nl_genudp, i64 7)
+  %b18 = call i1 @ldr_streq(ptr %nptr, i64 %nlen, ptr @.nl_atomics, i64 7)
+  %b19 = call i1 @ldr_streq(ptr %nptr, i64 %nlen, ptr @.nl_cntrs, i64 8)
+  %b20 = call i1 @ldr_streq(ptr %nptr, i64 %nlen, ptr @.nl_pfile, i64 9)
+  %b21 = call i1 @ldr_streq(ptr %nptr, i64 %nlen, ptr @.nl_purger, i64 16)
+  %b22 = call i1 @ldr_streq(ptr %nptr, i64 %nlen, ptr @.nl_peval, i64 9)
   %o01 = or i1 %b0, %b1
   %o23 = or i1 %b2, %b3
   %o45 = or i1 %b4, %b5
@@ -2480,7 +2573,13 @@ chk_n2:
   %o1011 = or i1 %b10, %b11
   %o1213 = or i1 %b12, %b13
   %o1415 = or i1 %b14, %b15
-  %o1416 = or i1 %o1415, %b16
+  %o1718 = or i1 %b17, %b18
+  %o1920 = or i1 %b19, %b20
+  %o2122 = or i1 %b21, %b22
+  %o1720 = or i1 %o1718, %o1920
+  %o1722 = or i1 %o1720, %o2122
+  %o1622 = or i1 %b16, %o1722
+  %o1416 = or i1 %o1415, %o1622
   %o1214 = or i1 %o1213, %o1416
   %o811 = or i1 %o89, %o1011
   %o813 = or i1 %o811, %o1214

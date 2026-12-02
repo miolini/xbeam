@@ -82,6 +82,7 @@ declare ptr  @heap_alloc(ptr, i64)
 declare i64  @gc_collect(ptr, i64, i64)
 declare i64  @term_make_cons(ptr, i64, i64)
 declare i64  @term_make_bin(ptr, ptr, i64)
+declare ptr  @term_bin_data(i64)
 declare i64  @term_make_bitstring(ptr, ptr, i64)
 declare i64  @beam_lookup_line(ptr, i64, ptr, ptr)
 declare void @trace_emit_send(i64, i64, i64)
@@ -1596,36 +1597,25 @@ ext_chk_jit:
   br i1 %has_ejp, label %ext_run_jit, label %ext_erl_interp
 
 ext_run_jit:
-  %ej_saved_cp = load ptr, ptr %proc_cp_p, align 8
+  br i1 %ext_is_tail, label %ext_jit_go, label %ext_jit_save_cp
+ext_jit_save_cp:
+  store ptr %ext_ret_ip, ptr %proc_cp_p, align 8
+  br label %ext_jit_go
+ext_jit_go:
   %ej_em_p = getelementptr %struct.Export, ptr %exp, i32 0, i32 4
   %ej_emod = load ptr, ptr %ej_em_p, align 8
-  store ptr null, ptr %proc_cp_p, align 8
   store ptr %ej_emod, ptr %proc_mod_p, align 8
   store ptr %ejp, ptr %proc_ip_p, align 8
-  br label %ext_jit_loop
-
-ext_jit_loop:
-  %ej_cur_ip = load ptr, ptr %proc_ip_p, align 8
-  %ej_rc = call i64 @jit_enter(ptr %proc, ptr %ej_cur_ip)
-  %ej_done = icmp eq i64 %ej_rc, 2
-  br i1 %ej_done, label %ext_jit_finish, label %ext_jit_refill
-ext_jit_refill:
-  store i64 4000, ptr %proc_fc_p, align 8
-  br label %ext_jit_loop
-
-ext_jit_finish:
-  store ptr %ej_saved_cp, ptr %proc_cp_p, align 8
-  store ptr %mod, ptr %proc_mod_p, align 8
-  store ptr %mod, ptr %mod_slot, align 8
+  %ej_rc = call i64 @jit_enter(ptr %proc, ptr %ejp)
+  %ej_is_ex = icmp eq i64 %ej_rc, 2
+  br i1 %ej_is_ex, label %ext_jit_chk_exc, label %ext_jit_ret
+ext_jit_chk_exc:
   %ej_excp = getelementptr %struct.Process, ptr %proc, i32 0, i32 16
   %ej_exc = load i64, ptr %ej_excp, align 8
   %ej_has_exc = icmp ne i64 %ej_exc, 0
-  br i1 %ej_has_exc, label %handle_exception, label %ext_jit_ok
-ext_jit_ok:
-  br i1 %ext_is_tail, label %op_return, label %ext_jit_ret_cont
-ext_jit_ret_cont:
-  store ptr %ext_ret_ip, ptr %ip_slot, align 8
-  br label %check_reds
+  br i1 %ej_has_exc, label %handle_exception, label %ext_jit_ret
+ext_jit_ret:
+  ret i64 %ej_rc
 
 ext_erl_interp:
   br i1 %ext_is_tail, label %ext_erl_go, label %ext_erl_save_cp
@@ -2242,7 +2232,9 @@ ibn_h:
   %ibn_p = inttoptr i64 %ibn_a to ptr
   %ibn_hdr = load i64, ptr %ibn_p, align 8
   %ibn_st = and i64 %ibn_hdr, 63
-  %ibn_isb = icmp eq i64 %ibn_st, 32
+  %ibn_isb1 = icmp eq i64 %ibn_st, 32
+  %ibn_isb2 = icmp eq i64 %ibn_st, 40
+  %ibn_isb = or i1 %ibn_isb1, %ibn_isb2
   br i1 %ibn_isb, label %ibn_align, label %fail_lbl_v0
 ibn_align:
   %ibn_bp = getelementptr i64, ptr %ibn_p, i64 1
@@ -2265,7 +2257,9 @@ ibs_h:
   %ibs_p = inttoptr i64 %ibs_a to ptr
   %ibs_hdr = load i64, ptr %ibs_p, align 8
   %ibs_st = and i64 %ibs_hdr, 63
-  %ibs_ok = icmp eq i64 %ibs_st, 32
+  %ibs_ok1 = icmp eq i64 %ibs_st, 32
+  %ibs_ok2 = icmp eq i64 %ibs_st, 40
+  %ibs_ok = or i1 %ibs_ok1, %ibs_ok2
   br i1 %ibs_ok, label %dispatch, label %fail_lbl_v0
 
 op_is_map:
@@ -3631,7 +3625,9 @@ bs4_chk_hdr:
   %bs4_p = inttoptr i64 %bs4_a to ptr
   %bs4_hdr = load i64, ptr %bs4_p, align 8
   %bs4_sub = and i64 %bs4_hdr, 63
-  %bs4_is_hb = icmp eq i64 %bs4_sub, 32
+  %bs4_is_hb1 = icmp eq i64 %bs4_sub, 32
+  %bs4_is_hb2 = icmp eq i64 %bs4_sub, 40
+  %bs4_is_hb = or i1 %bs4_is_hb1, %bs4_is_hb2
   br i1 %bs4_is_hb, label %bs4_make_ctx, label %bs4_chk_sub
 bs4_chk_sub:
   %bs4_is_sb = icmp eq i64 %bs4_sub, 36
@@ -3714,9 +3710,7 @@ op_bs_get_tail:
   %bgt_sz = load i64, ptr %bgt_szp, align 8
   %bgt_of = load i64, ptr %bgt_ofp, align 8
   %bgt_or = load i64, ptr %bgt_orp, align 8
-  %bgt_oa = and i64 %bgt_or, -4
-  %bgt_op = inttoptr i64 %bgt_oa to ptr
-  %bgt_da = getelementptr i64, ptr %bgt_op, i64 2
+  %bgt_da = call ptr @term_bin_data(i64 %bgt_or)
   %bgt_rb = sub i64 %bgt_sz, %bgt_of
   %bgt_bo = lshr i64 %bgt_of, 3
   %bgt_bl = lshr i64 %bgt_rb, 3
@@ -3740,9 +3734,7 @@ op_bs_match:
   %bm_orp = getelementptr i64, ptr %bsm_cp, i64 3
   %bm_bitsz = load i64, ptr %bm_szp, align 8
   %bm_orig = load i64, ptr %bm_orp, align 8
-  %bm_oa = and i64 %bm_orig, -4
-  %bm_op = inttoptr i64 %bm_oa to ptr
-  %bm_data = getelementptr i64, ptr %bm_op, i64 2
+  %bm_data = call ptr @term_bin_data(i64 %bm_orig)
   br label %bm_loop
 
 bm_loop:
@@ -4006,9 +3998,7 @@ bgb_all:
 bgb_slice:
   %bgb_bits = phi i64 [ %bgb_nb, %bgb_calc ], [ %bgb_rem, %bgb_all ]
   %bgb_orig = load i64, ptr %bgb_binp, align 8
-  %bgb_oa = and i64 %bgb_orig, -4
-  %bgb_op = inttoptr i64 %bgb_oa to ptr
-  %bgb_odata = getelementptr i64, ptr %bgb_op, i64 2
+  %bgb_odata = call ptr @term_bin_data(i64 %bgb_orig)
   %bgb_boff = lshr i64 %bgb_off, 3
   %bgb_blen = lshr i64 %bgb_bits, 3
   %bgb_src = getelementptr i8, ptr %bgb_odata, i64 %bgb_boff
@@ -4111,9 +4101,7 @@ op_bs_match_string:
   br i1 %bms_has, label %bms_cmp, label %fail_lbl_v0
 bms_cmp:
   %bms_orig = load i64, ptr %bms_binp, align 8
-  %bms_oa = and i64 %bms_orig, -4
-  %bms_op = inttoptr i64 %bms_oa to ptr
-  %bms_odata = getelementptr i64, ptr %bms_op, i64 2
+  %bms_odata = call ptr @term_bin_data(i64 %bms_orig)
   %bms_boff = lshr i64 %bms_off, 3
   %bms_nbytes = lshr i64 %bms_bits, 3
   %bms_p1 = getelementptr i8, ptr %bms_odata, i64 %bms_boff
@@ -4193,7 +4181,7 @@ bcb_bin_copy:
   %bc_bp = inttoptr i64 %bc_ba_addr to ptr
   %bc_bsp = getelementptr i64, ptr %bc_bp, i64 1
   %bc_bits = load i64, ptr %bc_bsp, align 8
-  %bc_bdata = getelementptr i64, ptr %bc_bp, i64 2
+  %bc_bdata = call ptr @term_bin_data(i64 %bc_val)
   %bc_curbit = load i64, ptr %bcb_pos, align 8
   %bc_curbyte0 = add i64 %bc_curbit, 7
   %bc_curbyte = lshr i64 %bc_curbyte0, 3

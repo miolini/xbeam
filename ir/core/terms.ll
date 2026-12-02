@@ -45,6 +45,7 @@ declare void @hal_free_pages(ptr, i64)
 declare void @hal_putc(i8)
 declare i64  @hal_write(ptr, i64)
 declare ptr  @numa_alloc_pages(i64, i64)
+declare ptr  @procbin_alloc(i64, i64)
 declare i64  @gc_reclaim_copy(ptr, i64, i64)
 declare i64  @bignum_cmp(i64, i64)
 declare void @bignum_print(i64)
@@ -595,8 +596,61 @@ entry:
   ret i64 %t
 }
 
+; Return raw byte pointer for either HEAP_BITS (subtag 32) or BIN_REF / ProcBin (subtag 40)
+define ptr @term_bin_data(i64 %term) {
+entry:
+  %addr = and i64 %term, -4
+  %p = inttoptr i64 %addr to ptr
+  %hdr = load i64, ptr %p, align 8
+  %st = and i64 %hdr, 63
+  %is_ref = icmp eq i64 %st, 40
+  br i1 %is_ref, label %from_ref, label %from_heap
+from_ref:
+  %dp = getelementptr i64, ptr %p, i64 2
+  %ptr_v = load ptr, ptr %dp, align 8
+  ret ptr %ptr_v
+from_heap:
+  %hp = getelementptr i64, ptr %p, i64 2
+  ret ptr %hp
+}
+
 define i64 @term_make_bin(ptr %proc, ptr %data, i64 %byte_len) {
 entry:
+  %is_big = icmp sgt i64 %byte_len, 64
+  %has_proc = icmp ne ptr %proc, null
+  %use_pb = and i1 %is_big, %has_proc
+  br i1 %use_pb, label %make_procbin, label %make_heapbin
+
+make_procbin:
+  %np_ptr = getelementptr %struct.Process, ptr %proc, i32 0, i32 26
+  %node_id = load i64, ptr %np_ptr, align 8
+  %pb = call ptr @procbin_alloc(i64 %node_id, i64 %byte_len)
+  %pb_ok = icmp ne ptr %pb, null
+  br i1 %pb_ok, label %pb_fill, label %make_heapbin
+pb_fill:
+  %pb_data = getelementptr i8, ptr %pb, i64 16
+  %pb_has_src = icmp ne ptr %data, null
+  br i1 %pb_has_src, label %pb_copy, label %pb_zero
+pb_copy:
+  call void @xbeam_memcpy(ptr %pb_data, ptr %data, i64 %byte_len)
+  br label %pb_wrap
+pb_zero:
+  call void @xbeam_memset(ptr %pb_data, i8 0, i64 %byte_len)
+  br label %pb_wrap
+pb_wrap:
+  %rp = call ptr @heap_alloc(ptr %proc, i64 3)
+  ; header: (2 << 6) | 0x28 (40) = 168 (TAG_HEADER_BIN_REF)
+  store i64 168, ptr %rp, align 8
+  %pb_bits = shl i64 %byte_len, 3
+  %rbp1 = getelementptr i64, ptr %rp, i64 1
+  store i64 %pb_bits, ptr %rbp1, align 8
+  %rbp2 = getelementptr i64, ptr %rp, i64 2
+  store ptr %pb_data, ptr %rbp2, align 8
+  %rpi = ptrtoint ptr %rp to i64
+  %rbox = or i64 %rpi, 2
+  ret i64 %rbox
+
+make_heapbin:
   %words_data = add i64 %byte_len, 7
   %wd = lshr i64 %words_data, 3
   %arity = add i64 %wd, 1
@@ -935,8 +989,8 @@ cmp_bins:
   %byb = lshr i64 %bsb, 3
   %bya_lt = icmp slt i64 %bya, %byb
   %min_by = select i1 %bya_lt, i64 %bya, i64 %byb
-  %bda = getelementptr i64, ptr %ba_p, i64 2
-  %bdb = getelementptr i64, ptr %bb_p, i64 2
+  %bda = call ptr @term_bin_data(i64 %a)
+  %bdb = call ptr @term_bin_data(i64 %b)
   %bmc = call i64 @xbeam_memcmp(ptr %bda, ptr %bdb, i64 %min_by)
   %bmc_ne = icmp ne i64 %bmc, 0
   br i1 %bmc_ne, label %ret_bmc, label %cmp_bin_len
@@ -1004,6 +1058,22 @@ eq_boxed:
   %bb = inttoptr i64 %bb_a to ptr
   %hdra = load i64, ptr %ba, align 8
   %hdrb = load i64, ptr %bb, align 8
+  %sta_b = and i64 %hdra, 63
+  %stb_b = and i64 %hdrb, 63
+  %a_isbin1 = icmp eq i64 %sta_b, 32
+  %a_isbin2 = icmp eq i64 %sta_b, 40
+  %a_isbin = or i1 %a_isbin1, %a_isbin2
+  %b_isbin1 = icmp eq i64 %stb_b, 32
+  %b_isbin2 = icmp eq i64 %stb_b, 40
+  %b_isbin = or i1 %b_isbin1, %b_isbin2
+  %both_bin = and i1 %a_isbin, %b_isbin
+  br i1 %both_bin, label %eq_bins, label %eq_chk_hdr
+eq_bins:
+  %eb_c = call i64 @term_compare(i64 %a, i64 %b)
+  %eb_z = icmp eq i64 %eb_c, 0
+  %eb_r = zext i1 %eb_z to i64
+  ret i64 %eb_r
+eq_chk_hdr:
   %hdr_ne = icmp ne i64 %hdra, %hdrb
   br i1 %hdr_ne, label %no, label %same_hdr
 same_hdr:
@@ -1489,7 +1559,7 @@ p_bin:
   %bszp = getelementptr i64, ptr %bp, i64 1
   %bit_sz = load i64, ptr %bszp, align 8
   %byte_sz = lshr i64 %bit_sz, 3
-  %bdata = getelementptr i64, ptr %bp, i64 2
+  %bdata = call ptr @term_bin_data(i64 %term)
   br label %bin_loop
 bin_loop:
   %bi = phi i64 [ 0, %p_bin ], [ %bi_next, %bin_next ]

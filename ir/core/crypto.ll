@@ -1654,3 +1654,2018 @@ dec_next:
 done:
   ret i64 0
 }
+
+; =============================================================================
+; Internal Little-Endian & Constant-Time Helpers (for AEAD / X25519 / Ed25519)
+; =============================================================================
+
+define internal i32 @cr_load_le32(ptr %p) {
+entry:
+  %p0 = getelementptr i8, ptr %p, i64 0
+  %p1 = getelementptr i8, ptr %p, i64 1
+  %p2 = getelementptr i8, ptr %p, i64 2
+  %p3 = getelementptr i8, ptr %p, i64 3
+  %b0 = load i8, ptr %p0
+  %b1 = load i8, ptr %p1
+  %b2 = load i8, ptr %p2
+  %b3 = load i8, ptr %p3
+  %z0 = zext i8 %b0 to i32
+  %z1 = zext i8 %b1 to i32
+  %z2 = zext i8 %b2 to i32
+  %z3 = zext i8 %b3 to i32
+  %s1 = shl i32 %z1, 8
+  %s2 = shl i32 %z2, 16
+  %s3 = shl i32 %z3, 24
+  %r0 = or i32 %z0, %s1
+  %r1 = or i32 %r0, %s2
+  %r2 = or i32 %r1, %s3
+  ret i32 %r2
+}
+
+define internal void @cr_store_le32(ptr %p, i32 %v) {
+entry:
+  %b0 = trunc i32 %v to i8
+  %s1 = lshr i32 %v, 8
+  %s2 = lshr i32 %v, 16
+  %s3 = lshr i32 %v, 24
+  %b1 = trunc i32 %s1 to i8
+  %b2 = trunc i32 %s2 to i8
+  %b3 = trunc i32 %s3 to i8
+  %p0 = getelementptr i8, ptr %p, i64 0
+  %p1 = getelementptr i8, ptr %p, i64 1
+  %p2 = getelementptr i8, ptr %p, i64 2
+  %p3 = getelementptr i8, ptr %p, i64 3
+  store i8 %b0, ptr %p0
+  store i8 %b1, ptr %p1
+  store i8 %b2, ptr %p2
+  store i8 %b3, ptr %p3
+  ret void
+}
+
+define internal i64 @cr_load_le64(ptr %p) {
+entry:
+  %lo = call i32 @cr_load_le32(ptr %p)
+  %p4 = getelementptr i8, ptr %p, i64 4
+  %hi = call i32 @cr_load_le32(ptr %p4)
+  %lo64 = zext i32 %lo to i64
+  %hi64 = zext i32 %hi to i64
+  %sh = shl i64 %hi64, 32
+  %r = or i64 %lo64, %sh
+  ret i64 %r
+}
+
+define internal void @cr_store_le64(ptr %p, i64 %v) {
+entry:
+  %lo = trunc i64 %v to i32
+  %hi64 = lshr i64 %v, 32
+  %hi = trunc i64 %hi64 to i32
+  call void @cr_store_le32(ptr %p, i32 %lo)
+  %p4 = getelementptr i8, ptr %p, i64 4
+  call void @cr_store_le32(ptr %p4, i32 %hi)
+  ret void
+}
+
+; Constant-time byte compare: returns 0 if equal, non-zero if different.
+define internal i32 @cr_ct_memcmp(ptr %a, ptr %b, i64 %n) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %ni, %body ]
+  %diff = phi i32 [ 0, %entry ], [ %ndiff, %body ]
+  %c = icmp slt i64 %i, %n
+  br i1 %c, label %body, label %done
+body:
+  %ap = getelementptr i8, ptr %a, i64 %i
+  %bp = getelementptr i8, ptr %b, i64 %i
+  %av = load i8, ptr %ap
+  %bv = load i8, ptr %bp
+  %x  = xor i8 %av, %bv
+  %xz = zext i8 %x to i32
+  %ndiff = or i32 %diff, %xz
+  %ni = add i64 %i, 1
+  br label %loop
+done:
+  ret i32 %diff
+}
+
+; =============================================================================
+; NIST SP 800-38D AES-GCM (AES-128 / AES-192 / AES-256)
+; =============================================================================
+
+; GF(2^128) multiplication: out = x * y (NIST SP 800-38D Algorithm 1)
+define internal void @gcm_mul(ptr %x16, ptr %y16, ptr %out16) {
+entry:
+  %vh0 = call i64 @cr_load_be64(ptr %y16)
+  %yp8 = getelementptr i8, ptr %y16, i64 8
+  %vl0 = call i64 @cr_load_be64(ptr %yp8)
+  br label %loop
+loop:
+  %i  = phi i64 [ 0, %entry ], [ %ni, %body ]
+  %zh = phi i64 [ 0, %entry ], [ %nzh, %body ]
+  %zl = phi i64 [ 0, %entry ], [ %nzl, %body ]
+  %vh = phi i64 [ %vh0, %entry ], [ %nvh, %body ]
+  %vl = phi i64 [ %vl0, %entry ], [ %nvl, %body ]
+  %c  = icmp slt i64 %i, 128
+  br i1 %c, label %body, label %done
+body:
+  %byte_i = lshr i64 %i, 3
+  %bit_i  = and i64 %i, 7
+  %shift  = sub i64 7, %bit_i
+  %xp     = getelementptr i8, ptr %x16, i64 %byte_i
+  %xb     = load i8, ptr %xp
+  %x64    = zext i8 %xb to i64
+  %xs     = lshr i64 %x64, %shift
+  %xbit   = and i64 %xs, 1
+  %is1    = icmp ne i64 %xbit, 0
+  %zhx    = xor i64 %zh, %vh
+  %zlx    = xor i64 %zl, %vl
+  %nzh    = select i1 %is1, i64 %zhx, i64 %zh
+  %nzl    = select i1 %is1, i64 %zlx, i64 %zl
+  %lsb    = and i64 %vl, 1
+  %vl_s   = lshr i64 %vl, 1
+  %vh_c   = shl i64 %vh, 63
+  %nvl    = or i64 %vl_s, %vh_c
+  %vh_s   = lshr i64 %vh, 1
+  %vh_r   = xor i64 %vh_s, -2233785415175766016 ; 0xE100000000000000
+  %has_r  = icmp ne i64 %lsb, 0
+  %nvh    = select i1 %has_r, i64 %vh_r, i64 %vh_s
+  %ni     = add i64 %i, 1
+  br label %loop
+done:
+  call void @cr_store_be64(ptr %out16, i64 %zh)
+  %op8 = getelementptr i8, ptr %out16, i64 8
+  call void @cr_store_be64(ptr %op8, i64 %zl)
+  ret void
+}
+
+define internal void @gcm_ghash_update(ptr %state16, ptr %h16, ptr %data, i64 %len) {
+entry:
+  %blk = alloca [16 x i8], align 8
+  br label %loop
+loop:
+  %off = phi i64 [ 0, %entry ], [ %noff, %after_mul ]
+  %c   = icmp slt i64 %off, %len
+  br i1 %c, label %body, label %done
+body:
+  call void @cr_zero(ptr %blk, i64 16)
+  %rem  = sub i64 %len, %off
+  %lt16 = icmp slt i64 %rem, 16
+  %take = select i1 %lt16, i64 %rem, i64 16
+  %dp   = getelementptr i8, ptr %data, i64 %off
+  call void @cr_copy(ptr %blk, ptr %dp, i64 %take)
+  br label %xloop
+xloop:
+  %j  = phi i64 [ 0, %body ], [ %nj, %xbody ]
+  %xc = icmp slt i64 %j, 16
+  br i1 %xc, label %xbody, label %after_mul
+xbody:
+  %sp = getelementptr i8, ptr %state16, i64 %j
+  %bp = getelementptr i8, ptr %blk, i64 %j
+  %sv = load i8, ptr %sp
+  %bv = load i8, ptr %bp
+  %xv = xor i8 %sv, %bv
+  store i8 %xv, ptr %sp
+  %nj = add i64 %j, 1
+  br label %xloop
+after_mul:
+  call void @gcm_mul(ptr %state16, ptr %h16, ptr %state16)
+  %noff = add i64 %off, 16
+  br label %loop
+done:
+  ret void
+}
+
+define internal void @gcm_inc32(ptr %ctr16) {
+entry:
+  %p12 = getelementptr i8, ptr %ctr16, i64 12
+  %v   = call i32 @cr_load_be32(ptr %p12)
+  %nv  = add i32 %v, 1
+  call void @cr_store_be32(ptr %p12, i32 %nv)
+  ret void
+}
+
+define internal void @gcm_gctr(ptr %rk, i32 %nr, ptr %icb16, ptr %in, ptr %out, i64 %len) {
+entry:
+  %ctr = alloca [16 x i8], align 4
+  %ks  = alloca [16 x i8], align 4
+  call void @cr_copy(ptr %ctr, ptr %icb16, i64 16)
+  br label %bloop
+bloop:
+  %off  = phi i64 [ 0, %entry ], [ %noff, %bnext ]
+  %more = icmp slt i64 %off, %len
+  br i1 %more, label %bbody, label %done
+bbody:
+  call void @aes_encrypt_block(ptr %ctr, ptr %ks, ptr %rk, i32 %nr)
+  %rem   = sub i64 %len, %off
+  %lt16  = icmp slt i64 %rem, 16
+  %chunk = select i1 %lt16, i64 %rem, i64 16
+  br label %xloop
+xloop:
+  %j  = phi i64 [ 0, %bbody ], [ %nj, %xbody ]
+  %xc = icmp slt i64 %j, %chunk
+  br i1 %xc, label %xbody, label %bnext
+xbody:
+  %ioff = add i64 %off, %j
+  %ip   = getelementptr i8, ptr %in, i64 %ioff
+  %kp   = getelementptr i8, ptr %ks, i64 %j
+  %op   = getelementptr i8, ptr %out, i64 %ioff
+  %iv   = load i8, ptr %ip
+  %kv   = load i8, ptr %kp
+  %xv   = xor i8 %iv, %kv
+  store i8 %xv, ptr %op
+  %nj   = add i64 %j, 1
+  br label %xloop
+bnext:
+  call void @gcm_inc32(ptr %ctr)
+  %noff = add i64 %off, 16
+  br label %bloop
+done:
+  ret void
+}
+
+define i64 @crypto_aes_gcm(ptr %key, i32 %kbits, ptr %iv, i64 %iv_len,
+                           ptr %aad, i64 %aad_len, ptr %in, i64 %len,
+                           ptr %out, ptr %tag16, i32 %encrypt) {
+entry:
+  %bad_iv = icmp sle i64 %iv_len, 0
+  %bad_l  = icmp slt i64 %len, 0
+  %bad_a  = icmp slt i64 %aad_len, 0
+  %b0 = or i1 %bad_iv, %bad_l
+  %b1 = or i1 %b0, %bad_a
+  br i1 %b1, label %err, label %expand
+err:
+  ret i64 -1
+expand:
+  %rk   = alloca [60 x i32], align 4
+  %zero = alloca [16 x i8], align 8
+  %h    = alloca [16 x i8], align 8
+  %j0   = alloca [16 x i8], align 8
+  %ctr  = alloca [16 x i8], align 8
+  %s    = alloca [16 x i8], align 8
+  %lb   = alloca [16 x i8], align 8
+  %ctag = alloca [16 x i8], align 8
+  %nr   = call i32 @aes_key_expand(ptr %key, i32 %kbits, ptr %rk)
+  %ok   = icmp sgt i32 %nr, 0
+  br i1 %ok, label %init_h, label %err
+init_h:
+  call void @cr_zero(ptr %zero, i64 16)
+  call void @aes_encrypt_block(ptr %zero, ptr %h, ptr %rk, i32 %nr)
+  %is12 = icmp eq i64 %iv_len, 12
+  br i1 %is12, label %j0_12, label %j0_gen
+j0_12:
+  call void @cr_copy(ptr %j0, ptr %iv, i64 12)
+  %j12 = getelementptr i8, ptr %j0, i64 12
+  call void @cr_store_be32(ptr %j12, i32 1)
+  br label %run
+j0_gen:
+  call void @cr_zero(ptr %j0, i64 16)
+  call void @gcm_ghash_update(ptr %j0, ptr %h, ptr %iv, i64 %iv_len)
+  call void @cr_zero(ptr %lb, i64 8)
+  %iv_bits = shl i64 %iv_len, 3
+  %lb8 = getelementptr i8, ptr %lb, i64 8
+  call void @cr_store_be64(ptr %lb8, i64 %iv_bits)
+  call void @gcm_ghash_update(ptr %j0, ptr %h, ptr %lb, i64 16)
+  br label %run
+run:
+  call void @cr_copy(ptr %ctr, ptr %j0, i64 16)
+  call void @gcm_inc32(ptr %ctr)
+  %is_enc = icmp ne i32 %encrypt, 0
+  br i1 %is_enc, label %do_enc, label %do_dec
+do_enc:
+  call void @gcm_gctr(ptr %rk, i32 %nr, ptr %ctr, ptr %in, ptr %out, i64 %len)
+  call void @cr_zero(ptr %s, i64 16)
+  call void @gcm_ghash_update(ptr %s, ptr %h, ptr %aad, i64 %aad_len)
+  call void @gcm_ghash_update(ptr %s, ptr %h, ptr %out, i64 %len)
+  %ab_e = shl i64 %aad_len, 3
+  %cb_e = shl i64 %len, 3
+  call void @cr_store_be64(ptr %lb, i64 %ab_e)
+  %lbe8 = getelementptr i8, ptr %lb, i64 8
+  call void @cr_store_be64(ptr %lbe8, i64 %cb_e)
+  call void @gcm_ghash_update(ptr %s, ptr %h, ptr %lb, i64 16)
+  call void @gcm_gctr(ptr %rk, i32 %nr, ptr %j0, ptr %s, ptr %tag16, i64 16)
+  ret i64 0
+do_dec:
+  call void @cr_zero(ptr %s, i64 16)
+  call void @gcm_ghash_update(ptr %s, ptr %h, ptr %aad, i64 %aad_len)
+  call void @gcm_ghash_update(ptr %s, ptr %h, ptr %in, i64 %len)
+  %ab_d = shl i64 %aad_len, 3
+  %cb_d = shl i64 %len, 3
+  call void @cr_store_be64(ptr %lb, i64 %ab_d)
+  %lbd8 = getelementptr i8, ptr %lb, i64 8
+  call void @cr_store_be64(ptr %lbd8, i64 %cb_d)
+  call void @gcm_ghash_update(ptr %s, ptr %h, ptr %lb, i64 16)
+  call void @gcm_gctr(ptr %rk, i32 %nr, ptr %j0, ptr %s, ptr %ctag, i64 16)
+  %diff = call i32 @cr_ct_memcmp(ptr %ctag, ptr %tag16, i64 16)
+  %bad_tag = icmp ne i32 %diff, 0
+  br i1 %bad_tag, label %err, label %dec_ok
+dec_ok:
+  call void @gcm_gctr(ptr %rk, i32 %nr, ptr %ctr, ptr %in, ptr %out, i64 %len)
+  ret i64 0
+}
+
+; =============================================================================
+; RFC 8439 ChaCha20-Poly1305 AEAD
+; =============================================================================
+
+define internal void @chacha_qr(ptr %st, i64 %ai, i64 %bi, i64 %ci, i64 %di) {
+entry:
+  %pa = getelementptr i32, ptr %st, i64 %ai
+  %pb = getelementptr i32, ptr %st, i64 %bi
+  %pc = getelementptr i32, ptr %st, i64 %ci
+  %pd = getelementptr i32, ptr %st, i64 %di
+  %a0 = load i32, ptr %pa
+  %b0 = load i32, ptr %pb
+  %c0 = load i32, ptr %pc
+  %d0 = load i32, ptr %pd
+  ; a += b; d ^= a; d <<<= 16
+  %a1 = add i32 %a0, %b0
+  %d1 = xor i32 %d0, %a1
+  %d2 = call i32 @cr_rotl32(i32 %d1, i32 16)
+  ; c += d; b ^= c; b <<<= 12
+  %c1 = add i32 %c0, %d2
+  %b1 = xor i32 %b0, %c1
+  %b2 = call i32 @cr_rotl32(i32 %b1, i32 12)
+  ; a += b; d ^= a; d <<<= 8
+  %a2 = add i32 %a1, %b2
+  %d3 = xor i32 %d2, %a2
+  %d4 = call i32 @cr_rotl32(i32 %d3, i32 8)
+  ; c += d; b ^= c; b <<<= 7
+  %c2 = add i32 %c1, %d4
+  %b3 = xor i32 %b2, %c2
+  %b4 = call i32 @cr_rotl32(i32 %b3, i32 7)
+  store i32 %a2, ptr %pa
+  store i32 %b4, ptr %pb
+  store i32 %c2, ptr %pc
+  store i32 %d4, ptr %pd
+  ret void
+}
+
+define internal void @chacha20_block(ptr %key32, i32 %counter, ptr %nonce12, ptr %out64) {
+entry:
+  %init = alloca [16 x i32], align 4
+  %work = alloca [16 x i32], align 4
+  ; Constants "expand 32-byte k"
+  %i0 = getelementptr i32, ptr %init, i64 0
+  %i1 = getelementptr i32, ptr %init, i64 1
+  %i2 = getelementptr i32, ptr %init, i64 2
+  %i3 = getelementptr i32, ptr %init, i64 3
+  store i32 1634760805, ptr %i0
+  store i32 857760878,  ptr %i1
+  store i32 2036477234, ptr %i2
+  store i32 1797285236, ptr %i3
+  br label %kloop
+kloop:
+  %ki = phi i64 [ 0, %entry ], [ %nki, %kbody ]
+  %kc = icmp slt i64 %ki, 8
+  br i1 %kc, label %kbody, label %set_cn
+kbody:
+  %ko = shl i64 %ki, 2
+  %kp = getelementptr i8, ptr %key32, i64 %ko
+  %kv = call i32 @cr_load_le32(ptr %kp)
+  %ti = add i64 %ki, 4
+  %ip = getelementptr i32, ptr %init, i64 %ti
+  store i32 %kv, ptr %ip
+  %nki = add i64 %ki, 1
+  br label %kloop
+set_cn:
+  %i12 = getelementptr i32, ptr %init, i64 12
+  store i32 %counter, ptr %i12
+  %n0 = call i32 @cr_load_le32(ptr %nonce12)
+  %np4 = getelementptr i8, ptr %nonce12, i64 4
+  %n1 = call i32 @cr_load_le32(ptr %np4)
+  %np8 = getelementptr i8, ptr %nonce12, i64 8
+  %n2 = call i32 @cr_load_le32(ptr %np8)
+  %i13 = getelementptr i32, ptr %init, i64 13
+  %i14 = getelementptr i32, ptr %init, i64 14
+  %i15 = getelementptr i32, ptr %init, i64 15
+  store i32 %n0, ptr %i13
+  store i32 %n1, ptr %i14
+  store i32 %n2, ptr %i15
+  call void @cr_copy(ptr %work, ptr %init, i64 64)
+  br label %rloop
+rloop:
+  %r = phi i32 [ 0, %set_cn ], [ %nr, %rbody ]
+  %rc = icmp slt i32 %r, 10
+  br i1 %rc, label %rbody, label %add_init
+rbody:
+  call void @chacha_qr(ptr %work, i64 0, i64 4, i64 8,  i64 12)
+  call void @chacha_qr(ptr %work, i64 1, i64 5, i64 9,  i64 13)
+  call void @chacha_qr(ptr %work, i64 2, i64 6, i64 10, i64 14)
+  call void @chacha_qr(ptr %work, i64 3, i64 7, i64 11, i64 15)
+  call void @chacha_qr(ptr %work, i64 0, i64 5, i64 10, i64 15)
+  call void @chacha_qr(ptr %work, i64 1, i64 6, i64 11, i64 12)
+  call void @chacha_qr(ptr %work, i64 2, i64 7, i64 8,  i64 13)
+  call void @chacha_qr(ptr %work, i64 3, i64 4, i64 9,  i64 14)
+  %nr = add i32 %r, 1
+  br label %rloop
+add_init:
+  br label %eloop
+eloop:
+  %ei = phi i64 [ 0, %add_init ], [ %nei, %ebody ]
+  %ec = icmp slt i64 %ei, 16
+  br i1 %ec, label %ebody, label %done
+ebody:
+  %wp = getelementptr i32, ptr %work, i64 %ei
+  %sp = getelementptr i32, ptr %init, i64 %ei
+  %wv = load i32, ptr %wp
+  %sv = load i32, ptr %sp
+  %av = add i32 %wv, %sv
+  %oo = shl i64 %ei, 2
+  %op = getelementptr i8, ptr %out64, i64 %oo
+  call void @cr_store_le32(ptr %op, i32 %av)
+  %nei = add i64 %ei, 1
+  br label %eloop
+done:
+  ret void
+}
+
+define internal void @chacha20_xor(ptr %key32, i32 %init_ctr, ptr %nonce12, ptr %in, ptr %out, i64 %len) {
+entry:
+  %ks = alloca [64 x i8], align 4
+  br label %bloop
+bloop:
+  %off  = phi i64 [ 0, %entry ], [ %noff, %bnext ]
+  %ctr  = phi i32 [ %init_ctr, %entry ], [ %nctr, %bnext ]
+  %more = icmp slt i64 %off, %len
+  br i1 %more, label %bbody, label %done
+bbody:
+  call void @chacha20_block(ptr %key32, i32 %ctr, ptr %nonce12, ptr %ks)
+  %rem   = sub i64 %len, %off
+  %lt64  = icmp slt i64 %rem, 64
+  %chunk = select i1 %lt64, i64 %rem, i64 64
+  br label %xloop
+xloop:
+  %j  = phi i64 [ 0, %bbody ], [ %nj, %xbody ]
+  %xc = icmp slt i64 %j, %chunk
+  br i1 %xc, label %xbody, label %bnext
+xbody:
+  %ioff = add i64 %off, %j
+  %ip   = getelementptr i8, ptr %in, i64 %ioff
+  %kp   = getelementptr i8, ptr %ks, i64 %j
+  %op   = getelementptr i8, ptr %out, i64 %ioff
+  %iv   = load i8, ptr %ip
+  %kv   = load i8, ptr %kp
+  %xv   = xor i8 %iv, %kv
+  store i8 %xv, ptr %op
+  %nj   = add i64 %j, 1
+  br label %xloop
+bnext:
+  %nctr = add i32 %ctr, 1
+  %noff = add i64 %off, 64
+  br label %bloop
+done:
+  ret void
+}
+
+; Poly1305 single 16-byte block accumulate (5x26-bit limbs, pure i64, zero udiv i128)
+; h[0..4], r[0..4] (clamped), s[0..3] = 5*r[1..4], blk16 (16 bytes), hibit = 1<<24 or 0
+define internal void @poly1305_block(ptr %h, ptr %r, ptr %blk16, i64 %hibit) {
+entry:
+  %t0 = call i32 @cr_load_le32(ptr %blk16)
+  %p4 = getelementptr i8, ptr %blk16, i64 4
+  %t1 = call i32 @cr_load_le32(ptr %p4)
+  %p8 = getelementptr i8, ptr %blk16, i64 8
+  %t2 = call i32 @cr_load_le32(ptr %p8)
+  %p12 = getelementptr i8, ptr %blk16, i64 12
+  %t3 = call i32 @cr_load_le32(ptr %p12)
+  %u0 = zext i32 %t0 to i64
+  %u1 = zext i32 %t1 to i64
+  %u2 = zext i32 %t2 to i64
+  %u3 = zext i32 %t3 to i64
+  ; Unpack 128-bit block into 5x26-bit limbs + hibit
+  %b0 = and i64 %u0, 67108863
+  %b1a = lshr i64 %u0, 26
+  %b1b = shl i64 %u1, 6
+  %b1c = or i64 %b1a, %b1b
+  %b1 = and i64 %b1c, 67108863
+  %b2a = lshr i64 %u1, 20
+  %b2b = shl i64 %u2, 12
+  %b2c = or i64 %b2a, %b2b
+  %b2 = and i64 %b2c, 67108863
+  %b3a = lshr i64 %u2, 14
+  %b3b = shl i64 %u3, 18
+  %b3c = or i64 %b3a, %b3b
+  %b3 = and i64 %b3c, 67108863
+  %b4a = lshr i64 %u3, 8
+  %b4  = or i64 %b4a, %hibit
+  ; Load h[0..4] and add block
+  %hp0 = getelementptr i64, ptr %h, i64 0
+  %hp1 = getelementptr i64, ptr %h, i64 1
+  %hp2 = getelementptr i64, ptr %h, i64 2
+  %hp3 = getelementptr i64, ptr %h, i64 3
+  %hp4 = getelementptr i64, ptr %h, i64 4
+  %hv0 = load i64, ptr %hp0
+  %hv1 = load i64, ptr %hp1
+  %hv2 = load i64, ptr %hp2
+  %hv3 = load i64, ptr %hp3
+  %hv4 = load i64, ptr %hp4
+  %h0 = add i64 %hv0, %b0
+  %h1 = add i64 %hv1, %b1
+  %h2 = add i64 %hv2, %b2
+  %h3 = add i64 %hv3, %b3
+  %h4 = add i64 %hv4, %b4
+  ; Load r[0..4] and compute s1..s4 = 5 * r[1..4]
+  %rp0 = getelementptr i64, ptr %r, i64 0
+  %rp1 = getelementptr i64, ptr %r, i64 1
+  %rp2 = getelementptr i64, ptr %r, i64 2
+  %rp3 = getelementptr i64, ptr %r, i64 3
+  %rp4 = getelementptr i64, ptr %r, i64 4
+  %r0 = load i64, ptr %rp0
+  %r1 = load i64, ptr %rp1
+  %r2 = load i64, ptr %rp2
+  %r3 = load i64, ptr %rp3
+  %r4 = load i64, ptr %rp4
+  %s1 = mul i64 %r1, 5
+  %s2 = mul i64 %r2, 5
+  %s3 = mul i64 %r3, 5
+  %s4 = mul i64 %r4, 5
+  ; d0 = h0*r0 + h1*s4 + h2*s3 + h3*s2 + h4*s1
+  %m00 = mul i64 %h0, %r0
+  %m01 = mul i64 %h1, %s4
+  %m02 = mul i64 %h2, %s3
+  %m03 = mul i64 %h3, %s2
+  %m04 = mul i64 %h4, %s1
+  %d0a = add i64 %m00, %m01
+  %d0b = add i64 %d0a, %m02
+  %d0c = add i64 %d0b, %m03
+  %d0  = add i64 %d0c, %m04
+  ; d1 = h0*r1 + h1*r0 + h2*s4 + h3*s3 + h4*s2
+  %m10 = mul i64 %h0, %r1
+  %m11 = mul i64 %h1, %r0
+  %m12 = mul i64 %h2, %s4
+  %m13 = mul i64 %h3, %s3
+  %m14 = mul i64 %h4, %s2
+  %d1a = add i64 %m10, %m11
+  %d1b = add i64 %d1a, %m12
+  %d1c = add i64 %d1b, %m13
+  %d1  = add i64 %d1c, %m14
+  ; d2 = h0*r2 + h1*r1 + h2*r0 + h3*s4 + h4*s3
+  %m20 = mul i64 %h0, %r2
+  %m21 = mul i64 %h1, %r1
+  %m22 = mul i64 %h2, %r0
+  %m23 = mul i64 %h3, %s4
+  %m24 = mul i64 %h4, %s3
+  %d2a = add i64 %m20, %m21
+  %d2b = add i64 %d2a, %m22
+  %d2c = add i64 %d2b, %m23
+  %d2  = add i64 %d2c, %m24
+  ; d3 = h0*r3 + h1*r2 + h2*r1 + h3*r0 + h4*s4
+  %m30 = mul i64 %h0, %r3
+  %m31 = mul i64 %h1, %r2
+  %m32 = mul i64 %h2, %r1
+  %m33 = mul i64 %h3, %r0
+  %m34 = mul i64 %h4, %s4
+  %d3a = add i64 %m30, %m31
+  %d3b = add i64 %d3a, %m32
+  %d3c = add i64 %d3b, %m33
+  %d3  = add i64 %d3c, %m34
+  ; d4 = h0*r4 + h1*r3 + h2*r2 + h3*r1 + h4*r0
+  %m40 = mul i64 %h0, %r4
+  %m41 = mul i64 %h1, %r3
+  %m42 = mul i64 %h2, %r2
+  %m43 = mul i64 %h3, %r1
+  %m44 = mul i64 %h4, %r0
+  %d4a = add i64 %m40, %m41
+  %d4b = add i64 %d4a, %m42
+  %d4c = add i64 %d4b, %m43
+  %d4  = add i64 %d4c, %m44
+  ; Carry propagation
+  %c0 = lshr i64 %d0, 26
+  %nh0 = and i64 %d0, 67108863
+  %d1_ = add i64 %d1, %c0
+  %c1 = lshr i64 %d1_, 26
+  %nh1 = and i64 %d1_, 67108863
+  %d2_ = add i64 %d2, %c1
+  %c2 = lshr i64 %d2_, 26
+  %nh2 = and i64 %d2_, 67108863
+  %d3_ = add i64 %d3, %c2
+  %c3 = lshr i64 %d3_, 26
+  %nh3 = and i64 %d3_, 67108863
+  %d4_ = add i64 %d4, %c3
+  %c4 = lshr i64 %d4_, 26
+  %nh4 = and i64 %d4_, 67108863
+  %c4_5 = mul i64 %c4, 5
+  %fh0a = add i64 %nh0, %c4_5
+  %c5 = lshr i64 %fh0a, 26
+  %fh0 = and i64 %fh0a, 67108863
+  %fh1 = add i64 %nh1, %c5
+  store i64 %fh0, ptr %hp0
+  store i64 %fh1, ptr %hp1
+  store i64 %nh2, ptr %hp2
+  store i64 %nh3, ptr %hp3
+  store i64 %nh4, ptr %hp4
+  ret void
+}
+
+define internal void @poly1305_update_padded(ptr %h, ptr %r, ptr %data, i64 %len) {
+entry:
+  %blk = alloca [16 x i8], align 8
+  br label %loop
+loop:
+  %off = phi i64 [ 0, %entry ], [ %noff, %body ]
+  %c   = icmp slt i64 %off, %len
+  br i1 %c, label %body, label %done
+body:
+  call void @cr_zero(ptr %blk, i64 16)
+  %rem  = sub i64 %len, %off
+  %lt16 = icmp slt i64 %rem, 16
+  %take = select i1 %lt16, i64 %rem, i64 16
+  %dp   = getelementptr i8, ptr %data, i64 %off
+  call void @cr_copy(ptr %blk, ptr %dp, i64 %take)
+  call void @poly1305_block(ptr %h, ptr %r, ptr %blk, i64 16777216) ; 1 << 24
+  %noff = add i64 %off, 16
+  br label %loop
+done:
+  ret void
+}
+
+define internal void @poly1305_aead_mac(ptr %otk32, ptr %aad, i64 %aad_len,
+                                        ptr %ct, i64 %ct_len, ptr %tag16) {
+entry:
+  %h  = alloca [5 x i64], align 8
+  %r  = alloca [5 x i64], align 8
+  %lb = alloca [16 x i8], align 8
+  ; Zero h[0..4]
+  %hz0 = getelementptr i64, ptr %h, i64 0
+  %hz1 = getelementptr i64, ptr %h, i64 1
+  %hz2 = getelementptr i64, ptr %h, i64 2
+  %hz3 = getelementptr i64, ptr %h, i64 3
+  %hz4 = getelementptr i64, ptr %h, i64 4
+  store i64 0, ptr %hz0
+  store i64 0, ptr %hz1
+  store i64 0, ptr %hz2
+  store i64 0, ptr %hz3
+  store i64 0, ptr %hz4
+  ; Load & clamp r (otk32[0..15]) into 5x26-bit limbs
+  %t0_raw = call i32 @cr_load_le32(ptr %otk32)
+  %op4 = getelementptr i8, ptr %otk32, i64 4
+  %t1_raw = call i32 @cr_load_le32(ptr %op4)
+  %op8 = getelementptr i8, ptr %otk32, i64 8
+  %t2_raw = call i32 @cr_load_le32(ptr %op8)
+  %op12 = getelementptr i8, ptr %otk32, i64 12
+  %t3_raw = call i32 @cr_load_le32(ptr %op12)
+  %t0 = and i32 %t0_raw, 268435455  ; 0x0fffffff
+  %t1 = and i32 %t1_raw, 268435452  ; 0x0ffffffc
+  %t2 = and i32 %t2_raw, 268435452  ; 0x0ffffffc
+  %t3 = and i32 %t3_raw, 268435452  ; 0x0ffffffc
+  %u0 = zext i32 %t0 to i64
+  %u1 = zext i32 %t1 to i64
+  %u2 = zext i32 %t2 to i64
+  %u3 = zext i32 %t3 to i64
+  %r0 = and i64 %u0, 67108863
+  %r1a = lshr i64 %u0, 26
+  %r1b = shl i64 %u1, 6
+  %r1c = or i64 %r1a, %r1b
+  %r1 = and i64 %r1c, 67108863
+  %r2a = lshr i64 %u1, 20
+  %r2b = shl i64 %u2, 12
+  %r2c = or i64 %r2a, %r2b
+  %r2 = and i64 %r2c, 67108863
+  %r3a = lshr i64 %u2, 14
+  %r3b = shl i64 %u3, 18
+  %r3c = or i64 %r3a, %r3b
+  %r3 = and i64 %r3c, 67108863
+  %r4 = lshr i64 %u3, 8
+  %rp0 = getelementptr i64, ptr %r, i64 0
+  %rp1 = getelementptr i64, ptr %r, i64 1
+  %rp2 = getelementptr i64, ptr %r, i64 2
+  %rp3 = getelementptr i64, ptr %r, i64 3
+  %rp4 = getelementptr i64, ptr %r, i64 4
+  store i64 %r0, ptr %rp0
+  store i64 %r1, ptr %rp1
+  store i64 %r2, ptr %rp2
+  store i64 %r3, ptr %rp3
+  store i64 %r4, ptr %rp4
+  ; Process padded AAD, padded CT, and lengths block
+  call void @poly1305_update_padded(ptr %h, ptr %r, ptr %aad, i64 %aad_len)
+  call void @poly1305_update_padded(ptr %h, ptr %r, ptr %ct, i64 %ct_len)
+  call void @cr_store_le64(ptr %lb, i64 %aad_len)
+  %lb8 = getelementptr i8, ptr %lb, i64 8
+  call void @cr_store_le64(ptr %lb8, i64 %ct_len)
+  call void @poly1305_block(ptr %h, ptr %r, ptr %lb, i64 16777216)
+  ; Final carry & conditional subtract (2^130 - 5)
+  %h0a = load i64, ptr %hz0
+  %h1a = load i64, ptr %hz1
+  %h2a = load i64, ptr %hz2
+  %h3a = load i64, ptr %hz3
+  %h4a = load i64, ptr %hz4
+  %c1 = lshr i64 %h1a, 26
+  %h1b = and i64 %h1a, 67108863
+  %h2b = add i64 %h2a, %c1
+  %c2 = lshr i64 %h2b, 26
+  %h2c = and i64 %h2b, 67108863
+  %h3b = add i64 %h3a, %c2
+  %c3 = lshr i64 %h3b, 26
+  %h3c = and i64 %h3b, 67108863
+  %h4b = add i64 %h4a, %c3
+  %c4 = lshr i64 %h4b, 26
+  %h4c = and i64 %h4b, 67108863
+  %c4_5 = mul i64 %c4, 5
+  %h0b = add i64 %h0a, %c4_5
+  %c0 = lshr i64 %h0b, 26
+  %h0c = and i64 %h0b, 67108863
+  %h1c = add i64 %h1b, %c0
+  ; Compute g = h + 5 - 2^130
+  %g0a = add i64 %h0c, 5
+  %gc0 = lshr i64 %g0a, 26
+  %g0  = and i64 %g0a, 67108863
+  %g1a = add i64 %h1c, %gc0
+  %gc1 = lshr i64 %g1a, 26
+  %g1  = and i64 %g1a, 67108863
+  %g2a = add i64 %h2c, %gc1
+  %gc2 = lshr i64 %g2a, 26
+  %g2  = and i64 %g2a, 67108863
+  %g3a = add i64 %h3c, %gc2
+  %gc3 = lshr i64 %g3a, 26
+  %g3  = and i64 %g3a, 67108863
+  %g4a = add i64 %h4c, %gc3
+  %g4  = sub i64 %g4a, 67108864
+  %use_g = icmp sge i64 %g4, 0
+  %f0 = select i1 %use_g, i64 %g0, i64 %h0c
+  %f1 = select i1 %use_g, i64 %g1, i64 %h1c
+  %f2 = select i1 %use_g, i64 %g2, i64 %h2c
+  %f3 = select i1 %use_g, i64 %g3, i64 %h3c
+  %f4 = select i1 %use_g, i64 %g4, i64 %h4c
+  ; Pack f[0..4] into two 64-bit LE words (lo64, hi64)
+  %f1_s = shl i64 %f1, 26
+  %f2_s = shl i64 %f2, 52
+  %lo0  = or i64 %f0, %f1_s
+  %lo64 = or i64 %lo0, %f2_s
+  %f2_h = lshr i64 %f2, 12
+  %f3_s = shl i64 %f3, 14
+  %f4_s = shl i64 %f4, 40
+  %hi0  = or i64 %f2_h, %f3_s
+  %hi64 = or i64 %hi0, %f4_s
+  ; Add pad s (otk32[16..31]) mod 2^128
+  %sp0  = getelementptr i8, ptr %otk32, i64 16
+  %sp8  = getelementptr i8, ptr %otk32, i64 24
+  %slo  = call i64 @cr_load_le64(ptr %sp0)
+  %shi  = call i64 @cr_load_le64(ptr %sp8)
+  %lo128 = zext i64 %lo64 to i128
+  %slo128 = zext i64 %slo to i128
+  %sum_lo = add i128 %lo128, %slo128
+  %out_lo = trunc i128 %sum_lo to i64
+  %carry  = lshr i128 %sum_lo, 64
+  %carry64 = trunc i128 %carry to i64
+  %hi_a   = add i64 %hi64, %shi
+  %out_hi = add i64 %hi_a, %carry64
+  call void @cr_store_le64(ptr %tag16, i64 %out_lo)
+  %tp8 = getelementptr i8, ptr %tag16, i64 8
+  call void @cr_store_le64(ptr %tp8, i64 %out_hi)
+  ret void
+}
+
+define i64 @crypto_chacha20_poly1305(ptr %key32, ptr %nonce12, ptr %aad, i64 %aad_len,
+                                     ptr %in, i64 %len, ptr %out, ptr %tag16, i32 %encrypt) {
+entry:
+  %bad_l = icmp slt i64 %len, 0
+  %bad_a = icmp slt i64 %aad_len, 0
+  %bad = or i1 %bad_l, %bad_a
+  br i1 %bad, label %err, label %go
+err:
+  ret i64 -1
+go:
+  %otk  = alloca [64 x i8], align 4
+  %ctag = alloca [16 x i8], align 8
+  call void @chacha20_block(ptr %key32, i32 0, ptr %nonce12, ptr %otk)
+  %is_enc = icmp ne i32 %encrypt, 0
+  br i1 %is_enc, label %do_enc, label %do_dec
+do_enc:
+  call void @chacha20_xor(ptr %key32, i32 1, ptr %nonce12, ptr %in, ptr %out, i64 %len)
+  call void @poly1305_aead_mac(ptr %otk, ptr %aad, i64 %aad_len, ptr %out, i64 %len, ptr %tag16)
+  ret i64 0
+do_dec:
+  call void @poly1305_aead_mac(ptr %otk, ptr %aad, i64 %aad_len, ptr %in, i64 %len, ptr %ctag)
+  %diff = call i32 @cr_ct_memcmp(ptr %ctag, ptr %tag16, i64 16)
+  %bad_tag = icmp ne i32 %diff, 0
+  br i1 %bad_tag, label %err, label %dec_ok
+dec_ok:
+  call void @chacha20_xor(ptr %key32, i32 1, ptr %nonce12, ptr %in, ptr %out, i64 %len)
+  ret i64 0
+}
+
+; =============================================================================
+; GF(2^255 - 19) Field Arithmetic (5 x 51-bit limbs, zero udiv i128)
+; =============================================================================
+
+@.ed_d = private unnamed_addr constant [5 x i64] [
+  i64 929955233495203, i64 466365720129213, i64 1662059464998953,
+  i64 2033849074728123, i64 1442794654840575
+]
+@.ed_d2 = private unnamed_addr constant [5 x i64] [
+  i64 1859910466990425, i64 932731440258426, i64 1072319116312658,
+  i64 1815898335770999, i64 633789495995903
+]
+@.ed_sqrtm1 = private unnamed_addr constant [5 x i64] [
+  i64 1718705420411056, i64 234908883556509, i64 2233514472574048,
+  i64 2117202627021982, i64 765476049583133
+]
+@.ed_Bx = private unnamed_addr constant [5 x i64] [
+  i64 1738742601995546, i64 1146398526822698, i64 2070867633025821,
+  i64 562264141797630, i64 587772402128613
+]
+@.ed_By = private unnamed_addr constant [5 x i64] [
+  i64 1801439850948184, i64 1351079888211148, i64 450359962737049,
+  i64 900719925474099, i64 1801439850948198
+]
+@.ed_Bt = private unnamed_addr constant [5 x i64] [
+  i64 1841354044333475, i64 16398895984059, i64 755974180946558,
+  i64 900171276175154, i64 1821297809914039
+]
+@.ed_L = private unnamed_addr constant [4 x i64] [
+  i64 6346243789798364141, i64 1503914060200516822,
+  i64 0, i64 1152921504606846976
+]
+
+define internal void @fe_zero(ptr %out) {
+entry:
+  %p0 = getelementptr i64, ptr %out, i64 0
+  %p1 = getelementptr i64, ptr %out, i64 1
+  %p2 = getelementptr i64, ptr %out, i64 2
+  %p3 = getelementptr i64, ptr %out, i64 3
+  %p4 = getelementptr i64, ptr %out, i64 4
+  store i64 0, ptr %p0
+  store i64 0, ptr %p1
+  store i64 0, ptr %p2
+  store i64 0, ptr %p3
+  store i64 0, ptr %p4
+  ret void
+}
+
+define internal void @fe_one(ptr %out) {
+entry:
+  %p0 = getelementptr i64, ptr %out, i64 0
+  %p1 = getelementptr i64, ptr %out, i64 1
+  %p2 = getelementptr i64, ptr %out, i64 2
+  %p3 = getelementptr i64, ptr %out, i64 3
+  %p4 = getelementptr i64, ptr %out, i64 4
+  store i64 1, ptr %p0
+  store i64 0, ptr %p1
+  store i64 0, ptr %p2
+  store i64 0, ptr %p3
+  store i64 0, ptr %p4
+  ret void
+}
+
+define internal void @fe_copy(ptr %dst, ptr %src) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %ni, %body ]
+  %c = icmp slt i64 %i, 5
+  br i1 %c, label %body, label %done
+body:
+  %sp = getelementptr i64, ptr %src, i64 %i
+  %dp = getelementptr i64, ptr %dst, i64 %i
+  %v  = load i64, ptr %sp
+  store i64 %v, ptr %dp
+  %ni = add i64 %i, 1
+  br label %loop
+done:
+  ret void
+}
+
+define internal void @fe_carry(ptr %h) {
+entry:
+  %p0 = getelementptr i64, ptr %h, i64 0
+  %p1 = getelementptr i64, ptr %h, i64 1
+  %p2 = getelementptr i64, ptr %h, i64 2
+  %p3 = getelementptr i64, ptr %h, i64 3
+  %p4 = getelementptr i64, ptr %h, i64 4
+  %h0 = load i64, ptr %p0
+  %h1 = load i64, ptr %p1
+  %h2 = load i64, ptr %p2
+  %h3 = load i64, ptr %p3
+  %h4 = load i64, ptr %p4
+  %c0 = lshr i64 %h0, 51
+  %r0 = and i64 %h0, 2251799813685247
+  %a1 = add i64 %h1, %c0
+  %c1 = lshr i64 %a1, 51
+  %r1 = and i64 %a1, 2251799813685247
+  %a2 = add i64 %h2, %c1
+  %c2 = lshr i64 %a2, 51
+  %r2 = and i64 %a2, 2251799813685247
+  %a3 = add i64 %h3, %c2
+  %c3 = lshr i64 %a3, 51
+  %r3 = and i64 %a3, 2251799813685247
+  %a4 = add i64 %h4, %c3
+  %c4 = lshr i64 %a4, 51
+  %r4 = and i64 %a4, 2251799813685247
+  %c4_19 = mul i64 %c4, 19
+  %a0 = add i64 %r0, %c4_19
+  %c0b = lshr i64 %a0, 51
+  %f0 = and i64 %a0, 2251799813685247
+  %f1 = add i64 %r1, %c0b
+  store i64 %f0, ptr %p0
+  store i64 %f1, ptr %p1
+  store i64 %r2, ptr %p2
+  store i64 %r3, ptr %p3
+  store i64 %r4, ptr %p4
+  ret void
+}
+
+define internal void @fe_add(ptr %a, ptr %b, ptr %out) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %ni, %body ]
+  %c = icmp slt i64 %i, 5
+  br i1 %c, label %body, label %done
+body:
+  %ap = getelementptr i64, ptr %a, i64 %i
+  %bp = getelementptr i64, ptr %b, i64 %i
+  %op = getelementptr i64, ptr %out, i64 %i
+  %av = load i64, ptr %ap
+  %bv = load i64, ptr %bp
+  %s  = add i64 %av, %bv
+  store i64 %s, ptr %op
+  %ni = add i64 %i, 1
+  br label %loop
+done:
+  call void @fe_carry(ptr %out)
+  ret void
+}
+
+define internal void @fe_sub(ptr %a, ptr %b, ptr %out) {
+entry:
+  ; Add 4*p bias before subtracting so all limbs stay positive even if b < 4*p
+  %ap0 = getelementptr i64, ptr %a, i64 0
+  %ap1 = getelementptr i64, ptr %a, i64 1
+  %ap2 = getelementptr i64, ptr %a, i64 2
+  %ap3 = getelementptr i64, ptr %a, i64 3
+  %ap4 = getelementptr i64, ptr %a, i64 4
+  %bp0 = getelementptr i64, ptr %b, i64 0
+  %bp1 = getelementptr i64, ptr %b, i64 1
+  %bp2 = getelementptr i64, ptr %b, i64 2
+  %bp3 = getelementptr i64, ptr %b, i64 3
+  %bp4 = getelementptr i64, ptr %b, i64 4
+  %op0 = getelementptr i64, ptr %out, i64 0
+  %op1 = getelementptr i64, ptr %out, i64 1
+  %op2 = getelementptr i64, ptr %out, i64 2
+  %op3 = getelementptr i64, ptr %out, i64 3
+  %op4 = getelementptr i64, ptr %out, i64 4
+  %a0 = load i64, ptr %ap0
+  %a1 = load i64, ptr %ap1
+  %a2 = load i64, ptr %ap2
+  %a3 = load i64, ptr %ap3
+  %a4 = load i64, ptr %ap4
+  %b0 = load i64, ptr %bp0
+  %b1 = load i64, ptr %bp1
+  %b2 = load i64, ptr %bp2
+  %b3 = load i64, ptr %bp3
+  %b4 = load i64, ptr %bp4
+  %t0 = add i64 %a0, 9007199254740916 ; 4*(2^51 - 19)
+  %t1 = add i64 %a1, 9007199254740988 ; 4*(2^51 - 1)
+  %t2 = add i64 %a2, 9007199254740988
+  %t3 = add i64 %a3, 9007199254740988
+  %t4 = add i64 %a4, 9007199254740988
+  %r0 = sub i64 %t0, %b0
+  %r1 = sub i64 %t1, %b1
+  %r2 = sub i64 %t2, %b2
+  %r3 = sub i64 %t3, %b3
+  %r4 = sub i64 %t4, %b4
+  store i64 %r0, ptr %op0
+  store i64 %r1, ptr %op1
+  store i64 %r2, ptr %op2
+  store i64 %r3, ptr %op3
+  store i64 %r4, ptr %op4
+  call void @fe_carry(ptr %out)
+  ret void
+}
+
+define internal void @fe_neg(ptr %a, ptr %out) {
+entry:
+  %z = alloca [5 x i64], align 8
+  call void @fe_zero(ptr %z)
+  call void @fe_sub(ptr %z, ptr %a, ptr %out)
+  ret void
+}
+
+define internal void @fe_mul(ptr %a, ptr %b, ptr %out) {
+entry:
+  %ap0 = getelementptr i64, ptr %a, i64 0
+  %ap1 = getelementptr i64, ptr %a, i64 1
+  %ap2 = getelementptr i64, ptr %a, i64 2
+  %ap3 = getelementptr i64, ptr %a, i64 3
+  %ap4 = getelementptr i64, ptr %a, i64 4
+  %bp0 = getelementptr i64, ptr %b, i64 0
+  %bp1 = getelementptr i64, ptr %b, i64 1
+  %bp2 = getelementptr i64, ptr %b, i64 2
+  %bp3 = getelementptr i64, ptr %b, i64 3
+  %bp4 = getelementptr i64, ptr %b, i64 4
+  %la0 = load i64, ptr %ap0
+  %la1 = load i64, ptr %ap1
+  %la2 = load i64, ptr %ap2
+  %la3 = load i64, ptr %ap3
+  %la4 = load i64, ptr %ap4
+  %lb0 = load i64, ptr %bp0
+  %lb1 = load i64, ptr %bp1
+  %lb2 = load i64, ptr %bp2
+  %lb3 = load i64, ptr %bp3
+  %lb4 = load i64, ptr %bp4
+  %za0 = zext i64 %la0 to i128
+  %za1 = zext i64 %la1 to i128
+  %za2 = zext i64 %la2 to i128
+  %za3 = zext i64 %la3 to i128
+  %za4 = zext i64 %la4 to i128
+  %zb0 = zext i64 %lb0 to i128
+  %zb1 = zext i64 %lb1 to i128
+  %zb2 = zext i64 %lb2 to i128
+  %zb3 = zext i64 %lb3 to i128
+  %zb4 = zext i64 %lb4 to i128
+  %b1_19 = mul i128 %zb1, 19
+  %b2_19 = mul i128 %zb2, 19
+  %b3_19 = mul i128 %zb3, 19
+  %b4_19 = mul i128 %zb4, 19
+  ; t0 = a0*b0 + 19*(a1*b4 + a2*b3 + a3*b2 + a4*b1)
+  %t0_0 = mul i128 %za0, %zb0
+  %t0_1 = mul i128 %za1, %b4_19
+  %t0_2 = mul i128 %za2, %b3_19
+  %t0_3 = mul i128 %za3, %b2_19
+  %t0_4 = mul i128 %za4, %b1_19
+  %t0a  = add i128 %t0_0, %t0_1
+  %t0b  = add i128 %t0a, %t0_2
+  %t0c  = add i128 %t0b, %t0_3
+  %t0   = add i128 %t0c, %t0_4
+  ; t1 = a0*b1 + a1*b0 + 19*(a2*b4 + a3*b3 + a4*b2)
+  %t1_0 = mul i128 %za0, %zb1
+  %t1_1 = mul i128 %za1, %zb0
+  %t1_2 = mul i128 %za2, %b4_19
+  %t1_3 = mul i128 %za3, %b3_19
+  %t1_4 = mul i128 %za4, %b2_19
+  %t1a  = add i128 %t1_0, %t1_1
+  %t1b  = add i128 %t1a, %t1_2
+  %t1c  = add i128 %t1b, %t1_3
+  %t1   = add i128 %t1c, %t1_4
+  ; t2 = a0*b2 + a1*b1 + a2*b0 + 19*(a3*b4 + a4*b3)
+  %t2_0 = mul i128 %za0, %zb2
+  %t2_1 = mul i128 %za1, %zb1
+  %t2_2 = mul i128 %za2, %zb0
+  %t2_3 = mul i128 %za3, %b4_19
+  %t2_4 = mul i128 %za4, %b3_19
+  %t2a  = add i128 %t2_0, %t2_1
+  %t2b  = add i128 %t2a, %t2_2
+  %t2c  = add i128 %t2b, %t2_3
+  %t2   = add i128 %t2c, %t2_4
+  ; t3 = a0*b3 + a1*b2 + a2*b1 + a3*b0 + 19*(a4*b4)
+  %t3_0 = mul i128 %za0, %zb3
+  %t3_1 = mul i128 %za1, %zb2
+  %t3_2 = mul i128 %za2, %zb1
+  %t3_3 = mul i128 %za3, %zb0
+  %t3_4 = mul i128 %za4, %b4_19
+  %t3a  = add i128 %t3_0, %t3_1
+  %t3b  = add i128 %t3a, %t3_2
+  %t3c  = add i128 %t3b, %t3_3
+  %t3   = add i128 %t3c, %t3_4
+  ; t4 = a0*b4 + a1*b3 + a2*b2 + a3*b1 + a4*b0
+  %t4_0 = mul i128 %za0, %zb4
+  %t4_1 = mul i128 %za1, %zb3
+  %t4_2 = mul i128 %za2, %zb2
+  %t4_3 = mul i128 %za3, %zb1
+  %t4_4 = mul i128 %za4, %zb0
+  %t4a  = add i128 %t4_0, %t4_1
+  %t4b  = add i128 %t4a, %t4_2
+  %t4c  = add i128 %t4b, %t4_3
+  %t4   = add i128 %t4c, %t4_4
+  ; Carry reduce in i128
+  %c0   = lshr i128 %t0, 51
+  %r0   = and i128 %t0, 2251799813685247
+  %s1   = add i128 %t1, %c0
+  %c1   = lshr i128 %s1, 51
+  %r1   = and i128 %s1, 2251799813685247
+  %s2   = add i128 %t2, %c1
+  %c2   = lshr i128 %s2, 51
+  %r2   = and i128 %s2, 2251799813685247
+  %s3   = add i128 %t3, %c2
+  %c3   = lshr i128 %s3, 51
+  %r3   = and i128 %s3, 2251799813685247
+  %s4   = add i128 %t4, %c3
+  %c4   = lshr i128 %s4, 51
+  %r4   = and i128 %s4, 2251799813685247
+  %c4_19 = mul i128 %c4, 19
+  %s0b  = add i128 %r0, %c4_19
+  %c0b  = lshr i128 %s0b, 51
+  %f0_128 = and i128 %s0b, 2251799813685247
+  %f1_128 = add i128 %r1, %c0b
+  %f0 = trunc i128 %f0_128 to i64
+  %f1 = trunc i128 %f1_128 to i64
+  %f2 = trunc i128 %r2 to i64
+  %f3 = trunc i128 %r3 to i64
+  %f4 = trunc i128 %r4 to i64
+  %op0 = getelementptr i64, ptr %out, i64 0
+  %op1 = getelementptr i64, ptr %out, i64 1
+  %op2 = getelementptr i64, ptr %out, i64 2
+  %op3 = getelementptr i64, ptr %out, i64 3
+  %op4 = getelementptr i64, ptr %out, i64 4
+  store i64 %f0, ptr %op0
+  store i64 %f1, ptr %op1
+  store i64 %f2, ptr %op2
+  store i64 %f3, ptr %op3
+  store i64 %f4, ptr %op4
+  ret void
+}
+
+define internal void @fe_sq(ptr %a, ptr %out) {
+entry:
+  call void @fe_mul(ptr %a, ptr %a, ptr %out)
+  ret void
+}
+
+define internal void @fe_sq_n(ptr %a, i32 %n, ptr %out) {
+entry:
+  call void @fe_copy(ptr %out, ptr %a)
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %ni, %body ]
+  %c = icmp slt i32 %i, %n
+  br i1 %c, label %body, label %done
+body:
+  call void @fe_sq(ptr %out, ptr %out)
+  %ni = add i32 %i, 1
+  br label %loop
+done:
+  ret void
+}
+
+define internal void @fe_mul_a24(ptr %a, ptr %out) {
+entry:
+  %c24 = alloca [5 x i64], align 8
+  call void @fe_zero(ptr %c24)
+  store i64 121665, ptr %c24
+  call void @fe_mul(ptr %a, ptr %c24, ptr %out)
+  ret void
+}
+
+define internal void @fe_cswap(ptr %a, ptr %b, i64 %swap) {
+entry:
+  %mask = sub i64 0, %swap
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %ni, %body ]
+  %c = icmp slt i64 %i, 5
+  br i1 %c, label %body, label %done
+body:
+  %ap = getelementptr i64, ptr %a, i64 %i
+  %bp = getelementptr i64, ptr %b, i64 %i
+  %av = load i64, ptr %ap
+  %bv = load i64, ptr %bp
+  %x0 = xor i64 %av, %bv
+  %x1 = and i64 %x0, %mask
+  %na = xor i64 %av, %x1
+  %nb = xor i64 %bv, %x1
+  store i64 %na, ptr %ap
+  store i64 %nb, ptr %bp
+  %ni = add i64 %i, 1
+  br label %loop
+done:
+  ret void
+}
+
+; Computes z^(2^252 - 3) mod (2^255 - 19)
+define internal void @fe_pow22523(ptr %z, ptr %out) {
+entry:
+  %t0 = alloca [5 x i64], align 8
+  %t1 = alloca [5 x i64], align 8
+  %t2 = alloca [5 x i64], align 8
+  call void @fe_sq(ptr %z, ptr %t0)            ; z^2
+  call void @fe_sq_n(ptr %t0, i32 2, ptr %t1)  ; z^8
+  call void @fe_mul(ptr %z, ptr %t1, ptr %t1)  ; z^9
+  call void @fe_mul(ptr %t0, ptr %t1, ptr %t0) ; z^11
+  call void @fe_sq(ptr %t0, ptr %t0)           ; z^22
+  call void @fe_mul(ptr %t1, ptr %t0, ptr %t0) ; z^(2^5 - 1)
+  call void @fe_sq_n(ptr %t0, i32 5, ptr %t1)
+  call void @fe_mul(ptr %t1, ptr %t0, ptr %t0) ; z^(2^10 - 1)
+  call void @fe_sq_n(ptr %t0, i32 10, ptr %t1)
+  call void @fe_mul(ptr %t1, ptr %t0, ptr %t1) ; z^(2^20 - 1)
+  call void @fe_sq_n(ptr %t1, i32 20, ptr %t2)
+  call void @fe_mul(ptr %t2, ptr %t1, ptr %t1) ; z^(2^40 - 1)
+  call void @fe_sq_n(ptr %t1, i32 10, ptr %t1)
+  call void @fe_mul(ptr %t1, ptr %t0, ptr %t0) ; z^(2^50 - 1)
+  call void @fe_sq_n(ptr %t0, i32 50, ptr %t1)
+  call void @fe_mul(ptr %t1, ptr %t0, ptr %t1) ; z^(2^100 - 1)
+  call void @fe_sq_n(ptr %t1, i32 100, ptr %t2)
+  call void @fe_mul(ptr %t2, ptr %t1, ptr %t1) ; z^(2^200 - 1)
+  call void @fe_sq_n(ptr %t1, i32 50, ptr %t1)
+  call void @fe_mul(ptr %t1, ptr %t0, ptr %t0) ; z^(2^250 - 1)
+  call void @fe_sq_n(ptr %t0, i32 2, ptr %t0)  ; z^(2^252 - 4)
+  call void @fe_mul(ptr %t0, ptr %z, ptr %out) ; z^(2^252 - 3)
+  ret void
+}
+
+; Computes z^(p - 2) = z^(2^255 - 21) mod (2^255 - 19)
+define internal void @fe_inv(ptr %z, ptr %out) {
+entry:
+  %t0 = alloca [5 x i64], align 8
+  %z2 = alloca [5 x i64], align 8
+  %z3 = alloca [5 x i64], align 8
+  call void @fe_pow22523(ptr %z, ptr %t0)      ; z^(2^252 - 3)
+  call void @fe_sq_n(ptr %t0, i32 3, ptr %t0)  ; z^(2^255 - 24)
+  call void @fe_sq(ptr %z, ptr %z2)            ; z^2
+  call void @fe_mul(ptr %z2, ptr %z, ptr %z3)  ; z^3
+  call void @fe_mul(ptr %t0, ptr %z3, ptr %out); z^(2^255 - 21)
+  ret void
+}
+
+define internal void @fe_frombytes(ptr %in32, ptr %out) {
+entry:
+  %w0 = call i64 @cr_load_le64(ptr %in32)
+  %p8 = getelementptr i8, ptr %in32, i64 8
+  %w1 = call i64 @cr_load_le64(ptr %p8)
+  %p16 = getelementptr i8, ptr %in32, i64 16
+  %w2 = call i64 @cr_load_le64(ptr %p16)
+  %p24 = getelementptr i8, ptr %in32, i64 24
+  %w3_raw = call i64 @cr_load_le64(ptr %p24)
+  %w3 = and i64 %w3_raw, 9223372036854775807 ; clear bit 255
+  %h0 = and i64 %w0, 2251799813685247
+  %h1a = lshr i64 %w0, 51
+  %h1b = shl i64 %w1, 13
+  %h1c = or i64 %h1a, %h1b
+  %h1 = and i64 %h1c, 2251799813685247
+  %h2a = lshr i64 %w1, 38
+  %h2b = shl i64 %w2, 26
+  %h2c = or i64 %h2a, %h2b
+  %h2 = and i64 %h2c, 2251799813685247
+  %h3a = lshr i64 %w2, 25
+  %h3b = shl i64 %w3, 39
+  %h3c = or i64 %h3a, %h3b
+  %h3 = and i64 %h3c, 2251799813685247
+  %h4 = lshr i64 %w3, 12
+  %op0 = getelementptr i64, ptr %out, i64 0
+  %op1 = getelementptr i64, ptr %out, i64 1
+  %op2 = getelementptr i64, ptr %out, i64 2
+  %op3 = getelementptr i64, ptr %out, i64 3
+  %op4 = getelementptr i64, ptr %out, i64 4
+  store i64 %h0, ptr %op0
+  store i64 %h1, ptr %op1
+  store i64 %h2, ptr %op2
+  store i64 %h3, ptr %op3
+  store i64 %h4, ptr %op4
+  ret void
+}
+
+define internal void @fe_tobytes(ptr %a, ptr %out32) {
+entry:
+  %t = alloca [5 x i64], align 8
+  call void @fe_copy(ptr %t, ptr %a)
+  call void @fe_carry(ptr %t)
+  call void @fe_carry(ptr %t)
+  %p0 = getelementptr i64, ptr %t, i64 0
+  %p1 = getelementptr i64, ptr %t, i64 1
+  %p2 = getelementptr i64, ptr %t, i64 2
+  %p3 = getelementptr i64, ptr %t, i64 3
+  %p4 = getelementptr i64, ptr %t, i64 4
+  %h0 = load i64, ptr %p0
+  %h1 = load i64, ptr %p1
+  %h2 = load i64, ptr %p2
+  %h3 = load i64, ptr %p3
+  %h4 = load i64, ptr %p4
+  ; q = (h + 19) >> 255 (1 if h >= p, else 0)
+  %q0 = add i64 %h0, 19
+  %c0 = lshr i64 %q0, 51
+  %q1 = add i64 %h1, %c0
+  %c1 = lshr i64 %q1, 51
+  %q2 = add i64 %h2, %c1
+  %c2 = lshr i64 %q2, 51
+  %q3 = add i64 %h3, %c2
+  %c3 = lshr i64 %q3, 51
+  %q4 = add i64 %h4, %c3
+  %q  = lshr i64 %q4, 51
+  %q19 = mul i64 %q, 19
+  %s0 = add i64 %h0, %q19
+  %d0 = lshr i64 %s0, 51
+  %f0 = and i64 %s0, 2251799813685247
+  %s1 = add i64 %h1, %d0
+  %d1 = lshr i64 %s1, 51
+  %f1 = and i64 %s1, 2251799813685247
+  %s2 = add i64 %h2, %d1
+  %d2 = lshr i64 %s2, 51
+  %f2 = and i64 %s2, 2251799813685247
+  %s3 = add i64 %h3, %d2
+  %d3 = lshr i64 %s3, 51
+  %f3 = and i64 %s3, 2251799813685247
+  %s4 = add i64 %h4, %d3
+  %f4 = and i64 %s4, 2251799813685247
+  ; Pack 5x51-bit limbs into 4x64-bit LE words
+  %w0a = shl i64 %f1, 51
+  %w0  = or i64 %f0, %w0a
+  %w1a = lshr i64 %f1, 13
+  %w1b = shl i64 %f2, 38
+  %w1  = or i64 %w1a, %w1b
+  %w2a = lshr i64 %f2, 26
+  %w2b = shl i64 %f3, 25
+  %w2  = or i64 %w2a, %w2b
+  %w3a = lshr i64 %f3, 39
+  %w3b = shl i64 %f4, 12
+  %w3  = or i64 %w3a, %w3b
+  call void @cr_store_le64(ptr %out32, i64 %w0)
+  %o8  = getelementptr i8, ptr %out32, i64 8
+  %o16 = getelementptr i8, ptr %out32, i64 16
+  %o24 = getelementptr i8, ptr %out32, i64 24
+  call void @cr_store_le64(ptr %o8,  i64 %w1)
+  call void @cr_store_le64(ptr %o16, i64 %w2)
+  call void @cr_store_le64(ptr %o24, i64 %w3)
+  ret void
+}
+
+define internal i1 @fe_is_zero(ptr %a) {
+entry:
+  %b = alloca [32 x i8], align 8
+  %z = alloca [32 x i8], align 8
+  call void @fe_tobytes(ptr %a, ptr %b)
+  call void @cr_zero(ptr %z, i64 32)
+  %d = call i32 @cr_ct_memcmp(ptr %b, ptr %z, i64 32)
+  %eq = icmp eq i32 %d, 0
+  ret i1 %eq
+}
+
+define internal i1 @fe_equal(ptr %a, ptr %b) {
+entry:
+  %ba = alloca [32 x i8], align 8
+  %bb = alloca [32 x i8], align 8
+  call void @fe_tobytes(ptr %a, ptr %ba)
+  call void @fe_tobytes(ptr %b, ptr %bb)
+  %d = call i32 @cr_ct_memcmp(ptr %ba, ptr %bb, i64 32)
+  %eq = icmp eq i32 %d, 0
+  ret i1 %eq
+}
+
+; =============================================================================
+; RFC 7748 X25519 (Curve25519 Montgomery Ladder)
+; =============================================================================
+
+define void @crypto_x25519(ptr %scalar32, ptr %u32, ptr %out32) {
+entry:
+  %e  = alloca [32 x i8], align 8
+  %x1 = alloca [5 x i64], align 8
+  %x2 = alloca [5 x i64], align 8
+  %z2 = alloca [5 x i64], align 8
+  %x3 = alloca [5 x i64], align 8
+  %z3 = alloca [5 x i64], align 8
+  %A  = alloca [5 x i64], align 8
+  %AA = alloca [5 x i64], align 8
+  %B  = alloca [5 x i64], align 8
+  %BB = alloca [5 x i64], align 8
+  %E  = alloca [5 x i64], align 8
+  %C  = alloca [5 x i64], align 8
+  %D  = alloca [5 x i64], align 8
+  %DA = alloca [5 x i64], align 8
+  %CB = alloca [5 x i64], align 8
+  %t0 = alloca [5 x i64], align 8
+  %t1 = alloca [5 x i64], align 8
+  call void @cr_copy(ptr %e, ptr %scalar32, i64 32)
+  ; Clamp scalar
+  %e0 = load i8, ptr %e
+  %e0c = and i8 %e0, -8     ; 0xF8
+  store i8 %e0c, ptr %e
+  %ep31 = getelementptr i8, ptr %e, i64 31
+  %e31 = load i8, ptr %ep31
+  %e31a = and i8 %e31, 127  ; 0x7F
+  %e31b = or i8 %e31a, 64   ; 0x40
+  store i8 %e31b, ptr %ep31
+  call void @fe_frombytes(ptr %u32, ptr %x1)
+  call void @fe_one(ptr %x2)
+  call void @fe_zero(ptr %z2)
+  call void @fe_copy(ptr %x3, ptr %x1)
+  call void @fe_one(ptr %z3)
+  br label %loop
+loop:
+  %t = phi i64 [ 254, %entry ], [ %nt, %body ]
+  %swap = phi i64 [ 0, %entry ], [ %kt, %body ]
+  %c = icmp sge i64 %t, 0
+  br i1 %c, label %body, label %done
+body:
+  %bi = lshr i64 %t, 3
+  %si = and i64 %t, 7
+  %ep = getelementptr i8, ptr %e, i64 %bi
+  %eb = load i8, ptr %ep
+  %e64 = zext i8 %eb to i64
+  %es = lshr i64 %e64, %si
+  %kt = and i64 %es, 1
+  %sw = xor i64 %swap, %kt
+  call void @fe_cswap(ptr %x2, ptr %x3, i64 %sw)
+  call void @fe_cswap(ptr %z2, ptr %z3, i64 %sw)
+  ; Ladder step
+  call void @fe_add(ptr %x2, ptr %z2, ptr %A)
+  call void @fe_sq(ptr %A, ptr %AA)
+  call void @fe_sub(ptr %x2, ptr %z2, ptr %B)
+  call void @fe_sq(ptr %B, ptr %BB)
+  call void @fe_sub(ptr %AA, ptr %BB, ptr %E)
+  call void @fe_add(ptr %x3, ptr %z3, ptr %C)
+  call void @fe_sub(ptr %x3, ptr %z3, ptr %D)
+  call void @fe_mul(ptr %D, ptr %A, ptr %DA)
+  call void @fe_mul(ptr %C, ptr %B, ptr %CB)
+  call void @fe_add(ptr %DA, ptr %CB, ptr %t0)
+  call void @fe_sq(ptr %t0, ptr %x3)
+  call void @fe_sub(ptr %DA, ptr %CB, ptr %t0)
+  call void @fe_sq(ptr %t0, ptr %t1)
+  call void @fe_mul(ptr %x1, ptr %t1, ptr %z3)
+  call void @fe_mul(ptr %AA, ptr %BB, ptr %x2)
+  call void @fe_mul_a24(ptr %E, ptr %t0)
+  call void @fe_add(ptr %AA, ptr %t0, ptr %t1)
+  call void @fe_mul(ptr %E, ptr %t1, ptr %z2)
+  %nt = sub i64 %t, 1
+  br label %loop
+done:
+  call void @fe_cswap(ptr %x2, ptr %x3, i64 %swap)
+  call void @fe_cswap(ptr %z2, ptr %z3, i64 %swap)
+  call void @fe_inv(ptr %z2, ptr %t0)
+  call void @fe_mul(ptr %x2, ptr %t0, ptr %t1)
+  call void @fe_tobytes(ptr %t1, ptr %out32)
+  ret void
+}
+
+; =============================================================================
+; RFC 8032 Ed25519 (Twisted Edwards Group Ops + Scalar Mod L + Sign/Verify)
+; =============================================================================
+
+; Streaming SHA-512 of (prefix[0..plen-1] || msg[0..mlen-1]) where plen <= 128
+define internal void @ed_sha512_2(ptr %pref, i64 %plen, ptr %msg, i64 %mlen, ptr %out64) {
+entry:
+  %h   = alloca [8 x i64], align 8
+  %blk = alloca [128 x i8], align 8
+  call void @cr_sha512_init(ptr %h)
+  %total = add i64 %plen, %mlen
+  %space = sub i64 128, %plen
+  %full  = icmp sge i64 %mlen, %space
+  br i1 %full, label %fill_first, label %short_all
+fill_first:
+  call void @cr_copy(ptr %blk, ptr %pref, i64 %plen)
+  %bp = getelementptr i8, ptr %blk, i64 %plen
+  call void @cr_copy(ptr %bp, ptr %msg, i64 %space)
+  call void @cr_sha512_block(ptr %h, ptr %blk)
+  %m_rest = getelementptr i8, ptr %msg, i64 %space
+  %l_rest = sub i64 %mlen, %space
+  call void @cr_sha512_finish(ptr %h, ptr %m_rest, i64 %l_rest, i64 %total, ptr %out64)
+  ret void
+short_all:
+  call void @cr_copy(ptr %blk, ptr %pref, i64 %plen)
+  %bp2 = getelementptr i8, ptr %blk, i64 %plen
+  call void @cr_copy(ptr %bp2, ptr %msg, i64 %mlen)
+  call void @cr_sha512_finish(ptr %h, ptr %blk, i64 %total, i64 %total, ptr %out64)
+  ret void
+}
+
+; Extended point layout: [20 x i64] = { X[0..4], Y[5..9], Z[10..14], T[15..19] }
+define internal void @ed_point_neutral(ptr %p) {
+entry:
+  %px = getelementptr i64, ptr %p, i64 0
+  %py = getelementptr i64, ptr %p, i64 5
+  %pz = getelementptr i64, ptr %p, i64 10
+  %pt = getelementptr i64, ptr %p, i64 15
+  call void @fe_zero(ptr %px)
+  call void @fe_one(ptr %py)
+  call void @fe_one(ptr %pz)
+  call void @fe_zero(ptr %pt)
+  ret void
+}
+
+define internal void @ed_point_base(ptr %p) {
+entry:
+  %px = getelementptr i64, ptr %p, i64 0
+  %py = getelementptr i64, ptr %p, i64 5
+  %pz = getelementptr i64, ptr %p, i64 10
+  %pt = getelementptr i64, ptr %p, i64 15
+  call void @fe_copy(ptr %px, ptr @.ed_Bx)
+  call void @fe_copy(ptr %py, ptr @.ed_By)
+  call void @fe_one(ptr %pz)
+  call void @fe_copy(ptr %pt, ptr @.ed_Bt)
+  ret void
+}
+
+define internal void @ed_point_copy(ptr %dst, ptr %src) {
+entry:
+  call void @cr_copy(ptr %dst, ptr %src, i64 160)
+  ret void
+}
+
+; Complete unified twisted Edwards addition (RFC 8032 §5.1.4)
+define internal void @ed_point_add(ptr %p1, ptr %p2, ptr %out) {
+entry:
+  %x1 = getelementptr i64, ptr %p1, i64 0
+  %y1 = getelementptr i64, ptr %p1, i64 5
+  %z1 = getelementptr i64, ptr %p1, i64 10
+  %t1 = getelementptr i64, ptr %p1, i64 15
+  %x2 = getelementptr i64, ptr %p2, i64 0
+  %y2 = getelementptr i64, ptr %p2, i64 5
+  %z2 = getelementptr i64, ptr %p2, i64 10
+  %t2 = getelementptr i64, ptr %p2, i64 15
+  %a0 = alloca [5 x i64], align 8
+  %a1 = alloca [5 x i64], align 8
+  %A  = alloca [5 x i64], align 8
+  %B  = alloca [5 x i64], align 8
+  %C  = alloca [5 x i64], align 8
+  %D  = alloca [5 x i64], align 8
+  %E  = alloca [5 x i64], align 8
+  %F  = alloca [5 x i64], align 8
+  %G  = alloca [5 x i64], align 8
+  %H  = alloca [5 x i64], align 8
+  call void @fe_sub(ptr %y1, ptr %x1, ptr %a0)
+  call void @fe_sub(ptr %y2, ptr %x2, ptr %a1)
+  call void @fe_mul(ptr %a0, ptr %a1, ptr %A)
+  call void @fe_add(ptr %y1, ptr %x1, ptr %a0)
+  call void @fe_add(ptr %y2, ptr %x2, ptr %a1)
+  call void @fe_mul(ptr %a0, ptr %a1, ptr %B)
+  call void @fe_mul(ptr %t1, ptr @.ed_d2, ptr %a0)
+  call void @fe_mul(ptr %a0, ptr %t2, ptr %C)
+  call void @fe_mul(ptr %z1, ptr %z2, ptr %a0)
+  call void @fe_add(ptr %a0, ptr %a0, ptr %D)
+  call void @fe_sub(ptr %B, ptr %A, ptr %E)
+  call void @fe_sub(ptr %D, ptr %C, ptr %F)
+  call void @fe_add(ptr %D, ptr %C, ptr %G)
+  call void @fe_add(ptr %B, ptr %A, ptr %H)
+  %ox = getelementptr i64, ptr %out, i64 0
+  %oy = getelementptr i64, ptr %out, i64 5
+  %oz = getelementptr i64, ptr %out, i64 10
+  %ot = getelementptr i64, ptr %out, i64 15
+  call void @fe_mul(ptr %E, ptr %F, ptr %ox)
+  call void @fe_mul(ptr %G, ptr %H, ptr %oy)
+  call void @fe_mul(ptr %F, ptr %G, ptr %oz)
+  call void @fe_mul(ptr %E, ptr %H, ptr %ot)
+  ret void
+}
+
+define internal void @ed_scalarmult(ptr %scalar32, ptr %base, ptr %out) {
+entry:
+  %acc = alloca [20 x i64], align 8
+  %cur = alloca [20 x i64], align 8
+  %tmp = alloca [20 x i64], align 8
+  call void @ed_point_neutral(ptr %acc)
+  call void @ed_point_copy(ptr %cur, ptr %base)
+  br label %loop
+loop:
+  %bit = phi i64 [ 0, %entry ], [ %nbit, %step ]
+  %c   = icmp slt i64 %bit, 256
+  br i1 %c, label %body, label %done
+body:
+  %bi  = lshr i64 %bit, 3
+  %si  = and i64 %bit, 7
+  %sp  = getelementptr i8, ptr %scalar32, i64 %bi
+  %sb  = load i8, ptr %sp
+  %s64 = zext i8 %sb to i64
+  %ss  = lshr i64 %s64, %si
+  %b   = and i64 %ss, 1
+  %is1 = icmp ne i64 %b, 0
+  br i1 %is1, label %do_add, label %step
+do_add:
+  call void @ed_point_add(ptr %acc, ptr %cur, ptr %tmp)
+  call void @ed_point_copy(ptr %acc, ptr %tmp)
+  br label %step
+step:
+  call void @ed_point_add(ptr %cur, ptr %cur, ptr %tmp)
+  call void @ed_point_copy(ptr %cur, ptr %tmp)
+  %nbit = add i64 %bit, 1
+  br label %loop
+done:
+  call void @ed_point_copy(ptr %out, ptr %acc)
+  ret void
+}
+
+define internal void @ed_point_encode(ptr %p, ptr %out32) {
+entry:
+  %px = getelementptr i64, ptr %p, i64 0
+  %py = getelementptr i64, ptr %p, i64 5
+  %pz = getelementptr i64, ptr %p, i64 10
+  %zinv = alloca [5 x i64], align 8
+  %x    = alloca [5 x i64], align 8
+  %y    = alloca [5 x i64], align 8
+  %xb   = alloca [32 x i8], align 8
+  call void @fe_inv(ptr %pz, ptr %zinv)
+  call void @fe_mul(ptr %px, ptr %zinv, ptr %x)
+  call void @fe_mul(ptr %py, ptr %zinv, ptr %y)
+  call void @fe_tobytes(ptr %y, ptr %out32)
+  call void @fe_tobytes(ptr %x, ptr %xb)
+  %x0   = load i8, ptr %xb
+  %xlsb = and i8 %x0, 1
+  %sbit = shl i8 %xlsb, 7
+  %o31p = getelementptr i8, ptr %out32, i64 31
+  %o31  = load i8, ptr %o31p
+  %o31n = or i8 %o31, %sbit
+  store i8 %o31n, ptr %o31p
+  ret void
+}
+
+; RFC 8032 §5.1.3 Point decompression (strict canonical y < p check)
+define internal i1 @ed_point_decode(ptr %in32, ptr %out) {
+entry:
+  %y     = alloca [5 x i64], align 8
+  %y_chk = alloca [32 x i8], align 8
+  %in_cl = alloca [32 x i8], align 8
+  %y2    = alloca [5 x i64], align 8
+  %one   = alloca [5 x i64], align 8
+  %u     = alloca [5 x i64], align 8
+  %v     = alloca [5 x i64], align 8
+  %v2    = alloca [5 x i64], align 8
+  %v3    = alloca [5 x i64], align 8
+  %v4    = alloca [5 x i64], align 8
+  %v7    = alloca [5 x i64], align 8
+  %uv7   = alloca [5 x i64], align 8
+  %uv3   = alloca [5 x i64], align 8
+  %pow   = alloca [5 x i64], align 8
+  %x     = alloca [5 x i64], align 8
+  %x2    = alloca [5 x i64], align 8
+  %vx2   = alloca [5 x i64], align 8
+  %neg_u = alloca [5 x i64], align 8
+  %xb    = alloca [32 x i8], align 8
+  ; Extract sign bit & verify canonical y < p
+  call void @cr_copy(ptr %in_cl, ptr %in32, i64 32)
+  %p31 = getelementptr i8, ptr %in_cl, i64 31
+  %b31 = load i8, ptr %p31
+  %sign_bit = lshr i8 %b31, 7
+  %b31c = and i8 %b31, 127
+  store i8 %b31c, ptr %p31
+  call void @fe_frombytes(ptr %in_cl, ptr %y)
+  call void @fe_tobytes(ptr %y, ptr %y_chk)
+  %y_diff = call i32 @cr_ct_memcmp(ptr %in_cl, ptr %y_chk, i64 32)
+  %y_bad  = icmp ne i32 %y_diff, 0
+  br i1 %y_bad, label %fail, label %comp_x
+fail:
+  ret i1 false
+comp_x:
+  call void @fe_one(ptr %one)
+  call void @fe_sq(ptr %y, ptr %y2)
+  call void @fe_sub(ptr %y2, ptr %one, ptr %u)       ; u = y^2 - 1
+  call void @fe_mul(ptr %y2, ptr @.ed_d, ptr %v)
+  call void @fe_add(ptr %v, ptr %one, ptr %v)        ; v = d*y^2 + 1
+  call void @fe_sq(ptr %v, ptr %v2)
+  call void @fe_mul(ptr %v2, ptr %v, ptr %v3)        ; v^3
+  call void @fe_sq(ptr %v2, ptr %v4)
+  call void @fe_mul(ptr %v4, ptr %v3, ptr %v7)       ; v^7
+  call void @fe_mul(ptr %u, ptr %v7, ptr %uv7)       ; u*v^7
+  call void @fe_pow22523(ptr %uv7, ptr %pow)         ; (u*v^7)^((p-5)/8)
+  call void @fe_mul(ptr %u, ptr %v3, ptr %uv3)       ; u*v^3
+  call void @fe_mul(ptr %uv3, ptr %pow, ptr %x)      ; x = u*v^3*(u*v^7)^((p-5)/8)
+  ; Check v*x^2 == u or v*x^2 == -u
+  call void @fe_sq(ptr %x, ptr %x2)
+  call void @fe_mul(ptr %v, ptr %x2, ptr %vx2)
+  %eq_u = call i1 @fe_equal(ptr %vx2, ptr %u)
+  br i1 %eq_u, label %x_ok, label %chk_negu
+chk_negu:
+  call void @fe_neg(ptr %u, ptr %neg_u)
+  %eq_nu = call i1 @fe_equal(ptr %vx2, ptr %neg_u)
+  br i1 %eq_nu, label %mul_sqrt, label %fail
+mul_sqrt:
+  call void @fe_mul(ptr %x, ptr @.ed_sqrtm1, ptr %x)
+  br label %x_ok
+x_ok:
+  %xz = call i1 @fe_is_zero(ptr %x)
+  %s1 = icmp ne i8 %sign_bit, 0
+  %bad_zero = and i1 %xz, %s1
+  br i1 %bad_zero, label %fail, label %fix_sign
+fix_sign:
+  call void @fe_tobytes(ptr %x, ptr %xb)
+  %x0 = load i8, ptr %xb
+  %xlsb = and i8 %x0, 1
+  %need_neg = icmp ne i8 %xlsb, %sign_bit
+  br i1 %need_neg, label %do_neg, label %store_pt
+do_neg:
+  call void @fe_neg(ptr %x, ptr %x)
+  br label %store_pt
+store_pt:
+  %ox = getelementptr i64, ptr %out, i64 0
+  %oy = getelementptr i64, ptr %out, i64 5
+  %oz = getelementptr i64, ptr %out, i64 10
+  %ot = getelementptr i64, ptr %out, i64 15
+  call void @fe_copy(ptr %ox, ptr %x)
+  call void @fe_copy(ptr %oy, ptr %y)
+  call void @fe_one(ptr %oz)
+  call void @fe_mul(ptr %x, ptr %y, ptr %ot)
+  ret i1 true
+}
+
+; Scalar mod L helpers (4x64-bit LE limbs, exact binary reduction, zero udiv i128)
+; Returns true if 256-bit unsigned a[0..3] >= L[0..3]
+define internal i1 @sc_ge_L(ptr %a4) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 3, %entry ], [ %ni, %eq_step ]
+  %c = icmp sge i64 %i, 0
+  br i1 %c, label %body, label %ret_true
+body:
+  %ap = getelementptr i64, ptr %a4, i64 %i
+  %lp = getelementptr [4 x i64], ptr @.ed_L, i64 0, i64 %i
+  %av = load i64, ptr %ap
+  %lv = load i64, ptr %lp
+  %gt = icmp ugt i64 %av, %lv
+  br i1 %gt, label %ret_true, label %chk_lt
+chk_lt:
+  %lt = icmp ult i64 %av, %lv
+  br i1 %lt, label %ret_false, label %eq_step
+eq_step:
+  %ni = sub i64 %i, 1
+  br label %loop
+ret_true:
+  ret i1 true
+ret_false:
+  ret i1 false
+}
+
+; Subtract L from 256-bit a[0..3] (in-place)
+define internal void @sc_sub_L(ptr %a4) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %ni, %body ]
+  %borrow = phi i128 [ 0, %entry ], [ %nborrow, %body ]
+  %c = icmp slt i64 %i, 4
+  br i1 %c, label %body, label %done
+body:
+  %ap = getelementptr i64, ptr %a4, i64 %i
+  %lp = getelementptr [4 x i64], ptr @.ed_L, i64 0, i64 %i
+  %av = load i64, ptr %ap
+  %lv = load i64, ptr %lp
+  %a128 = zext i64 %av to i128
+  %l128 = zext i64 %lv to i128
+  %sub0 = add i128 %l128, %borrow
+  %lt   = icmp ult i128 %a128, %sub0
+  %aext = add i128 %a128, 18446744073709551616
+  %ause = select i1 %lt, i128 %aext, i128 %a128
+  %diff = sub i128 %ause, %sub0
+  %lo   = trunc i128 %diff to i64
+  %nborrow = select i1 %lt, i128 1, i128 0
+  store i64 %lo, ptr %ap
+  %ni = add i64 %i, 1
+  br label %loop
+done:
+  ret void
+}
+
+; Reduce 512-bit LE bytes (in64) modulo L into 32-byte LE out32
+define internal void @sc_reduce64(ptr %in64, ptr %out32) {
+entry:
+  %rem = alloca [4 x i64], align 8
+  %r0 = getelementptr i64, ptr %rem, i64 0
+  %r1 = getelementptr i64, ptr %rem, i64 1
+  %r2 = getelementptr i64, ptr %rem, i64 2
+  %r3 = getelementptr i64, ptr %rem, i64 3
+  store i64 0, ptr %r0
+  store i64 0, ptr %r1
+  store i64 0, ptr %r2
+  store i64 0, ptr %r3
+  br label %bloop
+bloop:
+  %bit = phi i64 [ 511, %entry ], [ %nbit, %bnext ]
+  %c   = icmp sge i64 %bit, 0
+  br i1 %c, label %bbody, label %emit
+bbody:
+  ; Extract bit `bit` of in64
+  %by = lshr i64 %bit, 3
+  %si = and i64 %bit, 7
+  %ip = getelementptr i8, ptr %in64, i64 %by
+  %ib = load i8, ptr %ip
+  %i64 = zext i8 %ib to i64
+  %is = lshr i64 %i64, %si
+  %inbit = and i64 %is, 1
+  ; Shift rem[0..3] left by 1 and OR in inbit (note L < 2^253 so rem never overflows 256 bits)
+  %v0 = load i64, ptr %r0
+  %v1 = load i64, ptr %r1
+  %v2 = load i64, ptr %r2
+  %v3 = load i64, ptr %r3
+  %c0 = lshr i64 %v0, 63
+  %c1 = lshr i64 %v1, 63
+  %c2 = lshr i64 %v2, 63
+  %sh0 = shl i64 %v0, 1
+  %sh1 = shl i64 %v1, 1
+  %sh2 = shl i64 %v2, 1
+  %sh3 = shl i64 %v3, 1
+  %n0 = or i64 %sh0, %inbit
+  %n1 = or i64 %sh1, %c0
+  %n2 = or i64 %sh2, %c1
+  %n3 = or i64 %sh3, %c2
+  store i64 %n0, ptr %r0
+  store i64 %n1, ptr %r1
+  store i64 %n2, ptr %r2
+  store i64 %n3, ptr %r3
+  %ge = call i1 @sc_ge_L(ptr %rem)
+  br i1 %ge, label %do_sub, label %bnext
+do_sub:
+  call void @sc_sub_L(ptr %rem)
+  br label %bnext
+bnext:
+  %nbit = sub i64 %bit, 1
+  br label %bloop
+emit:
+  %f0 = load i64, ptr %r0
+  %f1 = load i64, ptr %r1
+  %f2 = load i64, ptr %r2
+  %f3 = load i64, ptr %r3
+  call void @cr_store_le64(ptr %out32, i64 %f0)
+  %o8  = getelementptr i8, ptr %out32, i64 8
+  %o16 = getelementptr i8, ptr %out32, i64 16
+  %o24 = getelementptr i8, ptr %out32, i64 24
+  call void @cr_store_le64(ptr %o8,  i64 %f1)
+  call void @cr_store_le64(ptr %o16, i64 %f2)
+  call void @cr_store_le64(ptr %o24, i64 %f3)
+  ret void
+}
+
+; out32 = (a32 * b32 + c32) mod L
+define internal void @sc_muladd(ptr %a32, ptr %b32, ptr %c32, ptr %out32) {
+entry:
+  %a  = alloca [4 x i64], align 8
+  %b  = alloca [4 x i64], align 8
+  %p  = alloca [8 x i64], align 8
+  %pb = alloca [64 x i8], align 8
+  call void @cr_zero(ptr %p, i64 64)
+  br label %load_ab
+load_ab:
+  %li = phi i64 [ 0, %entry ], [ %nli, %load_body ]
+  %lc = icmp slt i64 %li, 4
+  br i1 %lc, label %load_body, label %mul_outer
+load_body:
+  %off = shl i64 %li, 3
+  %ap = getelementptr i8, ptr %a32, i64 %off
+  %bp = getelementptr i8, ptr %b32, i64 %off
+  %cp = getelementptr i8, ptr %c32, i64 %off
+  %av = call i64 @cr_load_le64(ptr %ap)
+  %bv = call i64 @cr_load_le64(ptr %bp)
+  %cv = call i64 @cr_load_le64(ptr %cp)
+  %da = getelementptr i64, ptr %a, i64 %li
+  %db = getelementptr i64, ptr %b, i64 %li
+  %dp = getelementptr i64, ptr %p, i64 %li
+  store i64 %av, ptr %da
+  store i64 %bv, ptr %db
+  store i64 %cv, ptr %dp
+  %nli = add i64 %li, 1
+  br label %load_ab
+mul_outer:
+  %i = phi i64 [ 0, %load_ab ], [ %ni, %mul_onext ]
+  %oc = icmp slt i64 %i, 4
+  br i1 %oc, label %mul_obody, label %pack
+mul_obody:
+  %iap = getelementptr i64, ptr %a, i64 %i
+  %iav = load i64, ptr %iap
+  %a128 = zext i64 %iav to i128
+  br label %mul_inner
+mul_inner:
+  %j = phi i64 [ 0, %mul_obody ], [ %nj, %mul_ibody ]
+  %carry = phi i128 [ 0, %mul_obody ], [ %ncarry, %mul_ibody ]
+  %ic = icmp slt i64 %j, 4
+  br i1 %ic, label %mul_ibody, label %mul_onext
+mul_ibody:
+  %jbp = getelementptr i64, ptr %b, i64 %j
+  %jbv = load i64, ptr %jbp
+  %b128 = zext i64 %jbv to i128
+  %ij = add i64 %i, %j
+  %pp = getelementptr i64, ptr %p, i64 %ij
+  %pv = load i64, ptr %pp
+  %p128 = zext i64 %pv to i128
+  %pr = mul i128 %a128, %b128
+  %s0 = add i128 %pr, %p128
+  %s1 = add i128 %s0, %carry
+  %lo = trunc i128 %s1 to i64
+  %ncarry = lshr i128 %s1, 64
+  store i64 %lo, ptr %pp
+  %nj = add i64 %j, 1
+  br label %mul_inner
+mul_onext:
+  %i4 = add i64 %i, 4
+  %cp4 = getelementptr i64, ptr %p, i64 %i4
+  %cv4 = load i64, ptr %cp4
+  %c128 = zext i64 %cv4 to i128
+  %cs = add i128 %c128, %carry
+  %clo = trunc i128 %cs to i64
+  store i64 %clo, ptr %cp4
+  %ni = add i64 %i, 1
+  br label %mul_outer
+pack:
+  br label %ploop
+ploop:
+  %pi = phi i64 [ 0, %pack ], [ %npi, %pbody ]
+  %pc = icmp slt i64 %pi, 8
+  br i1 %pc, label %pbody, label %reduce
+pbody:
+  %wp = getelementptr i64, ptr %p, i64 %pi
+  %wv = load i64, ptr %wp
+  %bo = shl i64 %pi, 3
+  %bp2 = getelementptr i8, ptr %pb, i64 %bo
+  call void @cr_store_le64(ptr %bp2, i64 %wv)
+  %npi = add i64 %pi, 1
+  br label %ploop
+reduce:
+  call void @sc_reduce64(ptr %pb, ptr %out32)
+  ret void
+}
+
+define void @crypto_ed25519_pubkey(ptr %seed32, ptr %pub32) {
+entry:
+  %az = alloca [64 x i8], align 8
+  %B  = alloca [20 x i64], align 8
+  %A  = alloca [20 x i64], align 8
+  call void @crypto_sha512(ptr %seed32, i64 32, ptr %az)
+  ; Clamp lower 32 bytes
+  %a0 = load i8, ptr %az
+  %a0c = and i8 %a0, -8
+  store i8 %a0c, ptr %az
+  %ap31 = getelementptr i8, ptr %az, i64 31
+  %a31 = load i8, ptr %ap31
+  %a31a = and i8 %a31, 63
+  %a31b = or i8 %a31a, 64
+  store i8 %a31b, ptr %ap31
+  call void @ed_point_base(ptr %B)
+  call void @ed_scalarmult(ptr %az, ptr %B, ptr %A)
+  call void @ed_point_encode(ptr %A, ptr %pub32)
+  ret void
+}
+
+define void @crypto_ed25519_sign(ptr %seed32, ptr %msg, i64 %mlen, ptr %sig64) {
+entry:
+  %az   = alloca [64 x i8], align 8
+  %pub  = alloca [32 x i8], align 8
+  %rh   = alloca [64 x i8], align 8
+  %r    = alloca [32 x i8], align 8
+  %kh   = alloca [64 x i8], align 8
+  %k    = alloca [32 x i8], align 8
+  %ra   = alloca [64 x i8], align 8
+  %B    = alloca [20 x i64], align 8
+  %A    = alloca [20 x i64], align 8
+  %R    = alloca [20 x i64], align 8
+  call void @crypto_sha512(ptr %seed32, i64 32, ptr %az)
+  %a0 = load i8, ptr %az
+  %a0c = and i8 %a0, -8
+  store i8 %a0c, ptr %az
+  %ap31 = getelementptr i8, ptr %az, i64 31
+  %a31 = load i8, ptr %ap31
+  %a31a = and i8 %a31, 63
+  %a31b = or i8 %a31a, 64
+  store i8 %a31b, ptr %ap31
+  call void @ed_point_base(ptr %B)
+  call void @ed_scalarmult(ptr %az, ptr %B, ptr %A)
+  call void @ed_point_encode(ptr %A, ptr %pub)
+  ; r = SHA512(az[32..63] || msg) mod L
+  %pref = getelementptr i8, ptr %az, i64 32
+  call void @ed_sha512_2(ptr %pref, i64 32, ptr %msg, i64 %mlen, ptr %rh)
+  call void @sc_reduce64(ptr %rh, ptr %r)
+  ; R = [r]B, sig[0..31] = encode(R)
+  call void @ed_scalarmult(ptr %r, ptr %B, ptr %R)
+  call void @ed_point_encode(ptr %R, ptr %sig64)
+  ; k = SHA512(R || pub || msg) mod L
+  call void @cr_copy(ptr %ra, ptr %sig64, i64 32)
+  %ra32 = getelementptr i8, ptr %ra, i64 32
+  call void @cr_copy(ptr %ra32, ptr %pub, i64 32)
+  call void @ed_sha512_2(ptr %ra, i64 64, ptr %msg, i64 %mlen, ptr %kh)
+  call void @sc_reduce64(ptr %kh, ptr %k)
+  ; S = (k * a + r) mod L -> sig[32..63]
+  %sig32 = getelementptr i8, ptr %sig64, i64 32
+  call void @sc_muladd(ptr %k, ptr %az, ptr %r, ptr %sig32)
+  ret void
+}
+
+; Returns 1 if signature is valid, 0 if invalid.
+define i32 @crypto_ed25519_verify(ptr %pub32, ptr %msg, i64 %mlen, ptr %sig64) {
+entry:
+  %s4   = alloca [4 x i64], align 8
+  %A    = alloca [20 x i64], align 8
+  %R    = alloca [20 x i64], align 8
+  %B    = alloca [20 x i64], align 8
+  %sB   = alloca [20 x i64], align 8
+  %kA   = alloca [20 x i64], align 8
+  %rhs  = alloca [20 x i64], align 8
+  %ra   = alloca [64 x i8], align 8
+  %kh   = alloca [64 x i8], align 8
+  %k    = alloca [32 x i8], align 8
+  %lhs_b = alloca [32 x i8], align 8
+  %rhs_b = alloca [32 x i8], align 8
+  ; Check canonical S < L
+  %sig32 = getelementptr i8, ptr %sig64, i64 32
+  br label %load_s
+load_s:
+  %i = phi i64 [ 0, %entry ], [ %ni, %load_s_body ]
+  %c = icmp slt i64 %i, 4
+  br i1 %c, label %load_s_body, label %chk_s
+load_s_body:
+  %off = shl i64 %i, 3
+  %sp  = getelementptr i8, ptr %sig32, i64 %off
+  %sv  = call i64 @cr_load_le64(ptr %sp)
+  %dp  = getelementptr i64, ptr %s4, i64 %i
+  store i64 %sv, ptr %dp
+  %ni = add i64 %i, 1
+  br label %load_s
+chk_s:
+  %s_ge = call i1 @sc_ge_L(ptr %s4)
+  br i1 %s_ge, label %invalid, label %dec_a
+dec_a:
+  %a_ok = call i1 @ed_point_decode(ptr %pub32, ptr %A)
+  br i1 %a_ok, label %dec_r, label %invalid
+dec_r:
+  %r_ok = call i1 @ed_point_decode(ptr %sig64, ptr %R)
+  br i1 %r_ok, label %check_eq, label %invalid
+check_eq:
+  call void @cr_copy(ptr %ra, ptr %sig64, i64 32)
+  %ra32 = getelementptr i8, ptr %ra, i64 32
+  call void @cr_copy(ptr %ra32, ptr %pub32, i64 32)
+  call void @ed_sha512_2(ptr %ra, i64 64, ptr %msg, i64 %mlen, ptr %kh)
+  call void @sc_reduce64(ptr %kh, ptr %k)
+  call void @ed_point_base(ptr %B)
+  call void @ed_scalarmult(ptr %sig32, ptr %B, ptr %sB)
+  call void @ed_scalarmult(ptr %k, ptr %A, ptr %kA)
+  call void @ed_point_add(ptr %R, ptr %kA, ptr %rhs)
+  call void @ed_point_encode(ptr %sB, ptr %lhs_b)
+  call void @ed_point_encode(ptr %rhs, ptr %rhs_b)
+  %diff = call i32 @cr_ct_memcmp(ptr %lhs_b, ptr %rhs_b, i64 32)
+  %ok   = icmp eq i32 %diff, 0
+  %res  = select i1 %ok, i32 1, i32 0
+  ret i32 %res
+invalid:
+  ret i32 0
+}

@@ -70,6 +70,23 @@ declare i64  @jit_helper_interp_fallback(ptr, ptr, ptr)
 declare void @jit_helper_raise_badarith(ptr)
 declare i64  @jit_helper_box_float(ptr, i64)
 declare i64  @jit_helper_fconv_slow(ptr, i64, i64)
+declare i64  @jit_helper_map_put(ptr, i64, i64, i64, i64)
+declare i64  @jit_helper_map_get_elem(ptr, i64, i64)
+declare ptr  @jit_helper_make_fun_raw(ptr, ptr, i64, i64)
+declare i64  @jit_helper_call_fun(ptr, i64, i64)
+declare i64  @jit_helper_loop_rec(ptr)
+declare void @jit_helper_loop_rec_end(ptr)
+declare void @jit_helper_remove_message(ptr)
+declare void @jit_helper_timeout(ptr)
+declare i64  @jit_helper_wait_timeout(ptr, i64)
+declare i64  @jit_register_try_mod(ptr)
+declare void @jit_register_cp_map(ptr, ptr)
+declare i64  @jit_helper_catch_push(ptr, ptr, ptr, i64, ptr)
+declare void @jit_helper_catch_pop(ptr)
+declare void @jit_helper_catch_end_pop(ptr)
+declare void @jit_helper_raise_tagged(ptr, i64, i64)
+declare void @jit_helper_raise_try_clause(ptr, i64)
+declare void @jit_helper_raise_exc(ptr, i64, i64)
 
 ; =============================================================================
 ; Part 1: Pure LLVM IR AArch64 Machine-Code Instruction Encoders
@@ -783,6 +800,15 @@ entry:
   ret void
 }
 
+; Emit ADR Xd, <BEAM label> (records relocation kind 2 = ADR)
+define void @arm64_emit_adr_label(ptr %jb, i32 %rd, i64 %label) {
+entry:
+  %off = call i64 @jit_buf_cursor(ptr %jb)
+  call void @jit_buf_add_reloc(ptr %jb, i64 %off, i64 %label, i64 2)
+  call void @arm64_emit_adr(ptr %jb, i32 %rd, i32 0)
+  ret void
+}
+
 ; Patch a previously emitted B.cond at %patch_off to jump to current cursor
 define void @arm64_patch_bcond_here(ptr %jb, i64 %patch_off) {
 entry:
@@ -1154,6 +1180,8 @@ start_emit:
   %op_tmp = alloca %struct.BeamOp, align 8
   %has_unsupported = alloca i64, align 8
   store i64 0, ptr %has_unsupported, align 8
+  %has_try_op = alloca i64, align 8
+  store i64 0, ptr %has_try_op, align 8
   br label %decode_loop
 
 decode_loop:
@@ -1186,6 +1214,12 @@ read_opcode:
     i64 18,  label %op_deallocate
     i64 19,  label %op_return
     i64 20,  label %op_send
+    i64 21,  label %op_remove_message
+    i64 22,  label %op_timeout
+    i64 23,  label %op_loop_rec
+    i64 24,  label %op_loop_rec_end
+    i64 25,  label %op_wait
+    i64 26,  label %op_wait_timeout
     i64 39,  label %op_is_lt
     i64 40,  label %op_is_ge
     i64 41,  label %op_is_eq
@@ -1193,8 +1227,14 @@ read_opcode:
     i64 43,  label %op_is_eq_exact
     i64 44,  label %op_is_ne_exact
     i64 45,  label %op_is_integer
+    i64 46,  label %op_is_float
+    i64 47,  label %op_is_number
     i64 48,  label %op_is_atom
+    i64 49,  label %op_is_pid
+    i64 50,  label %op_is_reference
+    i64 51,  label %op_is_port
     i64 52,  label %op_is_nil
+    i64 53,  label %op_is_binary
     i64 55,  label %op_is_list
     i64 56,  label %op_is_nonempty_list
     i64 57,  label %op_is_tuple
@@ -1202,13 +1242,18 @@ read_opcode:
     i64 59,  label %op_select_val
     i64 60,  label %op_select_tuple_arity
     i64 61,  label %op_jump
+    i64 62,  label %op_catch
+    i64 63,  label %op_catch_end
     i64 64,  label %op_move
     i64 65,  label %op_get_list
     i64 66,  label %op_get_tuple_element
+    i64 67,  label %op_set_tuple_element
     i64 69,  label %op_put_list
     i64 72,  label %op_badmatch
     i64 73,  label %op_if_end
     i64 74,  label %op_case_end
+    i64 75,  label %op_call_fun
+    i64 77,  label %op_is_function
     i64 78,  label %op_call_ext_only
     i64 94,  label %op_fclearerror
     i64 95,  label %op_fcheckerror
@@ -1219,16 +1264,35 @@ read_opcode:
     i64 100, label %op_fmul
     i64 101, label %op_fdiv
     i64 102, label %op_fnegate
+    i64 104, label %op_try
+    i64 105, label %op_try_end
+    i64 106, label %op_try_case
+    i64 107, label %op_try_case_end
+    i64 108, label %op_raise
+    i64 114, label %op_is_boolean
+    i64 115, label %op_is_function2
     i64 124, label %op_gc_bif1
     i64 125, label %op_gc_bif2
+    i64 129, label %op_is_bitstr
     i64 136, label %op_trim
     i64 153, label %op_line
+    i64 154, label %op_put_map_assoc
+    i64 155, label %op_put_map_exact
+    i64 156, label %op_is_map
+    i64 157, label %op_has_map_fields
+    i64 158, label %op_get_map_elements
     i64 159, label %op_is_tagged_tuple
     i64 162, label %op_get_hd
     i64 163, label %op_get_tl
     i64 164, label %op_put_tuple2
     i64 169, label %op_swap
+    i64 171, label %op_make_fun3
     i64 172, label %op_init_yregs
+    i64 173, label %op_recv_marker_bind
+    i64 174, label %op_recv_marker_clear
+    i64 175, label %op_recv_marker_reserve
+    i64 176, label %op_recv_marker_use
+    i64 178, label %op_call_fun2
     i64 183, label %op_exec_line
     i64 184, label %op_debug_line
   ]
@@ -1266,6 +1330,14 @@ op_call:
   ; str x9, [x19, #96] (proc->cp)
   call void @arm64_emit_str(ptr %jb, i32 9, i32 19, i32 96)
   call void @arm64_emit_b_label(ptr %jb, i64 %c_lbl)
+  ; Record (jit_ret_addr -> bc_ret_ip) for OSR stack deoptimization on nested WAIT
+  %c_ret_off = call i64 @jit_buf_cursor(ptr %jb)
+  %c_bf = getelementptr %struct.JitBuffer, ptr %jb, i64 0, i32 0
+  %c_base = load ptr, ptr %c_bf, align 8
+  %c_jit_ret = getelementptr i8, ptr %c_base, i64 %c_ret_off
+  %c_bc_pos = load i64, ptr %pos, align 8
+  %c_bc_ret = getelementptr i8, ptr %code, i64 %c_bc_pos
+  call void @jit_register_cp_map(ptr %c_jit_ret, ptr %c_bc_ret)
   br label %decode_loop
 
 ; --- 5: call_last Arity Label Deallocate ---
@@ -2458,19 +2530,697 @@ gb2_generic:
 ; --- 72/73/74: badmatch / if_end / case_end ---
 op_badmatch:
   %r_bm0 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op0)
-  %bm_ip = getelementptr i8, ptr %code, i64 %cur_pos
-  call void @arm64_emit_interp_fallback(ptr %jb, ptr %mod, ptr %bm_ip)
+  call void @arm64_emit_load_op(ptr %jb, ptr %mod, ptr %op0, i32 2)
+  call void @arm64_emit_sync_out(ptr %jb)
+  call void @arm64_emit_mov_reg(ptr %jb, i32 0, i32 19)
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 1, i64 459) ; 'badmatch'
+  %bm_fn = ptrtoint ptr @jit_helper_raise_tagged to i64
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 9, i64 %bm_fn)
+  call void @arm64_emit_blr(ptr %jb, i32 9)
+  call void @arm64_emit_sync_in(ptr %jb)
+  call void @arm64_emit_b_fixed(ptr %jb, i64 56)
   br label %decode_loop
 
 op_if_end:
-  %ie_ip = getelementptr i8, ptr %code, i64 %cur_pos
-  call void @arm64_emit_interp_fallback(ptr %jb, ptr %mod, ptr %ie_ip)
+  call void @arm64_emit_sync_out(ptr %jb)
+  call void @arm64_emit_mov_reg(ptr %jb, i32 0, i32 19)
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 1, i64 203) ; 'error'
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 2, i64 651) ; 'if_clause'
+  %ie_fn = ptrtoint ptr @jit_helper_raise_exc to i64
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 9, i64 %ie_fn)
+  call void @arm64_emit_blr(ptr %jb, i32 9)
+  call void @arm64_emit_sync_in(ptr %jb)
+  call void @arm64_emit_b_fixed(ptr %jb, i64 56)
   br label %decode_loop
 
 op_case_end:
   %r_cse0 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op0)
-  %cse_ip = getelementptr i8, ptr %code, i64 %cur_pos
-  call void @arm64_emit_interp_fallback(ptr %jb, ptr %mod, ptr %cse_ip)
+  call void @arm64_emit_load_op(ptr %jb, ptr %mod, ptr %op0, i32 2)
+  call void @arm64_emit_sync_out(ptr %jb)
+  call void @arm64_emit_mov_reg(ptr %jb, i32 0, i32 19)
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 1, i64 587) ; 'case_clause'
+  %cse_fn = ptrtoint ptr @jit_helper_raise_tagged to i64
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 9, i64 %cse_fn)
+  call void @arm64_emit_blr(ptr %jb, i32 9)
+  call void @arm64_emit_sync_in(ptr %jb)
+  call void @arm64_emit_b_fixed(ptr %jb, i64 56)
+  br label %decode_loop
+
+; --- 21: remove_message ---
+op_remove_message:
+  call void @arm64_emit_sync_out(ptr %jb)
+  call void @arm64_emit_mov_reg(ptr %jb, i32 0, i32 19)
+  %rm_fn = ptrtoint ptr @jit_helper_remove_message to i64
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 9, i64 %rm_fn)
+  call void @arm64_emit_blr(ptr %jb, i32 9)
+  call void @arm64_emit_sync_in(ptr %jb)
+  br label %decode_loop
+
+; --- 22: timeout ---
+op_timeout:
+  call void @arm64_emit_sync_out(ptr %jb)
+  call void @arm64_emit_mov_reg(ptr %jb, i32 0, i32 19)
+  %to_fn = ptrtoint ptr @jit_helper_timeout to i64
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 9, i64 %to_fn)
+  call void @arm64_emit_blr(ptr %jb, i32 9)
+  call void @arm64_emit_sync_in(ptr %jb)
+  br label %decode_loop
+
+; --- 23: loop_rec Fail Dst ---
+op_loop_rec:
+  %r_lr0 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op0)
+  %r_lr1 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op1)
+  %lr_fail_p = getelementptr %struct.BeamOp, ptr %op0, i64 0, i32 1
+  %lr_fail = load i64, ptr %lr_fail_p, align 8
+  call void @arm64_emit_sync_out(ptr %jb)
+  call void @arm64_emit_mov_reg(ptr %jb, i32 0, i32 19)
+  %lr_fn = ptrtoint ptr @jit_helper_loop_rec to i64
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 9, i64 %lr_fn)
+  call void @arm64_emit_blr(ptr %jb, i32 9)
+  call void @arm64_emit_sync_in(ptr %jb)
+  call void @arm64_emit_cbnz(ptr %jb, i32 0, i32 8)
+  call void @arm64_emit_b_label(ptr %jb, i64 %lr_fail)
+  ; Load matched msg from xregs[255] (offset 255*8 = 2040) -> Dst
+  call void @arm64_emit_ldr(ptr %jb, i32 9, i32 23, i32 2040)
+  call void @arm64_emit_store_op(ptr %jb, ptr %op1, i32 9)
+  br label %decode_loop
+
+; --- 24: loop_rec_end Label ---
+op_loop_rec_end:
+  %r_lre0 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op0)
+  %lre_lbl_p = getelementptr %struct.BeamOp, ptr %op0, i64 0, i32 1
+  %lre_lbl = load i64, ptr %lre_lbl_p, align 8
+  call void @arm64_emit_sync_out(ptr %jb)
+  call void @arm64_emit_mov_reg(ptr %jb, i32 0, i32 19)
+  %lre_fn = ptrtoint ptr @jit_helper_loop_rec_end to i64
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 9, i64 %lre_fn)
+  call void @arm64_emit_blr(ptr %jb, i32 9)
+  call void @arm64_emit_sync_in(ptr %jb)
+  call void @arm64_emit_b_label(ptr %jb, i64 %lre_lbl)
+  br label %decode_loop
+
+; --- 25: wait Label ---
+op_wait:
+  %r_w0 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op0)
+  %w_lbl_p = getelementptr %struct.BeamOp, ptr %op0, i64 0, i32 1
+  %w_lbl = load i64, ptr %w_lbl_p, align 8
+  ; adr x0, +12 (.w_resume); str x0, [x19, #104]; b epilogue_wait (48)
+  call void @arm64_emit_adr(ptr %jb, i32 0, i32 12)
+  call void @arm64_emit_str(ptr %jb, i32 0, i32 19, i32 104)
+  call void @arm64_emit_b_fixed(ptr %jb, i64 48)
+  ; .w_resume (valid i64(ptr) entry point!): adr x1, <w_lbl>; b trampoline (0)
+  call void @arm64_emit_adr_label(ptr %jb, i32 1, i64 %w_lbl)
+  call void @arm64_emit_b_fixed(ptr %jb, i64 0)
+  br label %decode_loop
+
+; --- 26: wait_timeout Label Timeout ---
+op_wait_timeout:
+  %r_wt0 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op0)
+  %r_wt1 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op1)
+  %wt_lbl_p = getelementptr %struct.BeamOp, ptr %op0, i64 0, i32 1
+  %wt_lbl = load i64, ptr %wt_lbl_p, align 8
+  call void @arm64_emit_load_op(ptr %jb, ptr %mod, ptr %op1, i32 1)
+  call void @arm64_emit_sync_out(ptr %jb)
+  call void @arm64_emit_mov_reg(ptr %jb, i32 0, i32 19)
+  %wt_fn = ptrtoint ptr @jit_helper_wait_timeout to i64
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 9, i64 %wt_fn)
+  call void @arm64_emit_blr(ptr %jb, i32 9)
+  call void @arm64_emit_sync_in(ptr %jb)
+  ; If x0 == 0 -> timed out, skip 5 insns (20 bytes -> +24) to continue!
+  call void @arm64_emit_cbz(ptr %jb, i32 0, i32 24)
+  call void @arm64_emit_adr(ptr %jb, i32 0, i32 12)
+  call void @arm64_emit_str(ptr %jb, i32 0, i32 19, i32 104)
+  call void @arm64_emit_b_fixed(ptr %jb, i64 48)
+  call void @arm64_emit_adr_label(ptr %jb, i32 1, i64 %wt_lbl)
+  call void @arm64_emit_b_fixed(ptr %jb, i64 0)
+  br label %decode_loop
+
+; --- 173..176: recv_marker_* ---
+op_recv_marker_bind:
+  %r_rmb0 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op0)
+  %r_rmb1 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op1)
+  br label %decode_loop
+
+op_recv_marker_clear:
+  %r_rmc0 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op0)
+  br label %decode_loop
+
+op_recv_marker_reserve:
+  %r_rmr0 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op0)
+  call void @arm64_emit_movz(ptr %jb, i32 9, i32 59, i32 0)
+  call void @arm64_emit_store_op(ptr %jb, ptr %op0, i32 9)
+  br label %decode_loop
+
+op_recv_marker_use:
+  %r_rmu0 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op0)
+  call void @arm64_emit_sync_out(ptr %jb)
+  call void @arm64_emit_mov_reg(ptr %jb, i32 0, i32 19)
+  %rmu_fn = ptrtoint ptr @jit_helper_timeout to i64
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 9, i64 %rmu_fn)
+  call void @arm64_emit_blr(ptr %jb, i32 9)
+  call void @arm64_emit_sync_in(ptr %jb)
+  br label %decode_loop
+
+; --- Extra Type Guards (46, 47, 49, 50, 51, 53, 114, 129) ---
+op_is_float:
+  %r_if0 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op0)
+  %r_if1 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op1)
+  %if_fail_p = getelementptr %struct.BeamOp, ptr %op0, i64 0, i32 1
+  %if_fail = load i64, ptr %if_fail_p, align 8
+  call void @arm64_emit_load_op(ptr %jb, ptr %mod, ptr %op1, i32 9)
+  call void @arm64_emit_movz(ptr %jb, i32 10, i32 3, i32 0)
+  call void @arm64_emit_and_reg(ptr %jb, i32 11, i32 9, i32 10)
+  call void @arm64_emit_movz(ptr %jb, i32 10, i32 2, i32 0)
+  call void @arm64_emit_cmp_reg(ptr %jb, i32 11, i32 10)
+  call void @arm64_emit_bcond_label(ptr %jb, i32 1, i64 %if_fail)
+  call void @arm64_emit_sub_imm(ptr %jb, i32 9, i32 9, i32 2)
+  call void @arm64_emit_ldr(ptr %jb, i32 9, i32 9, i32 0)
+  call void @arm64_emit_movz(ptr %jb, i32 10, i32 63, i32 0)
+  call void @arm64_emit_and_reg(ptr %jb, i32 9, i32 9, i32 10)
+  call void @arm64_emit_movz(ptr %jb, i32 10, i32 24, i32 0) ; 0x18 FLOAT
+  call void @arm64_emit_cmp_reg(ptr %jb, i32 9, i32 10)
+  call void @arm64_emit_bcond_label(ptr %jb, i32 1, i64 %if_fail)
+  br label %decode_loop
+
+op_is_number:
+  %r_inm0 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op0)
+  %r_inm1 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op1)
+  %inm_fail_p = getelementptr %struct.BeamOp, ptr %op0, i64 0, i32 1
+  %inm_fail = load i64, ptr %inm_fail_p, align 8
+  call void @arm64_emit_load_op(ptr %jb, ptr %mod, ptr %op1, i32 9)
+  call void @arm64_emit_movz(ptr %jb, i32 10, i32 15, i32 0)
+  call void @arm64_emit_and_reg(ptr %jb, i32 11, i32 9, i32 10)
+  call void @arm64_emit_cmp_reg(ptr %jb, i32 11, i32 10)
+  %inm_ok1 = call i64 @jit_buf_cursor(ptr %jb)
+  call void @arm64_emit_b_cond(ptr %jb, i32 0, i32 0)
+  call void @arm64_emit_movz(ptr %jb, i32 10, i32 3, i32 0)
+  call void @arm64_emit_and_reg(ptr %jb, i32 11, i32 9, i32 10)
+  call void @arm64_emit_movz(ptr %jb, i32 10, i32 2, i32 0)
+  call void @arm64_emit_cmp_reg(ptr %jb, i32 11, i32 10)
+  call void @arm64_emit_bcond_label(ptr %jb, i32 1, i64 %inm_fail)
+  call void @arm64_emit_sub_imm(ptr %jb, i32 9, i32 9, i32 2)
+  call void @arm64_emit_ldr(ptr %jb, i32 9, i32 9, i32 0)
+  call void @arm64_emit_movz(ptr %jb, i32 10, i32 63, i32 0)
+  call void @arm64_emit_and_reg(ptr %jb, i32 11, i32 9, i32 10)
+  call void @arm64_emit_movz(ptr %jb, i32 10, i32 24, i32 0) ; FLOAT
+  call void @arm64_emit_cmp_reg(ptr %jb, i32 11, i32 10)
+  %inm_ok2 = call i64 @jit_buf_cursor(ptr %jb)
+  call void @arm64_emit_b_cond(ptr %jb, i32 0, i32 0)
+  call void @arm64_emit_movz(ptr %jb, i32 10, i32 59, i32 0) ; POS_BIG/NEG_BIG
+  call void @arm64_emit_and_reg(ptr %jb, i32 11, i32 9, i32 10)
+  call void @arm64_emit_movz(ptr %jb, i32 10, i32 8, i32 0)
+  call void @arm64_emit_cmp_reg(ptr %jb, i32 11, i32 10)
+  call void @arm64_emit_bcond_label(ptr %jb, i32 1, i64 %inm_fail)
+  call void @arm64_patch_bcond_here(ptr %jb, i64 %inm_ok1)
+  call void @arm64_patch_bcond_here(ptr %jb, i64 %inm_ok2)
+  br label %decode_loop
+
+op_is_pid:
+  %r_ipd0 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op0)
+  %r_ipd1 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op1)
+  %ipd_fail_p = getelementptr %struct.BeamOp, ptr %op0, i64 0, i32 1
+  %ipd_fail = load i64, ptr %ipd_fail_p, align 8
+  call void @arm64_emit_load_op(ptr %jb, ptr %mod, ptr %op1, i32 9)
+  call void @arm64_emit_movz(ptr %jb, i32 10, i32 15, i32 0)
+  call void @arm64_emit_and_reg(ptr %jb, i32 9, i32 9, i32 10)
+  call void @arm64_emit_movz(ptr %jb, i32 10, i32 3, i32 0) ; TAG_IMMED1_PID = 0x3
+  call void @arm64_emit_cmp_reg(ptr %jb, i32 9, i32 10)
+  call void @arm64_emit_bcond_label(ptr %jb, i32 1, i64 %ipd_fail)
+  br label %decode_loop
+
+op_is_reference:
+  %r_irf0 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op0)
+  %r_irf1 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op1)
+  %irf_fail_p = getelementptr %struct.BeamOp, ptr %op0, i64 0, i32 1
+  %irf_fail = load i64, ptr %irf_fail_p, align 8
+  call void @arm64_emit_load_op(ptr %jb, ptr %mod, ptr %op1, i32 9)
+  call void @arm64_emit_movz(ptr %jb, i32 10, i32 63, i32 0)
+  call void @arm64_emit_and_reg(ptr %jb, i32 9, i32 9, i32 10)
+  call void @arm64_emit_movz(ptr %jb, i32 10, i32 43, i32 0) ; TAG_IMMED2_REF = 0x2B
+  call void @arm64_emit_cmp_reg(ptr %jb, i32 9, i32 10)
+  call void @arm64_emit_bcond_label(ptr %jb, i32 1, i64 %irf_fail)
+  br label %decode_loop
+
+op_is_port:
+  %r_ipt0 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op0)
+  %r_ipt1 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op1)
+  %ipt_fail_p = getelementptr %struct.BeamOp, ptr %op0, i64 0, i32 1
+  %ipt_fail = load i64, ptr %ipt_fail_p, align 8
+  call void @arm64_emit_load_op(ptr %jb, ptr %mod, ptr %op1, i32 9)
+  call void @arm64_emit_movz(ptr %jb, i32 10, i32 15, i32 0)
+  call void @arm64_emit_and_reg(ptr %jb, i32 9, i32 9, i32 10)
+  call void @arm64_emit_movz(ptr %jb, i32 10, i32 7, i32 0) ; TAG_IMMED1_PORT = 0x7
+  call void @arm64_emit_cmp_reg(ptr %jb, i32 9, i32 10)
+  call void @arm64_emit_bcond_label(ptr %jb, i32 1, i64 %ipt_fail)
+  br label %decode_loop
+
+op_is_binary:
+  br label %op_is_bitstr
+
+op_is_bitstr:
+  %r_ib0 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op0)
+  %r_ib1 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op1)
+  %ib_fail_p = getelementptr %struct.BeamOp, ptr %op0, i64 0, i32 1
+  %ib_fail = load i64, ptr %ib_fail_p, align 8
+  call void @arm64_emit_load_op(ptr %jb, ptr %mod, ptr %op1, i32 9)
+  call void @arm64_emit_movz(ptr %jb, i32 10, i32 3, i32 0)
+  call void @arm64_emit_and_reg(ptr %jb, i32 11, i32 9, i32 10)
+  call void @arm64_emit_movz(ptr %jb, i32 10, i32 2, i32 0)
+  call void @arm64_emit_cmp_reg(ptr %jb, i32 11, i32 10)
+  call void @arm64_emit_bcond_label(ptr %jb, i32 1, i64 %ib_fail)
+  call void @arm64_emit_sub_imm(ptr %jb, i32 9, i32 9, i32 2)
+  call void @arm64_emit_ldr(ptr %jb, i32 9, i32 9, i32 0)
+  ; Binary headers: 0x20 (HEAP_BITS), 0x24 (SUB_BITS), 0x28 (BIN_REF), NOT 0x2C (MAP)!
+  call void @arm64_emit_movz(ptr %jb, i32 10, i32 63, i32 0)
+  call void @arm64_emit_and_reg(ptr %jb, i32 9, i32 9, i32 10)
+  call void @arm64_emit_movz(ptr %jb, i32 10, i32 44, i32 0) ; reject 0x2C (MAP)
+  call void @arm64_emit_cmp_reg(ptr %jb, i32 9, i32 10)
+  call void @arm64_emit_bcond_label(ptr %jb, i32 0, i64 %ib_fail) ; b.eq fail
+  call void @arm64_emit_movz(ptr %jb, i32 10, i32 51, i32 0) ; 0x33
+  call void @arm64_emit_and_reg(ptr %jb, i32 9, i32 9, i32 10)
+  call void @arm64_emit_movz(ptr %jb, i32 10, i32 32, i32 0) ; 0x20
+  call void @arm64_emit_cmp_reg(ptr %jb, i32 9, i32 10)
+  call void @arm64_emit_bcond_label(ptr %jb, i32 1, i64 %ib_fail)
+  br label %decode_loop
+
+op_is_boolean:
+  %r_ibl0 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op0)
+  %r_ibl1 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op1)
+  %ibl_fail_p = getelementptr %struct.BeamOp, ptr %op0, i64 0, i32 1
+  %ibl_fail = load i64, ptr %ibl_fail_p, align 8
+  call void @arm64_emit_load_op(ptr %jb, ptr %mod, ptr %op1, i32 9)
+  call void @arm64_emit_movz(ptr %jb, i32 10, i32 11, i32 0) ; 'false' = 0x0B
+  call void @arm64_emit_cmp_reg(ptr %jb, i32 9, i32 10)
+  %ibl_ok = call i64 @jit_buf_cursor(ptr %jb)
+  call void @arm64_emit_b_cond(ptr %jb, i32 0, i32 0)
+  call void @arm64_emit_movz(ptr %jb, i32 10, i32 75, i32 0) ; 'true' = 0x4B
+  call void @arm64_emit_cmp_reg(ptr %jb, i32 9, i32 10)
+  call void @arm64_emit_bcond_label(ptr %jb, i32 1, i64 %ibl_fail)
+  call void @arm64_patch_bcond_here(ptr %jb, i64 %ibl_ok)
+  br label %decode_loop
+
+; --- 67: set_tuple_element Val Tuple Idx ---
+op_set_tuple_element:
+  %r_ste0 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op0)
+  %r_ste1 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op1)
+  %r_ste2 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op2)
+  %ste_idx_p = getelementptr %struct.BeamOp, ptr %op2, i64 0, i32 1
+  %ste_idx = load i64, ptr %ste_idx_p, align 8
+  %ste_off64 = add i64 %ste_idx, 1
+  %ste_bytes64 = mul i64 %ste_off64, 8
+  %ste_bytes = trunc i64 %ste_bytes64 to i32
+  call void @arm64_emit_load_op(ptr %jb, ptr %mod, ptr %op0, i32 10)
+  call void @arm64_emit_load_op(ptr %jb, ptr %mod, ptr %op1, i32 9)
+  call void @arm64_emit_sub_imm(ptr %jb, i32 9, i32 9, i32 2)
+  call void @arm64_emit_str(ptr %jb, i32 10, i32 9, i32 %ste_bytes)
+  br label %decode_loop
+
+; --- Maps (154, 155, 156, 157, 158) ---
+op_is_map:
+  %r_im0 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op0)
+  %r_im1 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op1)
+  %im_fail_p = getelementptr %struct.BeamOp, ptr %op0, i64 0, i32 1
+  %im_fail = load i64, ptr %im_fail_p, align 8
+  call void @arm64_emit_load_op(ptr %jb, ptr %mod, ptr %op1, i32 9)
+  call void @arm64_emit_movz(ptr %jb, i32 10, i32 3, i32 0)
+  call void @arm64_emit_and_reg(ptr %jb, i32 11, i32 9, i32 10)
+  call void @arm64_emit_movz(ptr %jb, i32 10, i32 2, i32 0)
+  call void @arm64_emit_cmp_reg(ptr %jb, i32 11, i32 10)
+  call void @arm64_emit_bcond_label(ptr %jb, i32 1, i64 %im_fail)
+  call void @arm64_emit_sub_imm(ptr %jb, i32 9, i32 9, i32 2)
+  call void @arm64_emit_ldr(ptr %jb, i32 9, i32 9, i32 0)
+  call void @arm64_emit_movz(ptr %jb, i32 10, i32 63, i32 0)
+  call void @arm64_emit_and_reg(ptr %jb, i32 9, i32 9, i32 10)
+  call void @arm64_emit_movz(ptr %jb, i32 10, i32 44, i32 0) ; 0x2C MAP
+  call void @arm64_emit_cmp_reg(ptr %jb, i32 9, i32 10)
+  call void @arm64_emit_bcond_label(ptr %jb, i32 1, i64 %im_fail)
+  br label %decode_loop
+
+op_put_map_assoc:
+  br label %put_map_common
+op_put_map_exact:
+  br label %put_map_common
+
+put_map_common:
+  %pm_is_ex = phi i64 [ 0, %op_put_map_assoc ], [ 1, %op_put_map_exact ]
+  %r_pm0 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op0) ; Fail
+  %r_pm1 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op1) ; Src
+  %r_pm2 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op2) ; Dst
+  %r_pm3 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op3) ; Live
+  %r_pm4 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op4) ; List
+  %pm_fail_p = getelementptr %struct.BeamOp, ptr %op0, i64 0, i32 1
+  %pm_fail = load i64, ptr %pm_fail_p, align 8
+  %pm_cnt_p = getelementptr %struct.BeamOp, ptr %op4, i64 0, i32 1
+  %pm_cnt = load i64, ptr %pm_cnt_p, align 8
+  %pm_pairs = lshr i64 %pm_cnt, 1
+  call void @arm64_emit_load_op(ptr %jb, ptr %mod, ptr %op1, i32 9)
+  call void @arm64_emit_str(ptr %jb, i32 9, i32 23, i32 2032) ; root cur map in xregs[254] for GC!
+  br label %pm_loop
+
+pm_loop:
+  %pmi = phi i64 [ 0, %put_map_common ], [ %pmi_next, %pm_body ]
+  %pm_cond = icmp ult i64 %pmi, %pm_pairs
+  br i1 %pm_cond, label %pm_body, label %pm_done
+
+pm_body:
+  %r_pmk = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op5)
+  %r_pmv = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op_tmp)
+  call void @arm64_emit_load_op(ptr %jb, ptr %mod, ptr %op5, i32 2)
+  call void @arm64_emit_load_op(ptr %jb, ptr %mod, ptr %op_tmp, i32 3)
+  call void @arm64_emit_sync_out(ptr %jb)
+  call void @arm64_emit_mov_reg(ptr %jb, i32 0, i32 19)
+  call void @arm64_emit_ldr(ptr %jb, i32 1, i32 23, i32 2032) ; reload GC-rooted cur map
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 4, i64 %pm_is_ex)
+  %pm_fn = ptrtoint ptr @jit_helper_map_put to i64
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 9, i64 %pm_fn)
+  call void @arm64_emit_blr(ptr %jb, i32 9)
+  call void @arm64_emit_sync_in(ptr %jb)
+  call void @arm64_emit_bif_fail_check(ptr %jb, i64 %pm_fail)
+  call void @arm64_emit_str(ptr %jb, i32 0, i32 23, i32 2032)
+  %pmi_next = add i64 %pmi, 1
+  br label %pm_loop
+
+pm_done:
+  call void @arm64_emit_ldr(ptr %jb, i32 9, i32 23, i32 2032)
+  call void @arm64_emit_movz(ptr %jb, i32 10, i32 59, i32 0)
+  call void @arm64_emit_str(ptr %jb, i32 10, i32 23, i32 2032) ; clear root
+  call void @arm64_emit_store_op(ptr %jb, ptr %op2, i32 9)
+  br label %decode_loop
+
+op_has_map_fields:
+  %r_hm0 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op0) ; Fail
+  %r_hm1 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op1) ; Src
+  %r_hm2 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op2) ; List
+  %hm_fail_p = getelementptr %struct.BeamOp, ptr %op0, i64 0, i32 1
+  %hm_fail = load i64, ptr %hm_fail_p, align 8
+  %hm_cnt_p = getelementptr %struct.BeamOp, ptr %op2, i64 0, i32 1
+  %hm_cnt = load i64, ptr %hm_cnt_p, align 8
+  call void @arm64_emit_load_op(ptr %jb, ptr %mod, ptr %op1, i32 24)
+  br label %hm_loop
+
+hm_loop:
+  %hmi = phi i64 [ 0, %op_has_map_fields ], [ %hmi_next, %hm_body ]
+  %hm_cond = icmp ult i64 %hmi, %hm_cnt
+  br i1 %hm_cond, label %hm_body, label %decode_loop
+
+hm_body:
+  %r_hmk = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op_tmp)
+  call void @arm64_emit_load_op(ptr %jb, ptr %mod, ptr %op_tmp, i32 2)
+  call void @arm64_emit_sync_out(ptr %jb)
+  call void @arm64_emit_mov_reg(ptr %jb, i32 0, i32 19)
+  call void @arm64_emit_mov_reg(ptr %jb, i32 1, i32 24)
+  %hm_fn = ptrtoint ptr @jit_helper_map_get_elem to i64
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 9, i64 %hm_fn)
+  call void @arm64_emit_blr(ptr %jb, i32 9)
+  call void @arm64_emit_sync_in(ptr %jb)
+  call void @arm64_emit_cbnz(ptr %jb, i32 0, i32 8)
+  call void @arm64_emit_b_label(ptr %jb, i64 %hm_fail)
+  %hmi_next = add i64 %hmi, 1
+  br label %hm_loop
+
+op_get_map_elements:
+  %r_gm0 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op0) ; Fail
+  %r_gm1 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op1) ; Src
+  %r_gm2 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op2) ; List
+  %gm_fail_p = getelementptr %struct.BeamOp, ptr %op0, i64 0, i32 1
+  %gm_fail = load i64, ptr %gm_fail_p, align 8
+  %gm_cnt_p = getelementptr %struct.BeamOp, ptr %op2, i64 0, i32 1
+  %gm_cnt = load i64, ptr %gm_cnt_p, align 8
+  %gm_pairs = lshr i64 %gm_cnt, 1
+  call void @arm64_emit_load_op(ptr %jb, ptr %mod, ptr %op1, i32 24)
+  br label %gm_loop
+
+gm_loop:
+  %gmi = phi i64 [ 0, %op_get_map_elements ], [ %gmi_next, %gm_body ]
+  %gm_cond = icmp ult i64 %gmi, %gm_pairs
+  br i1 %gm_cond, label %gm_body, label %decode_loop
+
+gm_body:
+  %r_gmk = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op3)
+  %r_gmd = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op4)
+  call void @arm64_emit_load_op(ptr %jb, ptr %mod, ptr %op3, i32 2)
+  call void @arm64_emit_sync_out(ptr %jb)
+  call void @arm64_emit_mov_reg(ptr %jb, i32 0, i32 19)
+  call void @arm64_emit_mov_reg(ptr %jb, i32 1, i32 24)
+  %gm_fn = ptrtoint ptr @jit_helper_map_get_elem to i64
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 9, i64 %gm_fn)
+  call void @arm64_emit_blr(ptr %jb, i32 9)
+  call void @arm64_emit_sync_in(ptr %jb)
+  call void @arm64_emit_cbnz(ptr %jb, i32 0, i32 8)
+  call void @arm64_emit_b_label(ptr %jb, i64 %gm_fail)
+  call void @arm64_emit_ldr(ptr %jb, i32 9, i32 23, i32 2040) ; xregs[255]
+  call void @arm64_emit_store_op(ptr %jb, ptr %op4, i32 9)
+  %gmi_next = add i64 %gmi, 1
+  br label %gm_loop
+
+; --- Closures (75, 77, 115, 171, 178) ---
+op_is_function:
+  %r_ifn0 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op0)
+  %r_ifn1 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op1)
+  %ifn_fail_p = getelementptr %struct.BeamOp, ptr %op0, i64 0, i32 1
+  %ifn_fail = load i64, ptr %ifn_fail_p, align 8
+  call void @arm64_emit_load_op(ptr %jb, ptr %mod, ptr %op1, i32 9)
+  call void @arm64_emit_movz(ptr %jb, i32 10, i32 3, i32 0)
+  call void @arm64_emit_and_reg(ptr %jb, i32 11, i32 9, i32 10)
+  call void @arm64_emit_movz(ptr %jb, i32 10, i32 2, i32 0)
+  call void @arm64_emit_cmp_reg(ptr %jb, i32 11, i32 10)
+  call void @arm64_emit_bcond_label(ptr %jb, i32 1, i64 %ifn_fail)
+  call void @arm64_emit_sub_imm(ptr %jb, i32 9, i32 9, i32 2)
+  call void @arm64_emit_ldr(ptr %jb, i32 9, i32 9, i32 0)
+  call void @arm64_emit_movz(ptr %jb, i32 10, i32 63, i32 0)
+  call void @arm64_emit_and_reg(ptr %jb, i32 9, i32 9, i32 10)
+  call void @arm64_emit_movz(ptr %jb, i32 10, i32 20, i32 0) ; 0x14 FUN
+  call void @arm64_emit_cmp_reg(ptr %jb, i32 9, i32 10)
+  call void @arm64_emit_bcond_label(ptr %jb, i32 1, i64 %ifn_fail)
+  br label %decode_loop
+
+op_is_function2:
+  %r_if20 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op0)
+  %r_if21 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op1)
+  %r_if22 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op2)
+  %if2_fail_p = getelementptr %struct.BeamOp, ptr %op0, i64 0, i32 1
+  %if2_fail = load i64, ptr %if2_fail_p, align 8
+  call void @arm64_emit_load_op(ptr %jb, ptr %mod, ptr %op1, i32 9)
+  call void @arm64_emit_movz(ptr %jb, i32 10, i32 3, i32 0)
+  call void @arm64_emit_and_reg(ptr %jb, i32 11, i32 9, i32 10)
+  call void @arm64_emit_movz(ptr %jb, i32 10, i32 2, i32 0)
+  call void @arm64_emit_cmp_reg(ptr %jb, i32 11, i32 10)
+  call void @arm64_emit_bcond_label(ptr %jb, i32 1, i64 %if2_fail)
+  call void @arm64_emit_sub_imm(ptr %jb, i32 9, i32 9, i32 2)
+  call void @arm64_emit_ldr(ptr %jb, i32 11, i32 9, i32 0)
+  call void @arm64_emit_movz(ptr %jb, i32 10, i32 63, i32 0)
+  call void @arm64_emit_and_reg(ptr %jb, i32 11, i32 11, i32 10)
+  call void @arm64_emit_movz(ptr %jb, i32 10, i32 20, i32 0)
+  call void @arm64_emit_cmp_reg(ptr %jb, i32 11, i32 10)
+  call void @arm64_emit_bcond_label(ptr %jb, i32 1, i64 %if2_fail)
+  ; Check arity: (meta & 0xFFFFFFFF) == untagged(Arity)
+  call void @arm64_emit_ldr(ptr %jb, i32 11, i32 9, i32 8)
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 10, i64 4294967295)
+  call void @arm64_emit_and_reg(ptr %jb, i32 11, i32 11, i32 10)
+  call void @arm64_emit_load_op(ptr %jb, ptr %mod, ptr %op2, i32 10)
+  call void @arm64_emit_asr_imm(ptr %jb, i32 10, i32 10, i32 4)
+  call void @arm64_emit_cmp_reg(ptr %jb, i32 11, i32 10)
+  call void @arm64_emit_bcond_label(ptr %jb, i32 1, i64 %if2_fail)
+  br label %decode_loop
+
+op_make_fun3:
+  %r_mf0 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op0) ; FunIdx
+  %r_mf1 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op1) ; Dst
+  %r_mf2 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op2) ; List(Free)
+  %mf_idx_p = getelementptr %struct.BeamOp, ptr %op0, i64 0, i32 1
+  %mf_idx = load i64, ptr %mf_idx_p, align 8
+  %mf_nf_p = getelementptr %struct.BeamOp, ptr %op2, i64 0, i32 1
+  %mf_nf = load i64, ptr %mf_nf_p, align 8
+  call void @arm64_emit_sync_out(ptr %jb)
+  call void @arm64_emit_mov_reg(ptr %jb, i32 0, i32 19)
+  %mf_mod_i = ptrtoint ptr %mod to i64
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 1, i64 %mf_mod_i)
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 2, i64 %mf_idx)
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 3, i64 %mf_nf)
+  %mf_fn = ptrtoint ptr @jit_helper_make_fun_raw to i64
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 9, i64 %mf_fn)
+  call void @arm64_emit_blr(ptr %jb, i32 9)
+  call void @arm64_emit_sync_in(ptr %jb)
+  call void @arm64_emit_mov_reg(ptr %jb, i32 24, i32 0)
+  br label %mf_loop
+
+mf_loop:
+  %mfi = phi i64 [ 0, %op_make_fun3 ], [ %mfi_next, %mf_body ]
+  %mf_cond = icmp ult i64 %mfi, %mf_nf
+  br i1 %mf_cond, label %mf_body, label %mf_done
+
+mf_body:
+  %r_mfe = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op_tmp)
+  call void @arm64_emit_load_op(ptr %jb, ptr %mod, ptr %op_tmp, i32 9)
+  %mf_off_w = add i64 %mfi, 3
+  %mf_off_b = mul i64 %mf_off_w, 8
+  %mf_off_32 = trunc i64 %mf_off_b to i32
+  call void @arm64_emit_str(ptr %jb, i32 9, i32 24, i32 %mf_off_32)
+  %mfi_next = add i64 %mfi, 1
+  br label %mf_loop
+
+mf_done:
+  call void @arm64_emit_movz(ptr %jb, i32 10, i32 2, i32 0)
+  call void @arm64_emit_orr_reg(ptr %jb, i32 9, i32 24, i32 10)
+  call void @arm64_emit_store_op(ptr %jb, ptr %op1, i32 9)
+  br label %decode_loop
+
+op_call_fun:
+  %r_cf0 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op0) ; Arity
+  %cf_ar_p = getelementptr %struct.BeamOp, ptr %op0, i64 0, i32 1
+  %cf_ar = load i64, ptr %cf_ar_p, align 8
+  %cf_xoff64 = mul i64 %cf_ar, 8
+  %cf_xoff = trunc i64 %cf_xoff64 to i32
+  call void @arm64_emit_red_check(ptr %jb)
+  call void @arm64_emit_ldr(ptr %jb, i32 1, i32 23, i32 %cf_xoff) ; fun in X[Arity]
+  call void @arm64_emit_sync_out(ptr %jb)
+  call void @arm64_emit_mov_reg(ptr %jb, i32 0, i32 19)
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 2, i64 %cf_ar)
+  %cf_fn = ptrtoint ptr @jit_helper_call_fun to i64
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 9, i64 %cf_fn)
+  call void @arm64_emit_blr(ptr %jb, i32 9)
+  call void @arm64_emit_sync_in(ptr %jb)
+  call void @arm64_emit_cbnz(ptr %jb, i32 0, i32 8)
+  call void @arm64_emit_b_fixed(ptr %jb, i64 56) ; exception -> epilogue_exit
+  br label %decode_loop
+
+op_call_fun2:
+  %r_cf20 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op0) ; Tag
+  %r_cf21 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op1) ; Arity
+  %r_cf22 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op2) ; Func
+  %cf2_ar_p = getelementptr %struct.BeamOp, ptr %op1, i64 0, i32 1
+  %cf2_ar = load i64, ptr %cf2_ar_p, align 8
+  call void @arm64_emit_red_check(ptr %jb)
+  call void @arm64_emit_load_op(ptr %jb, ptr %mod, ptr %op2, i32 1)
+  call void @arm64_emit_sync_out(ptr %jb)
+  call void @arm64_emit_mov_reg(ptr %jb, i32 0, i32 19)
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 2, i64 %cf2_ar)
+  %cf2_fn = ptrtoint ptr @jit_helper_call_fun to i64
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 9, i64 %cf2_fn)
+  call void @arm64_emit_blr(ptr %jb, i32 9)
+  call void @arm64_emit_sync_in(ptr %jb)
+  call void @arm64_emit_cbnz(ptr %jb, i32 0, i32 8)
+  call void @arm64_emit_b_fixed(ptr %jb, i64 56)
+  br label %decode_loop
+
+; --- Try / Catch (62, 63, 104, 105, 106, 107, 108) ---
+op_catch:
+  br label %try_catch_push_common
+op_try:
+  br label %try_catch_push_common
+
+try_catch_push_common:
+  %tc_is_leg = phi i64 [ 1, %op_catch ], [ 0, %op_try ]
+  store i64 1, ptr %has_try_op, align 8
+  %tc_bc_ip = getelementptr i8, ptr %code, i64 %cur_pos
+  %tc_bc_i = ptrtoint ptr %tc_bc_ip to i64
+  %tc_mod_i = ptrtoint ptr %mod to i64
+  %r_tc0 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op0) ; YReg
+  %r_tc1 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op1) ; Label
+  %tc_lbl_p = getelementptr %struct.BeamOp, ptr %op1, i64 0, i32 1
+  %tc_lbl = load i64, ptr %tc_lbl_p, align 8
+  call void @arm64_emit_sync_out(ptr %jb)
+  call void @arm64_emit_mov_reg(ptr %jb, i32 0, i32 19)
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 1, i64 %tc_mod_i)
+  ; Compute address of inline .tc_stub placed right after handoff dispatch!
+  %tc_adr_off = call i64 @jit_buf_cursor(ptr %jb)
+  call void @arm64_emit_adr(ptr %jb, i32 2, i32 0) ; patched below to .tc_stub (x2)
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 3, i64 %tc_is_leg)
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 4, i64 %tc_bc_i)
+  %tc_fn = ptrtoint ptr @jit_helper_catch_push to i64
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 9, i64 %tc_fn)
+  call void @arm64_emit_blr(ptr %jb, i32 9)
+  call void @arm64_emit_sync_in(ptr %jb)
+  ; If x0 == 0 -> pushed natively, skip handoff dispatch + 2-insn .tc_stub (10 insns = 40 bytes -> +40)
+  %tc_ok_br = call i64 @jit_buf_cursor(ptr %jb)
+  call void @arm64_emit_cbz(ptr %jb, i32 0, i32 0) ; patched below to .tc_after
+  ; Handed off to interpreter: x0 is (rc + 1): 1=YIELD, 2=WAIT, 3=EXIT
+  call void @arm64_emit_movz(ptr %jb, i32 10, i32 1, i32 0)
+  call void @arm64_emit_cmp_reg(ptr %jb, i32 0, i32 10)
+  call void @arm64_emit_b_cond(ptr %jb, i32 1, i32 8)
+  call void @arm64_emit_b_fixed(ptr %jb, i64 40) ; epilogue_yield
+  call void @arm64_emit_movz(ptr %jb, i32 10, i32 2, i32 0)
+  call void @arm64_emit_cmp_reg(ptr %jb, i32 0, i32 10)
+  call void @arm64_emit_b_cond(ptr %jb, i32 1, i32 8)
+  call void @arm64_emit_b_fixed(ptr %jb, i64 48) ; epilogue_wait
+  call void @arm64_emit_b_fixed(ptr %jb, i64 56) ; epilogue_exit
+  ; .tc_stub (valid i64(ptr) entry point for @jit_enter unwind!):
+  %tc_stub_off = call i64 @jit_buf_cursor(ptr %jb)
+  call void @arm64_emit_adr_label(ptr %jb, i32 1, i64 %tc_lbl)
+  call void @arm64_emit_b_fixed(ptr %jb, i64 0)
+  ; .tc_after: patch %tc_ok_br (cbz x0, .tc_after) and %tc_adr_off (adr x2, .tc_stub)
+  %tc_after_off = call i64 @jit_buf_cursor(ptr %jb)
+  %tc_ok_d64 = sub i64 %tc_after_off, %tc_ok_br
+  %tc_ok_d = trunc i64 %tc_ok_d64 to i32
+  %tc_ok_w = ashr i32 %tc_ok_d, 2
+  %tc_ok_m = and i32 %tc_ok_w, 524287
+  %tc_ok_s = shl i32 %tc_ok_m, 5
+  %tc_ok_insn = or i32 -1275068416, %tc_ok_s ; 0xB4000000 | (imm19<<5) | x0
+  %tc_bf = getelementptr %struct.JitBuffer, ptr %jb, i64 0, i32 0
+  %tc_base = load ptr, ptr %tc_bf, align 8
+  %tc_ok_p = getelementptr i8, ptr %tc_base, i64 %tc_ok_br
+  store i32 %tc_ok_insn, ptr %tc_ok_p, align 1
+  %tc_delta64 = sub i64 %tc_stub_off, %tc_adr_off
+  %tc_delta = trunc i64 %tc_delta64 to i32
+  %tc_lo = and i32 %tc_delta, 3
+  %tc_lo_s = shl i32 %tc_lo, 29
+  %tc_hi0 = ashr i32 %tc_delta, 2
+  %tc_hi = and i32 %tc_hi0, 524287
+  %tc_hi_s = shl i32 %tc_hi, 5
+  %tc_w0 = or i32 268435458, %tc_lo_s ; 0x10000002 (ADR x2, ...)
+  %tc_w1 = or i32 %tc_w0, %tc_hi_s
+  %tc_ap = getelementptr i8, ptr %tc_base, i64 %tc_adr_off
+  store i32 %tc_w1, ptr %tc_ap, align 1
+  br label %decode_loop
+
+op_try_end:
+  %r_te0 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op0)
+  call void @arm64_emit_sync_out(ptr %jb)
+  call void @arm64_emit_mov_reg(ptr %jb, i32 0, i32 19)
+  %te_fn = ptrtoint ptr @jit_helper_catch_pop to i64
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 9, i64 %te_fn)
+  call void @arm64_emit_blr(ptr %jb, i32 9)
+  call void @arm64_emit_sync_in(ptr %jb)
+  br label %decode_loop
+
+op_catch_end:
+  %r_ce_end0 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op0)
+  call void @arm64_emit_sync_out(ptr %jb)
+  call void @arm64_emit_mov_reg(ptr %jb, i32 0, i32 19)
+  %ce_end_fn = ptrtoint ptr @jit_helper_catch_end_pop to i64
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 9, i64 %ce_end_fn)
+  call void @arm64_emit_blr(ptr %jb, i32 9)
+  call void @arm64_emit_sync_in(ptr %jb)
+  br label %decode_loop
+
+op_try_case:
+  %r_tcs0 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op0)
+  br label %decode_loop
+
+op_try_case_end:
+  %r_tce0 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op0)
+  call void @arm64_emit_load_op(ptr %jb, ptr %mod, ptr %op0, i32 1)
+  call void @arm64_emit_sync_out(ptr %jb)
+  call void @arm64_emit_mov_reg(ptr %jb, i32 0, i32 19)
+  %tce_fn = ptrtoint ptr @jit_helper_raise_try_clause to i64
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 9, i64 %tce_fn)
+  call void @arm64_emit_blr(ptr %jb, i32 9)
+  call void @arm64_emit_sync_in(ptr %jb)
+  call void @arm64_emit_b_fixed(ptr %jb, i64 56)
+  br label %decode_loop
+
+op_raise:
+  %r_rs0 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op0) ; Stacktrace
+  %r_rs1 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op1) ; Reason
+  call void @arm64_emit_load_op(ptr %jb, ptr %mod, ptr %op1, i32 2)
+  call void @arm64_emit_sync_out(ptr %jb)
+  call void @arm64_emit_mov_reg(ptr %jb, i32 0, i32 19)
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 1, i64 203) ; 'error'
+  %rs_fn = ptrtoint ptr @jit_helper_raise_exc to i64
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 9, i64 %rs_fn)
+  call void @arm64_emit_blr(ptr %jb, i32 9)
+  call void @arm64_emit_sync_in(ptr %jb)
+  call void @arm64_emit_b_fixed(ptr %jb, i64 56)
   br label %decode_loop
 
 ; --- 153 / 183 / 184: line / executable_line / debug_line (no-ops) ---
@@ -2501,7 +3251,19 @@ unsupported_op:
 finish_compile:
   %had_unsup = load i64, ptr %has_unsupported, align 8
   %had_ovf = call i64 @jit_buf_overflowed(ptr %jb)
-  %bad_comp = or i64 %had_unsup, %had_ovf
+  %ht_v0 = load i64, ptr %has_try_op, align 8
+  %ht_b0 = icmp ne i64 %ht_v0, 0
+  %sk0 = select i1 %ht_b0, i64 1, i64 0
+  br i1 %ht_b0, label %chk_reg_try, label %chk_bad_comp
+
+chk_reg_try:
+  %sk_try = call i64 @jit_register_try_mod(ptr %mod)
+  br label %chk_bad_comp
+
+chk_bad_comp:
+  %sk_f = phi i64 [ 0, %finish_compile ], [ %sk_try, %chk_reg_try ]
+  %bad_comp0 = or i64 %had_unsup, %had_ovf
+  %bad_comp = or i64 %bad_comp0, %sk_f
   %is_unsup = icmp ne i64 %bad_comp, 0
   br i1 %is_unsup, label %abort_jit, label %patch_relocs
 
@@ -2548,7 +3310,25 @@ reloc_patch:
   %woff = ashr i32 %delta, 2
   %patch_ptr = getelementptr i8, ptr %base, i64 %poff
   %is_b = icmp eq i64 %rkind, 0
-  br i1 %is_b, label %patch_b, label %patch_bcond
+  br i1 %is_b, label %patch_b, label %chk_adr
+
+chk_adr:
+  %is_adr = icmp eq i64 %rkind, 2
+  br i1 %is_adr, label %patch_adr, label %patch_bcond
+
+patch_adr:
+  %old_adr = load i32, ptr %patch_ptr, align 1
+  %adr_rd = and i32 %old_adr, 31
+  %adr_lo = and i32 %delta, 3
+  %adr_lo_s = shl i32 %adr_lo, 29
+  %adr_hi0 = ashr i32 %delta, 2
+  %adr_hi = and i32 %adr_hi0, 524287
+  %adr_hi_s = shl i32 %adr_hi, 5
+  %adr_w0 = or i32 268435456, %adr_lo_s
+  %adr_w1 = or i32 %adr_w0, %adr_hi_s
+  %adr_w2 = or i32 %adr_w1, %adr_rd
+  store i32 %adr_w2, ptr %patch_ptr, align 1
+  br label %reloc_next
 
 patch_b:
   %bm = and i32 %woff, 67108863

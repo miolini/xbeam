@@ -54,7 +54,7 @@ QEMU_X86_FLAGS := -M q35 -smp 4,sockets=2,cores=2 -m 512M \
 	-numa node,nodeid=0,cpus=0-1,memdev=m0 -numa node,nodeid=1,cpus=2-3,memdev=m1 \
 	-nic none -nographic -monitor none
 
-.PHONY: all host unikernel-arm64 unikernel-x86_64 phoenix-hello openriak rabbitmq ra-raft emqx-mqtt cowboy-ws couchdb broadway-oban selfhost-compiler membrane dist-erlang repl bench-1m test-host test-arm64 test-x86_64 test-phoenix test-openriak test-rabbitmq test-ra-raft test-emqx-mqtt test-cowboy-ws test-couchdb test-broadway-oban test-selfhost-compiler test-membrane test-roadmap test-dist test-repl test-unikernel-net test-otp test-otp-suites verify-pure-ir clean
+.PHONY: all host unikernel-arm64 unikernel-x86_64 phoenix-hello openriak rabbitmq ra-raft emqx-mqtt cowboy-ws couchdb broadway-oban selfhost-compiler membrane dist-erlang repl otp-dist-wire bench-1m test-host test-arm64 test-x86_64 test-phoenix test-openriak test-rabbitmq test-ra-raft test-emqx-mqtt test-cowboy-ws test-couchdb test-broadway-oban test-selfhost-compiler test-membrane test-roadmap test-dist test-repl test-unikernel-net test-otp-dist-wire test-prod-gaps test-unikernel-blk test-otp test-otp-suites verify-pure-ir clean
 
 all: verify-pure-ir host unikernel-arm64 unikernel-x86_64
 
@@ -383,6 +383,37 @@ test-unikernel-net: unikernel-arm64
 		QEMU=$(QEMU_ARM64) ERLC=$(ERLC) ELF=$(UNI_ARM64_ELF) tests/run_unikernel_net_test.sh; \
 	else \
 		echo "tests/run_unikernel_net_test.sh not found yet."; exit 1; \
+	fi
+
+# ---------------------------------------------------------------------------
+# Milestone 14: Wire-Compatible OTP Distribution, Production Gaps & VirtIO-Blk Unikernel
+# ---------------------------------------------------------------------------
+otp-dist-wire: host
+	@mkdir -p examples/otp_dist_wire/ebin
+	@echo "==> Compiling Wire-Compatible OTP Distribution v6 example with erlc..."
+	$(ERLC) -o examples/otp_dist_wire/ebin examples/otp_dist_wire/src/*.erl
+
+test-otp-dist-wire: otp-dist-wire
+	@if [ -x tests/run_otp_dist_wire_test.sh ]; then \
+		OTP_KERNEL_EBIN=$(OTP_KERNEL_EBIN) OTP_STDLIB_EBIN=$(OTP_STDLIB_EBIN) \
+		ERLC=$(ERLC) XBEAM=$(HOST_BIN) tests/run_otp_dist_wire_test.sh; \
+	else \
+		echo "tests/run_otp_dist_wire_test.sh not found yet."; exit 1; \
+	fi
+
+test-prod-gaps: host
+	@if [ -x tests/run_prod_gaps_test.sh ]; then \
+		OTP_KERNEL_EBIN=$(OTP_KERNEL_EBIN) OTP_STDLIB_EBIN=$(OTP_STDLIB_EBIN) \
+		ERLC=$(ERLC) XBEAM=$(HOST_BIN) tests/run_prod_gaps_test.sh; \
+	else \
+		echo "tests/run_prod_gaps_test.sh not found yet."; exit 1; \
+	fi
+
+test-unikernel-blk: unikernel-arm64
+	@if [ -x tests/run_unikernel_blk_test.sh ]; then \
+		QEMU=$(QEMU_ARM64) ERLC=$(ERLC) ELF=$(UNI_ARM64_ELF) tests/run_unikernel_blk_test.sh; \
+	else \
+		echo "tests/run_unikernel_blk_test.sh not found yet."; exit 1; \
 	fi
 
 clean:

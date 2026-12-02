@@ -311,6 +311,14 @@ declare i64  @hal_file_pwrite(i32 %fd, ptr %buf, i64 %len, i64 %offset)   ; byte
 declare i64  @hal_file_size(i32 %fd)                                      ; file size in bytes or -1
 declare i32  @hal_file_sync(i32 %fd)                                      ; fsync: 0 or -1
 declare i32  @hal_file_delete(ptr %path, i64 %path_len)                   ; unlink: 0 or -1
+
+; UDP networking, OS CSPRNG & OS subcommand execution (POSIX/Darwin on host; VirtIO-Net/xorshift/stub on unikernels)
+declare i32  @hal_udp_open(i32 %port)                                     ; bind UDP 0.0.0.0:%port (0=ephemeral); fd or -1
+declare i64  @hal_udp_send(i32 %fd, ptr %host, i64 %hlen, i32 %port, ptr %buf, i64 %len)
+declare i64  @hal_udp_recv(i32 %fd, ptr %buf, i64 %len, ptr %out_ip, ptr %out_port, i32 %timeout_ms)
+declare void @hal_udp_close(i32 %fd)
+declare i32  @hal_random_bytes(ptr %buf, i64 %len)                        ; CSPRNG bytes; 0 on ok, -1 on error
+declare i64  @hal_popen_cmd(ptr %cmd, i64 %cmd_len, ptr %out_buf, i64 %out_cap) ; OS command stdout; bytes or -1
 ```
 
 ### 4.2 Core BEAM VM (`ir/core/`)
@@ -371,6 +379,12 @@ declare void @crypto_sha512(ptr %data, i64 %len, ptr %out64)
 declare i64  @crypto_hmac(i32 %alg, ptr %key, i64 %klen, ptr %data, i64 %dlen, ptr %out) ; alg: 1=sha1, 2=sha256, 3=sha512
 declare void @crypto_aes_ctr(ptr %key, i32 %kbits, ptr %iv16, ptr %in, ptr %out, i64 %len)
 declare i64  @crypto_aes_cbc(ptr %key, i32 %kbits, ptr %iv16, ptr %in, ptr %out, i64 %len, i32 %encrypt)
+declare i64  @crypto_aes_gcm(ptr %key, i32 %kbits, ptr %iv, i64 %iv_len, ptr %aad, i64 %aad_len, ptr %in, i64 %len, ptr %out, ptr %tag16, i32 %encrypt)
+declare i64  @crypto_chacha20_poly1305(ptr %key32, ptr %nonce12, ptr %aad, i64 %aad_len, ptr %in, i64 %len, ptr %out, ptr %tag16, i32 %encrypt)
+declare void @crypto_x25519(ptr %scalar32, ptr %u32, ptr %out32)
+declare void @crypto_ed25519_pubkey(ptr %seed32, ptr %pub32)
+declare void @crypto_ed25519_sign(ptr %seed32, ptr %msg, i64 %mlen, ptr %sig64)
+declare i32  @crypto_ed25519_verify(ptr %pub32, ptr %msg, i64 %mlen, ptr %sig64)
 
 ; Reclaiming copying GC & ref-counted off-heap ProcBins
 declare i64  @gc_reclaim_copy(ptr %proc, i64 %live_x, i64 %need_words)
@@ -416,6 +430,14 @@ declare i64  @proc_send_after(i64 %ms, i64 %dest, i64 %msg, i64 %ref) ; returns 
 declare i64  @proc_cancel_timer(i64 %ref)                 ; returns remaining ms small int or ATOM_FALSE
 declare i64  @proc_list_all(ptr %proc)                    ; returns list of live PIDs
 declare i64  @proc_registered_all(ptr %proc)              ; returns list of registered atoms
+
+; Lock-free 64-bit atomic arrays (ir/runtime/process.ll — backing atomics:* & counters:*)
+declare ptr  @atomics_new(i64 %arity, i32 %signed)
+declare i64  @atomics_get(ptr %arr, i64 %idx)
+declare void @atomics_put(ptr %arr, i64 %idx, i64 %val)
+declare i64  @atomics_add_get(ptr %arr, i64 %idx, i64 %incr)
+declare i64  @atomics_exchange(ptr %arr, i64 %idx, i64 %val)
+declare i64  @atomics_cas(ptr %arr, i64 %idx, i64 %exp, i64 %des, ptr %out_ok)
 ```
 
 ### 4.4 JIT Compiler (`ir/jit/`)

@@ -36,7 +36,13 @@ declare i32  @accept(i32, ptr, ptr)
 declare i32  @connect(i32, ptr, i32)
 declare i64  @recv(i32, ptr, i64, i32)
 declare i64  @send(i32, ptr, i64, i32)
+declare i64  @sendto(i32, ptr, i64, i32, ptr, i32)
+declare i64  @recvfrom(i32, ptr, i64, i32, ptr, ptr)
 declare i32  @poll(ptr, i32, i32)
+declare void @arc4random_buf(ptr, i64)
+declare ptr  @popen(ptr, ptr)
+declare i64  @fread(ptr, i64, i64, ptr)
+declare i32  @pclose(ptr)
 declare ptr  @opendir(ptr)
 declare ptr  @readdir(ptr)
 declare i32  @closedir(ptr)
@@ -72,6 +78,7 @@ declare i64  @xbeam_boot(ptr, i64, i64, i64, i64)
 @.str_pa        = private unnamed_addr constant [4 x i8] c"-pa\00", align 1
 @.str_usage     = private unnamed_addr constant [78 x i8] c"Usage: xbeam [--smp N] [--numa N] [--no-jit] [-pa dir] [-s mod fun] file.beam\0A", align 1
 @.str_err_open  = private unnamed_addr constant [29 x i8] c"xbeam: failed to open .beam\0A\00", align 1
+@.str_mode_r    = private unnamed_addr constant [2 x i8] c"r\00", align 1
 
 ; ============================================================================
 ; 1. Memory & JIT Allocation
@@ -678,6 +685,309 @@ close_fail:
 
 fail_ret:
   ret i32 -1
+}
+
+; ============================================================================
+; 4b2. UDP Socket HAL, CSPRNG (@hal_random_bytes) & OS Command (@hal_popen_cmd)
+; ============================================================================
+
+define i32 @hal_udp_open(i32 %port) {
+entry:
+  %bad1 = icmp slt i32 %port, 0
+  %bad2 = icmp sgt i32 %port, 65535
+  %bad = or i1 %bad1, %bad2
+  br i1 %bad, label %fail, label %do_sock
+
+do_sock:
+  ; socket(AF_INET=2, SOCK_DGRAM=2, 0)
+  %fd = call i32 @socket(i32 2, i32 2, i32 0)
+  %bad_fd = icmp slt i32 %fd, 0
+  br i1 %bad_fd, label %fail, label %set_reuse
+
+set_reuse:
+  %one = alloca i32, align 4
+  store i32 1, ptr %one, align 4
+  %sr = call i32 @setsockopt(i32 %fd, i32 65535, i32 4, ptr %one, i32 4)
+  ; macOS sockaddr_in (16 bytes)
+  %sa = alloca [16 x i8], align 4
+  store i64 0, ptr %sa, align 4
+  %sa8 = getelementptr i8, ptr %sa, i64 8
+  store i64 0, ptr %sa8, align 4
+  store i8 16, ptr %sa, align 1
+  %sa1 = getelementptr i8, ptr %sa, i64 1
+  store i8 2, ptr %sa1, align 1
+  %p_hi32 = lshr i32 %port, 8
+  %p_hi = trunc i32 %p_hi32 to i8
+  %p_lo = trunc i32 %port to i8
+  %sa2 = getelementptr i8, ptr %sa, i64 2
+  %sa3 = getelementptr i8, ptr %sa, i64 3
+  store i8 %p_hi, ptr %sa2, align 1
+  store i8 %p_lo, ptr %sa3, align 1
+  %brc = call i32 @bind(i32 %fd, ptr %sa, i32 16)
+  %bad_b = icmp slt i32 %brc, 0
+  br i1 %bad_b, label %close_fail, label %ok
+
+ok:
+  ret i32 %fd
+
+close_fail:
+  %crc = call i32 @close(i32 %fd)
+  br label %fail
+
+fail:
+  ret i32 -1
+}
+
+define i64 @hal_udp_send(i32 %fd, ptr %host, i64 %hlen, i32 %port, ptr %buf, i64 %len) {
+entry:
+  %b1 = icmp slt i32 %fd, 0
+  %b2 = icmp sle i32 %port, 0
+  %b3 = icmp sgt i32 %port, 65535
+  %b4 = icmp slt i64 %len, 0
+  %ba = or i1 %b1, %b2
+  %bb = or i1 %b3, %b4
+  %bad = or i1 %ba, %bb
+  br i1 %bad, label %fail, label %chk_buf
+
+chk_buf:
+  %need_buf = icmp sgt i64 %len, 0
+  %null_buf = icmp eq ptr %buf, null
+  %bad_buf = and i1 %need_buf, %null_buf
+  br i1 %bad_buf, label %fail, label %prep
+
+prep:
+  %sa = alloca [16 x i8], align 4
+  store i64 0, ptr %sa, align 4
+  %sa8 = getelementptr i8, ptr %sa, i64 8
+  store i64 0, ptr %sa8, align 4
+  store i8 16, ptr %sa, align 1
+  %sa1 = getelementptr i8, ptr %sa, i64 1
+  store i8 2, ptr %sa1, align 1
+  %p_hi32 = lshr i32 %port, 8
+  %p_hi = trunc i32 %p_hi32 to i8
+  %p_lo = trunc i32 %port to i8
+  %sa2 = getelementptr i8, ptr %sa, i64 2
+  %sa3 = getelementptr i8, ptr %sa, i64 3
+  store i8 %p_hi, ptr %sa2, align 1
+  store i8 %p_lo, ptr %sa3, align 1
+  %sa4 = getelementptr i8, ptr %sa, i64 4
+  %sa5 = getelementptr i8, ptr %sa, i64 5
+  %sa6 = getelementptr i8, ptr %sa, i64 6
+  %sa7 = getelementptr i8, ptr %sa, i64 7
+  store i8 127, ptr %sa4, align 1
+  store i8 0, ptr %sa5, align 1
+  store i8 0, ptr %sa6, align 1
+  store i8 1, ptr %sa7, align 1
+
+  %has_h = icmp ne ptr %host, null
+  %has_l = icmp sgt i64 %hlen, 0
+  %try_p = and i1 %has_h, %has_l
+  br i1 %try_p, label %do_parse, label %retry
+
+do_parse:
+  %parsed = call i1 @host_parse_ipv4(ptr %host, i64 %hlen, ptr %sa4)
+  br i1 %parsed, label %retry, label %reset_lo
+
+reset_lo:
+  store i8 127, ptr %sa4, align 1
+  store i8 0, ptr %sa5, align 1
+  store i8 0, ptr %sa6, align 1
+  store i8 1, ptr %sa7, align 1
+  br label %retry
+
+retry:
+  %n = call i64 @sendto(i32 %fd, ptr %buf, i64 %len, i32 0, ptr %sa, i32 16)
+  %is_err = icmp slt i64 %n, 0
+  br i1 %is_err, label %chk_eintr, label %done
+
+chk_eintr:
+  %eintr = call i1 @host_is_eintr()
+  br i1 %eintr, label %retry, label %fail
+
+done:
+  ret i64 %n
+
+fail:
+  ret i64 -1
+}
+
+; Returns bytes read (>=0), -2 on timeout, -1 on error
+define i64 @hal_udp_recv(i32 %fd, ptr %buf, i64 %len, ptr %out_ip, ptr %out_port, i32 %timeout_ms) {
+entry:
+  %b1 = icmp slt i32 %fd, 0
+  %b2 = icmp eq ptr %buf, null
+  %b3 = icmp sle i64 %len, 0
+  %ba = or i1 %b1, %b2
+  %bad = or i1 %ba, %b3
+  br i1 %bad, label %fail, label %chk_to
+
+chk_to:
+  %use_poll = icmp sge i32 %timeout_ms, 0
+  br i1 %use_poll, label %do_poll, label %do_recv_prep
+
+do_poll:
+  %pr = call i32 @hal_tcp_poll_read(i32 %fd, i32 %timeout_ms)
+  %is_to = icmp eq i32 %pr, 0
+  br i1 %is_to, label %timeout, label %chk_pr_err
+
+chk_pr_err:
+  %is_perr = icmp slt i32 %pr, 0
+  br i1 %is_perr, label %fail, label %do_recv_prep
+
+do_recv_prep:
+  %sa = alloca [16 x i8], align 4
+  %salen = alloca i32, align 4
+  store i32 16, ptr %salen, align 4
+  br label %retry
+
+retry:
+  %n = call i64 @recvfrom(i32 %fd, ptr %buf, i64 %len, i32 0, ptr %sa, ptr %salen)
+  %is_err = icmp slt i64 %n, 0
+  br i1 %is_err, label %chk_eintr, label %store_src
+
+chk_eintr:
+  %eintr = call i1 @host_is_eintr()
+  br i1 %eintr, label %retry, label %fail
+
+store_src:
+  %has_ip = icmp ne ptr %out_ip, null
+  br i1 %has_ip, label %st_ip, label %chk_port
+
+st_ip:
+  ; Extract big-endian IPv4 as host-order u32 (A<<24 | B<<16 | C<<8 | D)
+  %p4 = getelementptr i8, ptr %sa, i64 4
+  %p5 = getelementptr i8, ptr %sa, i64 5
+  %p6 = getelementptr i8, ptr %sa, i64 6
+  %p7 = getelementptr i8, ptr %sa, i64 7
+  %i0 = load i8, ptr %p4, align 1
+  %i1 = load i8, ptr %p5, align 1
+  %i2 = load i8, ptr %p6, align 1
+  %i3 = load i8, ptr %p7, align 1
+  %z0 = zext i8 %i0 to i32
+  %z1 = zext i8 %i1 to i32
+  %z2 = zext i8 %i2 to i32
+  %z3 = zext i8 %i3 to i32
+  %s0 = shl i32 %z0, 24
+  %s1 = shl i32 %z1, 16
+  %s2 = shl i32 %z2, 8
+  %ip_a = or i32 %s0, %s1
+  %ip_b = or i32 %s2, %z3
+  %ip32 = or i32 %ip_a, %ip_b
+  store i32 %ip32, ptr %out_ip, align 4
+  br label %chk_port
+
+chk_port:
+  %has_pt = icmp ne ptr %out_port, null
+  br i1 %has_pt, label %st_port, label %done
+
+st_port:
+  %pp2 = getelementptr i8, ptr %sa, i64 2
+  %pp3 = getelementptr i8, ptr %sa, i64 3
+  %ph8 = load i8, ptr %pp2, align 1
+  %pl8 = load i8, ptr %pp3, align 1
+  %ph32 = zext i8 %ph8 to i32
+  %pl32 = zext i8 %pl8 to i32
+  %ph_sh = shl i32 %ph32, 8
+  %pt32 = or i32 %ph_sh, %pl32
+  store i32 %pt32, ptr %out_port, align 4
+  br label %done
+
+done:
+  ret i64 %n
+
+timeout:
+  ret i64 -2
+
+fail:
+  ret i64 -1
+}
+
+define void @hal_udp_close(i32 %fd) {
+entry:
+  %ok = icmp sge i32 %fd, 0
+  br i1 %ok, label %do_c, label %done
+
+do_c:
+  %rc = call i32 @close(i32 %fd)
+  br label %done
+
+done:
+  ret void
+}
+
+define i32 @hal_random_bytes(ptr %buf, i64 %len) {
+entry:
+  %bad_l = icmp slt i64 %len, 0
+  br i1 %bad_l, label %fail, label %chk_zero
+
+chk_zero:
+  %is0 = icmp eq i64 %len, 0
+  br i1 %is0, label %ok, label %chk_buf
+
+chk_buf:
+  %is_null = icmp eq ptr %buf, null
+  br i1 %is_null, label %fail, label %do_rand
+
+do_rand:
+  call void @arc4random_buf(ptr %buf, i64 %len)
+  br label %ok
+
+ok:
+  ret i32 0
+
+fail:
+  ret i32 -1
+}
+
+define i64 @hal_popen_cmd(ptr %cmd, i64 %cmd_len, ptr %out_buf, i64 %out_cap) {
+entry:
+  %b1 = icmp eq ptr %cmd, null
+  %b2 = icmp sle i64 %cmd_len, 0
+  %b3 = icmp sgt i64 %cmd_len, 1020
+  %b4 = icmp eq ptr %out_buf, null
+  %b5 = icmp slt i64 %out_cap, 0
+  %ba = or i1 %b1, %b2
+  %bb = or i1 %b3, %b4
+  %bc = or i1 %ba, %bb
+  %bad = or i1 %bc, %b5
+  br i1 %bad, label %fail, label %chk_nul
+
+chk_nul:
+  %hn = call i1 @host_has_nul(ptr %cmd, i64 %cmd_len)
+  br i1 %hn, label %fail, label %do_open
+
+do_open:
+  %cbuf = alloca [1024 x i8], align 1
+  call void @host_memcpy(ptr %cbuf, ptr %cmd, i64 %cmd_len)
+  %np = getelementptr i8, ptr %cbuf, i64 %cmd_len
+  store i8 0, ptr %np, align 1
+  %fp = call ptr @popen(ptr %cbuf, ptr @.str_mode_r)
+  %is_null = icmp eq ptr %fp, null
+  br i1 %is_null, label %fail, label %read_loop
+
+read_loop:
+  %tot = phi i64 [ 0, %do_open ], [ %tot2, %read_more ]
+  %rem = sub i64 %out_cap, %tot
+  %has_room = icmp sgt i64 %rem, 0
+  br i1 %has_room, label %do_fread, label %close_fp
+
+do_fread:
+  %dst = getelementptr i8, ptr %out_buf, i64 %tot
+  %n = call i64 @fread(ptr %dst, i64 1, i64 %rem, ptr %fp)
+  %got = icmp ugt i64 %n, 0
+  br i1 %got, label %read_more, label %close_fp
+
+read_more:
+  %tot2 = add i64 %tot, %n
+  br label %read_loop
+
+close_fp:
+  %final_tot = phi i64 [ %tot, %read_loop ], [ %tot, %do_fread ]
+  %prc = call i32 @pclose(ptr %fp)
+  ret i64 %final_tot
+
+fail:
+  ret i64 -1
 }
 
 ; ============================================================================
