@@ -6,7 +6,7 @@ LLVM_LINK  := $(LLVM_BIN)/llvm-link
 OPT        := $(LLVM_BIN)/opt
 LLC        := $(LLVM_BIN)/llc
 CLANG      := $(LLVM_BIN)/clang
-LLD        := $(LLVM_BIN)/ld.lld
+LLD        := /opt/homebrew/bin/ld.lld
 
 QEMU_ARM64 := /opt/homebrew/bin/qemu-system-aarch64
 QEMU_X86   := /opt/homebrew/bin/qemu-system-x86_64

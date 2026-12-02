@@ -39,7 +39,9 @@ main() ->
     1 = B1,
     2 = B2,
 
-    {ok, Sum, Va + Vb + Vc, B1 + B2}.
+    Res = {ok, Sum, Va + Vb + Vc, B1 + B2},
+    io:format("~p~n", [Res]),
+    Res.
 
 my_reverse([], Acc) -> Acc;
 my_reverse([H | T], Acc) -> my_reverse(T, [H | Acc]).

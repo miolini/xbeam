@@ -10,14 +10,14 @@ QEMU="${QEMU:-/opt/homebrew/bin/qemu-system-x86_64}"
 OUT_DIR="build/tests"
 
 mkdir -p "$OUT_DIR"
-"$ERLC" -o "$OUT_DIR" tests/unikernel_test.erl
+"$ERLC" -o "$OUT_DIR" tests/unikernel_test.erl tests/unikernel_math.erl
 
-EXPECTED=$("$ERL" -pa "$OUT_DIR" -noshell -eval 'io:format("~p~n", [unikernel_test:main()]), halt().')
+EXPECTED=$("$ERL" -pa "$OUT_DIR" -noshell -eval 'unikernel_test:main(), halt().')
 echo "=== Oracle expected output for unikernel_test: $EXPECTED ==="
 
-echo "=== Building x86_64 Unikernel with embedded unikernel_test.beam ==="
+echo "=== Building x86_64 Unikernel with embedded XBMB bundle (unikernel_test + unikernel_math) ==="
 rm -f build/unikernel-x86_64/xbeam-x86_64.elf
-make unikernel-x86_64 BUNDLE_BEAMS="$OUT_DIR/unikernel_test.beam"
+make unikernel-x86_64 BUNDLE_BEAMS="$OUT_DIR/unikernel_test.beam $OUT_DIR/unikernel_math.beam"
 
 ELF="${ELF:-build/unikernel-x86_64/xbeam-x86_64.elf}"
 LOG="$OUT_DIR/x86_64_unikernel.log"
@@ -57,9 +57,17 @@ except subprocess.TimeoutExpired as e:
     sys.exit(124)
 PY
 
-if grep -Fq "$EXPECTED" "$LOG"; then
-    echo "PASS [x86_64 QEMU Unikernel] matched oracle output: $EXPECTED"
-else
-    echo "FAIL [x86_64 QEMU Unikernel] expected '$EXPECTED' not found in serial log ($LOG)"
-    exit 1
-fi
+python3 - "$LOG" "$EXPECTED" <<'PY'
+import re, sys
+log_text = open(sys.argv[1]).read()
+expected = sys.argv[2]
+assert expected in log_text, f"Expected '{expected}' not found in x86_64 serial log"
+scheds = re.findall(r'sched=(\d+)\s+numa=(\d+)\s+reds=(\d+)', log_text)
+active = [s for s in scheds if int(s[2]) > 0]
+nodes = re.search(r'nodes=(\d+)\s+local_alloc=(\d+)', log_text)
+jit = re.search(r'JIT stats: enabled=(\d+) arch=(\S+) mods=(\d+) funcs=(\d+) entries=(\d+)', log_text)
+assert len(scheds) == 4 and len(active) >= 2, f"Expected >=2/4 active schedulers, got {scheds}"
+assert nodes and int(nodes.group(1)) == 2 and int(nodes.group(2)) > 0, f"Expected 2 NUMA nodes, got {nodes}"
+assert jit and int(jit.group(1)) == 1 and jit.group(2) == "x86_64" and int(jit.group(3)) >= 1 and int(jit.group(5)) >= 1, f"x86_64 JIT did not execute: {jit}"
+print(f"PASS [x86_64 QEMU Unikernel] output={expected}, {len(active)}/4 schedulers active, {nodes.group(1)} NUMA nodes, {jit.group(0)}")
+PY

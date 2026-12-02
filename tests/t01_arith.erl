@@ -38,7 +38,9 @@ main() ->
     true = Cmp2,
     610 = F15,
     479001600 = Fac12,
-    {ok, F15, Fac12}.
+    Res = {ok, F15, Fac12},
+    io:format("~p~n", [Res]),
+    Res.
 
 fib(0) -> 0;
 fib(1) -> 1;

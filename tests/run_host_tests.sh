@@ -21,7 +21,6 @@ TESTS=(
     t04_funs_exc
     t05_concurrency
     t06_jit_bench
-    unikernel_test
 )
 
 PASS=0
@@ -31,13 +30,23 @@ run_one() {
     local mod="$1"
     local mode="$2"
     shift 2
-    local flags=("$@")
+    local extra_beams=()
+    local flags=()
+    while [ "$#" -gt 0 ]; do
+        if [ "$1" = "--" ]; then
+            shift
+            extra_beams=("$@")
+            break
+        fi
+        flags+=("$1")
+        shift
+    done
 
     local expected
-    expected=$("$ERL" -pa "$OUT_DIR" -noshell -eval "io:format(\"~p~n\", [$mod:main()]), halt().")
+    expected=$("$ERL" -pa "$OUT_DIR" -noshell -eval "$mod:main(), halt().")
 
     local output
-    if ! output=$("$XBEAM" "${flags[@]}" "$OUT_DIR/$mod.beam" 2>&1); then
+    if ! output=$("$XBEAM" "${flags[@]}" "$OUT_DIR/$mod.beam" "${extra_beams[@]}" 2>&1); then
         echo "FAIL [$mode] $mod: non-zero exit"
         echo "$output"
         FAIL=$((FAIL + 1))
@@ -59,30 +68,54 @@ echo "=== Running Host Tests (JIT enabled, --smp 4 --numa 2) ==="
 for mod in "${TESTS[@]}"; do
     run_one "$mod" "JIT" --smp 4 --numa 2
 done
+run_one unikernel_test "JIT" --smp 4 --numa 2 -- "$OUT_DIR/unikernel_math.beam"
 
 echo "=== Running Host Tests (Interpreter-only, --no-jit --smp 4 --numa 2) ==="
 for mod in "${TESTS[@]}"; do
     run_one "$mod" "INTERP" --no-jit --smp 4 --numa 2
 done
+run_one unikernel_test "INTERP" --no-jit --smp 4 --numa 2 -- "$OUT_DIR/unikernel_math.beam"
 
-echo "=== Measuring JIT vs Interpreter Speedup (t06_jit_bench) ==="
+echo "=== Verifying Multi-Core SMP & Multi-NUMA Stats (t05_concurrency) ==="
+CONC_OUT=$("$XBEAM" --smp 4 --numa 2 "$OUT_DIR/t05_concurrency.beam" 2>&1)
+echo "$CONC_OUT" | grep -E '\[xbeam\]|sched=|nodes='
+python3 - "$CONC_OUT" <<'PY'
+import re, sys
+out = sys.argv[1]
+scheds = re.findall(r'sched=(\d+)\s+numa=(\d+)\s+reds=(\d+)', out)
+active = [s for s in scheds if int(s[2]) > 0]
+nodes = re.search(r'nodes=(\d+)\s+local_alloc=(\d+)', out)
+assert len(scheds) == 4, f"Expected 4 schedulers, got {len(scheds)}"
+assert len(active) >= 2, f"Expected >=2 active schedulers, got {active}"
+assert nodes and int(nodes.group(1)) == 2 and int(nodes.group(2)) > 0, f"NUMA stats missing: {out}"
+print(f"PASS [SMP/NUMA] {len(active)}/4 schedulers active across {nodes.group(1)} NUMA nodes (local_alloc={nodes.group(2)})")
+PY
+
+echo "=== Measuring JIT vs Interpreter Speedup & Native Execution (t06_jit_bench) ==="
 python3 - "$XBEAM" "$OUT_DIR/t06_jit_bench.beam" <<'PY'
-import subprocess, sys, time
+import re, subprocess, sys, time
 
 xbeam, beam = sys.argv[1], sys.argv[2]
 
 t0 = time.perf_counter()
-r_interp = subprocess.run([xbeam, "--no-jit", "--smp", "4", "--numa", "2", beam], capture_output=True, text=True)
+r_interp = subprocess.run([xbeam, "--no-jit", "--smp", "4", "--numa", "2", beam], capture_output=True, text=True, check=True)
 t_interp = time.perf_counter() - t0
 
 t0 = time.perf_counter()
-r_jit = subprocess.run([xbeam, "--smp", "4", "--numa", "2", beam], capture_output=True, text=True)
+r_jit = subprocess.run([xbeam, "--smp", "4", "--numa", "2", beam], capture_output=True, text=True, check=True)
 t_jit = time.perf_counter() - t0
 
 speedup = t_interp / t_jit if t_jit > 0 else 0.0
 print(f"  Interpreter: {t_interp*1000:.2f} ms (rc={r_interp.returncode})")
 print(f"  ARM64 JIT:   {t_jit*1000:.2f} ms (rc={r_jit.returncode})")
 print(f"  Speedup:     {speedup:.2f}x")
+
+m_jit = re.search(r'JIT stats: enabled=(\d+) arch=(\S+) mods=(\d+) funcs=(\d+) entries=(\d+)', r_jit.stdout)
+m_int = re.search(r'JIT stats: enabled=(\d+) arch=(\S+) mods=(\d+) funcs=(\d+) entries=(\d+)', r_interp.stdout)
+assert m_jit and int(m_jit.group(1)) == 1 and m_jit.group(2) == "arm64" and int(m_jit.group(5)) > 0, f"JIT did not execute: {r_jit.stdout}"
+assert m_int and int(m_int.group(1)) == 0 and int(m_int.group(5)) == 0, f"--no-jit unexpected stats: {r_interp.stdout}"
+assert speedup >= 2.0, f"Expected >=2.0x JIT speedup, got {speedup:.2f}x"
+print(f"PASS [ARM64 JIT] native code executed ({m_jit.group(0)}), {speedup:.2f}x speedup")
 PY
 
 echo "=== Host Test Summary: $PASS passed, $FAIL failed ==="

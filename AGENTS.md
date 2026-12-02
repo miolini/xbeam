@@ -33,6 +33,6 @@
 
 ## Host Toolchain
 
-- LLVM 23.1.4: `/opt/homebrew/opt/llvm/bin/{clang,llc,opt,llvm-as,llvm-link,ld.lld}`
+- LLVM 23.1.4: `/opt/homebrew/opt/llvm/bin/{clang,llc,opt,llvm-as,llvm-link}` and `/opt/homebrew/bin/ld.lld`
 - QEMU: `/opt/homebrew/bin/{qemu-system-aarch64,qemu-system-x86_64}`
 - Reference Erlang/OTP 28: `/Users/mio/.asdf/shims/{erl,erlc}`

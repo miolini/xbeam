@@ -7,7 +7,9 @@ main() ->
     S = sum_tail(1000000, 0),
     500000500000 = S,
     ok = countdown(2000000),
-    {ok, S}.
+    Res = {ok, S},
+    io:format("~p~n", [Res]),
+    Res.
 
 sum_tail(0, Acc) -> Acc;
 sum_tail(N, Acc) -> sum_tail(N - 1, Acc + N).

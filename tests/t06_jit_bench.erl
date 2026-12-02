@@ -8,7 +8,9 @@ main() ->
     121393 = F,
     S = loop_sum(5000000, 0),
     12500002500000 = S,
-    {ok, F, S}.
+    Res = {ok, F, S},
+    io:format("~p~n", [Res]),
+    Res.
 
 fib(0) -> 0;
 fib(1) -> 1;

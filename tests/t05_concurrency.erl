@@ -32,7 +32,9 @@ main() ->
     %% fib(18) = 2584, 16 * 2584 = 41344
     41344 = PmapSum,
 
-    {ok, SumWorkers, RingResult, PmapSum}.
+    Res = {ok, SumWorkers, RingResult, PmapSum},
+    io:format("~p~n", [Res]),
+    Res.
 
 %% --- Test 1 helpers ---
 spawn_workers(0, _Parent) -> ok;

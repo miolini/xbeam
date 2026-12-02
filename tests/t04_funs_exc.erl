@@ -49,7 +49,9 @@ main() ->
     end,
     42 = R4,
 
-    {ok, Folded, R1, R2, R3, R4}.
+    Res = {ok, Folded, R1, R2, R3, R4},
+    io:format("~p~n", [Res]),
+    Res.
 
 my_map(_, []) -> [];
 my_map(F, [H | T]) -> [F(H) | my_map(F, T)].

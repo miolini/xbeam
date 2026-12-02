@@ -105,6 +105,8 @@ declare i64  @beam_exec_slice(ptr %proc)
 ; JIT declarations (docs/ABI.md section 4.4)
 declare void @jit_init()
 declare i64  @jit_is_enabled()
+declare i64  @jit_detect_arch()
+declare void @jit_get_stats(ptr %out_mods, ptr %out_funcs, ptr %out_entries)
 declare i64  @jit_compile_module(ptr %mod)
 
 ; NUMA & Process runtime declarations (ir/runtime/numa.ll, process.ll)
@@ -114,6 +116,7 @@ declare i64  @numa_cpu_to_node(i64 %cpu_id)
 declare i64  @numa_distance(i64 %node_a, i64 %node_b)
 declare ptr  @numa_get_node(i64 %node_id)
 declare void @numa_record_migration()
+declare void @numa_print_stats()
 declare void @rt_memzero(ptr %dst, i64 %bytes)
 
 declare void @proc_init()
@@ -150,6 +153,14 @@ declare void @proc_exit(ptr %proc, i64 %reason)
 @.str_sched_reds   = private unnamed_addr constant [6 x i8]  c" reds="
 @.str_sched_sloc   = private unnamed_addr constant [13 x i8] c" steal_local="
 @.str_sched_srem   = private unnamed_addr constant [14 x i8] c" steal_remote="
+@.str_jit_hdr      = private unnamed_addr constant [27 x i8] c"[xbeam] JIT stats: enabled="
+@.str_jit_arch     = private unnamed_addr constant [6 x i8]  c" arch="
+@.str_arch_arm64   = private unnamed_addr constant [5 x i8]  c"arm64"
+@.str_arch_x86     = private unnamed_addr constant [6 x i8]  c"x86_64"
+@.str_arch_unk     = private unnamed_addr constant [7 x i8]  c"unknown"
+@.str_jit_mods     = private unnamed_addr constant [6 x i8]  c" mods="
+@.str_jit_funcs    = private unnamed_addr constant [7 x i8]  c" funcs="
+@.str_jit_entries  = private unnamed_addr constant [9 x i8]  c" entries="
 @.str_nl           = private unnamed_addr constant [1 x i8]  c"\0A"
 
 ; =============================================================================
@@ -1028,6 +1039,9 @@ spawn_root:
 run_all:
   store i64 %rpid, ptr @g_root_pid, align 8
   call void @sched_start_all()
+  call void @sched_print_stats()
+  call void @numa_print_stats()
+  call void @sched_print_jit_stats()
   ret i64 0
 
 err_no_bundle:
@@ -1111,6 +1125,57 @@ loop:
   br i1 %more, label %loop, label %done
 
 done:
+  ret void
+}
+
+define void @sched_print_jit_stats() #0 {
+entry:
+  %mods_p = alloca i64, align 8
+  %funcs_p = alloca i64, align 8
+  %entries_p = alloca i64, align 8
+  store i64 0, ptr %mods_p, align 8
+  store i64 0, ptr %funcs_p, align 8
+  store i64 0, ptr %entries_p, align 8
+
+  %en = call i64 @jit_is_enabled()
+  %arch = call i64 @jit_detect_arch()
+  call void @jit_get_stats(ptr %mods_p, ptr %funcs_p, ptr %entries_p)
+
+  %mods = load i64, ptr %mods_p, align 8
+  %funcs = load i64, ptr %funcs_p, align 8
+  %entries = load i64, ptr %entries_p, align 8
+
+  %w0 = call i64 @hal_write(ptr @.str_jit_hdr, i64 27)
+  call void @sched_print_u64(i64 %en)
+  %w1 = call i64 @hal_write(ptr @.str_jit_arch, i64 6)
+
+  %is_arm64 = icmp eq i64 %arch, 1
+  br i1 %is_arm64, label %p_arm64, label %chk_x86
+
+p_arm64:
+  %wa = call i64 @hal_write(ptr @.str_arch_arm64, i64 5)
+  br label %p_counts
+
+chk_x86:
+  %is_x86 = icmp eq i64 %arch, 2
+  br i1 %is_x86, label %p_x86, label %p_unk
+
+p_x86:
+  %wx = call i64 @hal_write(ptr @.str_arch_x86, i64 6)
+  br label %p_counts
+
+p_unk:
+  %wu = call i64 @hal_write(ptr @.str_arch_unk, i64 7)
+  br label %p_counts
+
+p_counts:
+  %w2 = call i64 @hal_write(ptr @.str_jit_mods, i64 6)
+  call void @sched_print_u64(i64 %mods)
+  %w3 = call i64 @hal_write(ptr @.str_jit_funcs, i64 7)
+  call void @sched_print_u64(i64 %funcs)
+  %w4 = call i64 @hal_write(ptr @.str_jit_entries, i64 9)
+  call void @sched_print_u64(i64 %entries)
+  %w5 = call i64 @hal_write(ptr @.str_nl, i64 1)
   ret void
 }
 

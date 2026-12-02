@@ -46,3 +46,22 @@
   - All 3 platform targets booted and passed a 4-CPU / 2-NUMA pure-IR selftest (`CPUS=4 NUMA=2 MAP=0011 SMP_DONE=4 TIME_OK MEM_OK`).
   - ARM64 JIT live-executed `loop_sum(10000, 0)` across 3 reduction slices on Apple M2 (`rc=2 x0=50005000`).
   - All Erlang tests compiled and oracle-verified with OTP 28 `erlc`/`erl`.
+
+---
+
+## 2026-12-01 — Milestone 2: Pure LLVM IR BEAM Core VM, Full-Stack Integration & End-to-End Verification
+
+- **Core BEAM VM (`ir/core/`)**:
+  - `ir/core/terms.ll` (1,470 lines): Thread-safe atom table (`@atom_init` pre-interning 0..25), per-process heap allocator (`@heap_alloc`) + Cheney copying GC (`@gc_collect`), 64-bit OTP 28 tagged term helpers, term ordering (`@term_compare`), exact equality, flat maps, `@term_print`.
+  - `ir/core/loader.ll` (1,992 lines): Real OTP 28 `.beam` IFF parser (`FOR1`/`BEAM`, `AtU8`/`Atom`, `Code`, `ExpT`, `ImpT`, `LitT` with pure LLVM IR RFC 1950/1951 DEFLATE inflate + ETF decoder, `FunT`), BEAM compact term operand decoder (including OTP 28 `TAG_z=5`), 185-opcode label indexer, module/export tables, `XBMB` bundle loader.
+  - `ir/core/bifs.ll` (1,684 lines): Core `erlang` arithmetic, bitwise, comparison, guard, list, tuple, binary, map, process (`spawn/3`, `self/0`, `send/2`, `register/2`, `whereis/1`), system, `io:format/1,2`, `lists`, and `maps` BIFs.
+  - `ir/core/interp.ll` (2,843 lines): Full OTP 28 bytecode interpreter (including `bs_start_match4`/`bs_match`/`bs_get_tail` binary pattern matching, closures `make_fun3`/`call_fun`, mailboxes `send`/`loop_rec`/`remove_message`/`wait`/`wait_timeout`, `try`/`catch`/`raise`, reduction counting) with seamless interpreter↔JIT dispatch (`@jit_enter`, `@beam_interp_fallback`).
+- **Runtime & Build Polish**:
+  - Updated `ir/runtime/scheduler.ll` so `@xbeam_boot` prints scheduler, NUMA locality, and JIT execution statistics (`@sched_print_stats`, `@numa_print_stats`, `@sched_print_jit_stats`).
+  - Updated `Makefile` (`LLD := /opt/homebrew/bin/ld.lld`) and `AGENTS.md`.
+  - Expanded `tests/` with `tests/unikernel_math.erl` and multi-module JIT + SMP/NUMA verification across all 3 targets.
+- **Verified (All Targets Passing)**:
+  - **Pure-IR & Docs Audit** (`make verify-pure-ir`, `./tests/audit.sh`): **PASS** — 13 `.ll` files (19,031 lines) + 2 `.ld` linker scripts (96 lines) in `ir/`, 0 forbidden files.
+  - **Host macOS ARM64** (`make test-host`): **14/14 PASS** against OTP 28 `erl` oracle (7 test suites × JIT and `--no-jit`), 4/4 schedulers active across 2 NUMA nodes (`local_alloc=2369`, `remote_alloc=0`), **18.69x ARM64 JIT speedup** (`312.04 ms` interpreter vs `16.69 ms` native ARM64 JIT).
+  - **ARM64 HVF Unikernel** (`make test-arm64`): **PASS** — `{ok,987,3628800,5000050000,63168}`, 4/4 schedulers active across 2 NUMA nodes (`local_alloc=131`, `remote_alloc=0`, `migrations=8`), native ARM64 JIT (`enabled=1 arch=arm64 mods=1 funcs=6 entries=93`).
+  - **x86_64 QEMU q35 Unikernel** (`make test-x86_64`): **PASS** — `{ok,987,3628800,5000050000,63168}`, multi-scheduler across both NUMA nodes (`nodes=2 local_alloc=131 remote_alloc=0 migrations=19`), native x86_64 JIT (`enabled=1 arch=x86_64 mods=1 funcs=6 entries=93`).
