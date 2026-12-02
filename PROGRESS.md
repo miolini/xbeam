@@ -255,3 +255,27 @@
   - **`make test-membrane`**: **6/6 consecutive PASS** on `build/host/xbeam --smp 4 --numa 2` (full ARM64 JIT, 4/4 schedulers, 2 NUMA nodes) -> `{ok,membrane_verified,20,4000,10000,8044}`; Python `wave` stdlib validates `/tmp/xbeam_membrane_out.wav` as a real 8000 Hz 16-bit mono WAV with 4,000 frames and peak `10000`.
   - **Pure-IR & Docs Audit** (`make verify-pure-ir`, `./tests/audit.sh`): **PASS** — 15 `.ll` files (28,919 lines) + 2 `.ld` linker scripts (96 lines) in `ir/`, 0 forbidden files.
   - **Zero regressions**: `make test-host`, `make test-otp-suites`, `make test-selfhost-compiler`, `make test-arm64`, `make test-x86_64` ALL PASS.
+
+---
+
+## 2026-12-01 — Milestone 12: Round 2 Adversarial Bug-Hunting Audit (13+ Real Bugs Fixed; All 16/16 Targets Passing)
+
+- **Core VM Fixes (`ir/core/{sys_bifs.ll,loader.ll,interp.ll}` — 6 bugs)**:
+  - Replaced SHA-1 prefix stub in `erlang:md5/1` with full pure LLVM IR **RFC 1321 MD5** (`@md5_compute`).
+  - Hardened `base64:decode/1` to reject invalid non-base64 characters and impossible `count % 4 == 1` lengths with `error:badarg`.
+  - Added full end-of-buffer bounds checking (`@etf_has`) and error propagation across every tag in `@etf_decode_term` (`erlang:binary_to_term/1` now raises `badarg` on malformed/truncated ETF).
+  - Added small-int type checks, negative offset/len rejection (`badarg`), and partial-write loops (>64 KB) in `file:{pread/3, pwrite/3, write_file/2}`.
+  - Added `.beam` chunk-size bounds checking in `@beam_load_module` (`code:load_binary/3` returns `{error, badfile}` on truncated chunks) and dynamic >64 KB page-buffer growth (`@bcb_ensure`) in `bs_create_bin`.
+- **JIT Fixes (`ir/jit/jit_core.ll` — 4 bugs)**:
+  - Removed stale permanent import caching in `@jit_helper_resolve_import` so live `code:load_binary/3` hot reloads take effect immediately even from JIT-compiled callers.
+  - Added `proc->status == 4` (`EXITED`) atomic `acquire` check in JIT nested yield-refill loops so externally killed JIT processes exit immediately instead of spinning.
+  - Added null/65536-word bounds guard to `@jit_stack_has_jit_cp` and `import_idx < num_imports` bounds checks across JIT import helpers; verified ARM64/x86_64 guard-BIF parity.
+- **Host HAL Fixes (`ir/platform/host_darwin_arm64/hal.ll` — 3 bugs)**:
+  - Added embedded NUL byte rejection (`@host_has_nul`) in `@hal_file_open`, `@hal_file_delete`, and `@hal_find_and_load_beam`.
+  - Fixed negative-length handling (`len < 0` returns `-1` instead of `0`) in `@hal_file_pread`/`pwrite`/`@hal_tcp_send`, added `offset + len` overflow guard and `EINTR` retry on `fsync`.
+  - Added `timeout_ms < -1` and `POLLERR|POLLNVAL` (`0x28`) error detection in `@hal_tcp_poll_read`.
+- **Round 2 Adversarial Regression Suite (`tests/t09_bug_hunt_v2.erl`, wired into `tests/run_host_tests.sh`)**:
+  - Verified all 8 NIST SHA-1 & all 8 RFC 1321 MD5 block-boundary vectors (0, 3, 55, 56, 63, 64, 65, 128 B), Base64 roundtrips + `badarg`, 24-term ETF roundtrips + 4 malformed/truncated ETF `badarg` cases, `zlib:compress`, signed/unsigned LE/BE bitstrings, malformed `.beam` `code:load_binary/3`, and `file:*` edge cases in both JIT and `--no-jit`.
+- **Verified (ALL 16/16 Targets Passing)**:
+  - `./tests/audit.sh` & `make verify-pure-ir`: **PASS** — 15 `.ll` files (29,485 lines) + 2 `.ld` linker scripts (96 lines) in `ir/`, 0 forbidden files.
+  - `make test-host` (**18/18 PASS**, **19.28x** ARM64 JIT speedup), `make test-otp-suites` (**50/50 PASS** across 12 unmodified official OTP 28 suites), `make test-otp`, `make test-phoenix`, `make test-openriak`, `make test-rabbitmq`, `make test-ra-raft`, `make test-emqx-mqtt`, `make test-cowboy-ws`, `make test-couchdb`, `make test-broadway-oban`, `make test-selfhost-compiler`, `make test-membrane`, `make test-arm64`, `make test-x86_64`: **ALL PASS**.

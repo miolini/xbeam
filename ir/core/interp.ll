@@ -288,6 +288,35 @@ done:
   ret i64 %mask
 }
 
+define internal ptr @bcb_ensure(ptr %buf_p, ptr %pgs_p, i64 %pos, i64 %add_bytes) {
+entry:
+  %cur_buf = load ptr, ptr %buf_p, align 8
+  %cur_pgs = load i64, ptr %pgs_p, align 8
+  %cap = shl i64 %cur_pgs, 12
+  %need = add i64 %pos, %add_bytes
+  %fits = icmp ule i64 %need, %cap
+  br i1 %fits, label %ok, label %grow
+ok:
+  ret ptr %cur_buf
+grow:
+  %min_pg0 = add i64 %need, 4095
+  %min_pgs = lshr i64 %min_pg0, 12
+  %dbl_pgs = shl i64 %cur_pgs, 1
+  %use_dbl = icmp ugt i64 %dbl_pgs, %min_pgs
+  %new_pgs = select i1 %use_dbl, i64 %dbl_pgs, i64 %min_pgs
+  %new_buf = call ptr @hal_alloc_pages(i64 %new_pgs, i64 0)
+  %has_old = icmp sgt i64 %pos, 0
+  br i1 %has_old, label %cp, label %swap
+cp:
+  call void @xbeam_memcpy(ptr %new_buf, ptr %cur_buf, i64 %pos)
+  br label %swap
+swap:
+  call void @hal_free_pages(ptr %cur_buf, i64 %cur_pgs)
+  store ptr %new_buf, ptr %buf_p, align 8
+  store i64 %new_pgs, ptr %pgs_p, align 8
+  ret ptr %new_buf
+}
+
 define internal i1 @bs_streq(ptr %p, i64 %len, ptr %cp, i64 %clen) {
 entry:
   %le = icmp eq i64 %len, %clen
@@ -745,6 +774,8 @@ entry:
   %v6 = alloca i64, align 8
   %t7 = alloca i64, align 8
   %v7 = alloca i64, align 8
+  %bcb_buf_p = alloca ptr, align 8
+  %bcb_pgs_p = alloca i64, align 8
   %ap3_nl  = alloca i64, align 8
   %ap3_arr = alloca [16 x i64], align 8
   %from_catch_exc = alloca i64, align 8
@@ -3889,8 +3920,10 @@ op_bs_create_bin:
   %bcb_dv = load i64, ptr %v1, align 8
   %bcb_n  = load i64, ptr %v2, align 8
   %bcb_segs = udiv i64 %bcb_n, 6
-  ; Allocate 64 KB scratch buffer (16 pages) for constructing binary
-  %bcb_buf = call ptr @hal_alloc_pages(i64 16, i64 0)
+  ; Allocate dynamically-growing scratch buffer (starts at 16 pages = 64 KB)
+  %bcb_buf0 = call ptr @hal_alloc_pages(i64 16, i64 0)
+  store ptr %bcb_buf0, ptr %bcb_buf_p, align 8
+  store i64 16, ptr %bcb_pgs_p, align 8
   store i64 0, ptr %bcb_pos, align 8
   br label %bcb_loop
 
@@ -3935,7 +3968,8 @@ bcb_bin_copy:
   %bc_bytes = lshr i64 %bc_bits, 3
   %bc_bdata = getelementptr i64, ptr %bc_bp, i64 2
   %bc_curp = load i64, ptr %bcb_pos, align 8
-  %bc_dstp = getelementptr i8, ptr %bcb_buf, i64 %bc_curp
+  %bc_buf1 = call ptr @bcb_ensure(ptr %bcb_buf_p, ptr %bcb_pgs_p, i64 %bc_curp, i64 %bc_bytes)
+  %bc_dstp = getelementptr i8, ptr %bc_buf1, i64 %bc_curp
   call void @xbeam_memcpy(ptr %bc_dstp, ptr %bc_bdata, i64 %bc_bytes)
   %bc_newp = add i64 %bc_curp, %bc_bytes
   store i64 %bc_newp, ptr %bcb_pos, align 8
@@ -3954,7 +3988,8 @@ bcb_do_str:
 bcb_str_copy:
   %bc_ssrc = getelementptr i8, ptr %bc_strt, i64 %bc_soff
   %bc_scurp = load i64, ptr %bcb_pos, align 8
-  %bc_sdstp = getelementptr i8, ptr %bcb_buf, i64 %bc_scurp
+  %bc_buf2 = call ptr @bcb_ensure(ptr %bcb_buf_p, ptr %bcb_pgs_p, i64 %bc_scurp, i64 %bc_slen)
+  %bc_sdstp = getelementptr i8, ptr %bc_buf2, i64 %bc_scurp
   call void @xbeam_memcpy(ptr %bc_sdstp, ptr %bc_ssrc, i64 %bc_slen)
   %bc_snewp = add i64 %bc_scurp, %bc_slen
   store i64 %bc_snewp, ptr %bcb_pos, align 8
@@ -3982,6 +4017,7 @@ bcb_do_int:
   %bci_lflg = and i64 %bci_flags, 2
   %bci_is_le = icmp ne i64 %bci_lflg, 0
   %bci_p0 = load i64, ptr %bcb_pos, align 8
+  %bci_buf = call ptr @bcb_ensure(ptr %bcb_buf_p, ptr %bcb_pgs_p, i64 %bci_p0, i64 %bci_nbytes)
   br label %bci_loop
 bci_loop:
   %bcii = phi i64 [ 0, %bcb_do_int ], [ %bcii_n, %bci_body ]
@@ -3995,7 +4031,7 @@ bci_body:
   %bci_sv = lshr i64 %bci_val, %bci_sh
   %bci_b8 = trunc i64 %bci_sv to i8
   %bci_off = add i64 %bci_p0, %bcii
-  %bci_dp = getelementptr i8, ptr %bcb_buf, i64 %bci_off
+  %bci_dp = getelementptr i8, ptr %bci_buf, i64 %bci_off
   store i8 %bci_b8, ptr %bci_dp, align 1
   %bcii_n = add i64 %bcii, 1
   br label %bci_loop
@@ -4014,11 +4050,12 @@ bcb_do_utf8:
   %bcu_term = call i64 @eval_src(ptr %proc, ptr %mod, i64 %bcu_vt, i64 %bcu_vv)
   %bcu_cp = ashr i64 %bcu_term, 4
   %bcu_p0 = load i64, ptr %bcb_pos, align 8
+  %bcu_buf = call ptr @bcb_ensure(ptr %bcb_buf_p, ptr %bcb_pgs_p, i64 %bcu_p0, i64 4)
   %bcu_lt80 = icmp ult i64 %bcu_cp, 128
   br i1 %bcu_lt80, label %bcu_1, label %bcu_2
 bcu_1:
   %bcu_b0 = trunc i64 %bcu_cp to i8
-  %bcu_dp0 = getelementptr i8, ptr %bcb_buf, i64 %bcu_p0
+  %bcu_dp0 = getelementptr i8, ptr %bcu_buf, i64 %bcu_p0
   store i8 %bcu_b0, ptr %bcu_dp0, align 1
   %bcu_p1 = add i64 %bcu_p0, 1
   store i64 %bcu_p1, ptr %bcb_pos, align 8
@@ -4030,9 +4067,9 @@ bcu_2:
   %bcu_lo = or i64 %bcu_lo0, 128
   %bcu_2a = trunc i64 %bcu_hi to i8
   %bcu_2b = trunc i64 %bcu_lo to i8
-  %bcu_dp2a = getelementptr i8, ptr %bcb_buf, i64 %bcu_p0
+  %bcu_dp2a = getelementptr i8, ptr %bcu_buf, i64 %bcu_p0
   %bcu_p2x = add i64 %bcu_p0, 1
-  %bcu_dp2b = getelementptr i8, ptr %bcb_buf, i64 %bcu_p2x
+  %bcu_dp2b = getelementptr i8, ptr %bcu_buf, i64 %bcu_p2x
   store i8 %bcu_2a, ptr %bcu_dp2a, align 1
   store i8 %bcu_2b, ptr %bcu_dp2b, align 1
   %bcu_p2 = add i64 %bcu_p0, 2
@@ -4045,8 +4082,10 @@ bcb_cont:
 
 bcb_done:
   %bcb_final_len = load i64, ptr %bcb_pos, align 8
-  %bcb_res = call i64 @term_make_bin(ptr %proc, ptr %bcb_buf, i64 %bcb_final_len)
-  call void @hal_free_pages(ptr %bcb_buf, i64 16)
+  %bcb_final_buf = load ptr, ptr %bcb_buf_p, align 8
+  %bcb_final_pgs = load i64, ptr %bcb_pgs_p, align 8
+  %bcb_res = call i64 @term_make_bin(ptr %proc, ptr %bcb_final_buf, i64 %bcb_final_len)
+  call void @hal_free_pages(ptr %bcb_final_buf, i64 %bcb_final_pgs)
   call void @store_dst(ptr %proc, i64 %bcb_dt, i64 %bcb_dv, i64 %bcb_res)
   br label %dispatch
 

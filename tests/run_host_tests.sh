@@ -22,6 +22,7 @@ TESTS=(
     t05_concurrency
     t06_jit_bench
     t08_bug_hunt
+    t09_bug_hunt_v2
 )
 
 PASS=0
@@ -44,7 +45,7 @@ run_one() {
     done
 
     local expected
-    expected=$("$ERL" -pa "$OUT_DIR" -noshell -eval "$mod:main(), halt().")
+    expected=$("$ERL" -pa "$OUT_DIR" -noshell -eval "$mod:main(), halt()." 2>/dev/null | tail -n 1)
 
     local output
     if ! output=$("$XBEAM" "${flags[@]}" "$OUT_DIR/$mod.beam" "${extra_beams[@]}" 2>&1); then

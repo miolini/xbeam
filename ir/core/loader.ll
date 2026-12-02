@@ -1117,14 +1117,35 @@ fail:
 ; External Term Format (ETF) Decoder (for LitT literals)
 ; =============================================================================
 
-define internal i64 @etf_decode_term(ptr %pp) {
+define internal i1 @etf_has(ptr %p, i64 %end_i, i64 %need) {
+entry:
+  %unb = icmp eq i64 %end_i, 0
+  br i1 %unb, label %ok, label %chk
+chk:
+  %pi = ptrtoint ptr %p to i64
+  %in_rng = icmp ule i64 %pi, %end_i
+  br i1 %in_rng, label %chk_rem, label %no
+chk_rem:
+  %rem = sub i64 %end_i, %pi
+  %fits = icmp uge i64 %rem, %need
+  ret i1 %fits
+ok:
+  ret i1 true
+no:
+  ret i1 false
+}
+
+define internal i64 @etf_decode_term(ptr %pp, i64 %end_i) {
 entry:
   %p0 = load ptr, ptr %pp, align 8
+  %ok0 = call i1 @etf_has(ptr %p0, i64 %end_i, i64 1)
+  br i1 %ok0, label %read_tag, label %etf_bad
+read_tag:
   %tag8 = load i8, ptr %p0, align 1
   %p1 = getelementptr i8, ptr %p0, i64 1
   store ptr %p1, ptr %pp, align 8
   %tag = zext i8 %tag8 to i64
-  switch i64 %tag, label %etf_nil [
+  switch i64 %tag, label %etf_bad [
     i64 97,  label %etf_small_int
     i64 98,  label %etf_int32
     i64 70,  label %etf_float
@@ -1143,11 +1164,23 @@ entry:
     i64 113, label %etf_export
   ]
 
+etf_bad:
+  ret i64 0
+
 etf_export:
   ; EXPORT_EXT (113): ModAtom, FunAtom, ArityInt -> 4-word lazy export fun
-  %ex_m = call i64 @etf_decode_term(ptr %pp)
-  %ex_f = call i64 @etf_decode_term(ptr %pp)
-  %ex_at = call i64 @etf_decode_term(ptr %pp)
+  %ex_m = call i64 @etf_decode_term(ptr %pp, i64 %end_i)
+  %ex_mok = icmp ne i64 %ex_m, 0
+  br i1 %ex_mok, label %ex_f_step, label %etf_bad
+ex_f_step:
+  %ex_f = call i64 @etf_decode_term(ptr %pp, i64 %end_i)
+  %ex_fok = icmp ne i64 %ex_f, 0
+  br i1 %ex_fok, label %ex_a_step, label %etf_bad
+ex_a_step:
+  %ex_at = call i64 @etf_decode_term(ptr %pp, i64 %end_i)
+  %ex_aok = icmp ne i64 %ex_at, 0
+  br i1 %ex_aok, label %ex_build, label %etf_bad
+ex_build:
   %ex_ar = ashr i64 %ex_at, 4
   %ex_obj = call ptr @loader_alloc(i64 32)
   store i64 212, ptr %ex_obj, align 8 ; (3<<6)|20 = 212 (SUBTAG_FUN)
@@ -1167,6 +1200,9 @@ etf_nil:
 
 etf_small_int:
   %si_p = load ptr, ptr %pp, align 8
+  %si_ok = call i1 @etf_has(ptr %si_p, i64 %end_i, i64 1)
+  br i1 %si_ok, label %si_go, label %etf_bad
+si_go:
   %si_b = load i8, ptr %si_p, align 1
   %si_n = getelementptr i8, ptr %si_p, i64 1
   store ptr %si_n, ptr %pp, align 8
@@ -1177,6 +1213,9 @@ etf_small_int:
 
 etf_int32:
   %i32_p = load ptr, ptr %pp, align 8
+  %i32_ok = call i1 @etf_has(ptr %i32_p, i64 %end_i, i64 4)
+  br i1 %i32_ok, label %i32_go, label %etf_bad
+i32_go:
   %i32_v = call i64 @read_i32_be(ptr %i32_p)
   %i32_n = getelementptr i8, ptr %i32_p, i64 4
   store ptr %i32_n, ptr %pp, align 8
@@ -1186,6 +1225,9 @@ etf_int32:
 
 etf_float:
   %fp = load ptr, ptr %pp, align 8
+  %f_ok = call i1 @etf_has(ptr %fp, i64 %end_i, i64 8)
+  br i1 %f_ok, label %f_go, label %etf_bad
+f_go:
   %fhi = call i64 @read_u32_be(ptr %fp)
   %fp4 = getelementptr i8, ptr %fp, i64 4
   %flo = call i64 @read_u32_be(ptr %fp4)
@@ -1203,8 +1245,14 @@ etf_float:
 
 etf_atom16:
   %a16_p = load ptr, ptr %pp, align 8
+  %a16_ok0 = call i1 @etf_has(ptr %a16_p, i64 %end_i, i64 2)
+  br i1 %a16_ok0, label %a16_len_step, label %etf_bad
+a16_len_step:
   %a16_len = call i64 @read_u16_be(ptr %a16_p)
   %a16_str = getelementptr i8, ptr %a16_p, i64 2
+  %a16_ok1 = call i1 @etf_has(ptr %a16_str, i64 %end_i, i64 %a16_len)
+  br i1 %a16_ok1, label %a16_go, label %etf_bad
+a16_go:
   %a16_end = getelementptr i8, ptr %a16_str, i64 %a16_len
   store ptr %a16_end, ptr %pp, align 8
   %a16_t = call i64 @atom_intern(ptr %a16_str, i64 %a16_len)
@@ -1212,9 +1260,15 @@ etf_atom16:
 
 etf_atom8:
   %a8_p = load ptr, ptr %pp, align 8
+  %a8_ok0 = call i1 @etf_has(ptr %a8_p, i64 %end_i, i64 1)
+  br i1 %a8_ok0, label %a8_len_step, label %etf_bad
+a8_len_step:
   %a8_lb = load i8, ptr %a8_p, align 1
   %a8_len = zext i8 %a8_lb to i64
   %a8_str = getelementptr i8, ptr %a8_p, i64 1
+  %a8_ok1 = call i1 @etf_has(ptr %a8_str, i64 %end_i, i64 %a8_len)
+  br i1 %a8_ok1, label %a8_go, label %etf_bad
+a8_go:
   %a8_end = getelementptr i8, ptr %a8_str, i64 %a8_len
   store ptr %a8_end, ptr %pp, align 8
   %a8_t = call i64 @atom_intern(ptr %a8_str, i64 %a8_len)
@@ -1222,6 +1276,9 @@ etf_atom8:
 
 etf_small_tuple:
   %st_p = load ptr, ptr %pp, align 8
+  %st_ok = call i1 @etf_has(ptr %st_p, i64 %end_i, i64 1)
+  br i1 %st_ok, label %st_go, label %etf_bad
+st_go:
   %st_ab = load i8, ptr %st_p, align 1
   %st_arity = zext i8 %st_ab to i64
   %st_n = getelementptr i8, ptr %st_p, i64 1
@@ -1230,13 +1287,20 @@ etf_small_tuple:
 
 etf_large_tuple:
   %lt_p = load ptr, ptr %pp, align 8
+  %lt_ok = call i1 @etf_has(ptr %lt_p, i64 %end_i, i64 4)
+  br i1 %lt_ok, label %lt_go, label %etf_bad
+lt_go:
   %lt_arity = call i64 @read_u32_be(ptr %lt_p)
   %lt_n = getelementptr i8, ptr %lt_p, i64 4
   store ptr %lt_n, ptr %pp, align 8
   br label %etf_tuple_common
 
 etf_tuple_common:
-  %tarity = phi i64 [ %st_arity, %etf_small_tuple ], [ %lt_arity, %etf_large_tuple ]
+  %tarity = phi i64 [ %st_arity, %st_go ], [ %lt_arity, %lt_go ]
+  %tp_cur = load ptr, ptr %pp, align 8
+  %t_ok = call i1 @etf_has(ptr %tp_cur, i64 %end_i, i64 %tarity)
+  br i1 %t_ok, label %etf_tup_alloc, label %etf_bad
+etf_tup_alloc:
   %twords = add i64 %tarity, 1
   %tbytes = shl i64 %twords, 3
   %tobj = call ptr @loader_alloc(i64 %tbytes)
@@ -1244,11 +1308,14 @@ etf_tuple_common:
   store i64 %thdr, ptr %tobj, align 8
   br label %etf_tup_loop
 etf_tup_loop:
-  %ti = phi i64 [ 1, %etf_tuple_common ], [ %ti_n, %etf_tup_body ]
+  %ti = phi i64 [ 1, %etf_tup_alloc ], [ %ti_n, %etf_tup_store ]
   %tcmp = icmp sle i64 %ti, %tarity
   br i1 %tcmp, label %etf_tup_body, label %etf_tup_done
 etf_tup_body:
-  %ev = call i64 @etf_decode_term(ptr %pp)
+  %ev = call i64 @etf_decode_term(ptr %pp, i64 %end_i)
+  %ev_ok = icmp ne i64 %ev, 0
+  br i1 %ev_ok, label %etf_tup_store, label %etf_bad
+etf_tup_store:
   %ep = getelementptr i64, ptr %tobj, i64 %ti
   store i64 %ev, ptr %ep, align 8
   %ti_n = add i64 %ti, 1
@@ -1260,8 +1327,14 @@ etf_tup_done:
 
 etf_string:
   %sp = load ptr, ptr %pp, align 8
+  %s_ok0 = call i1 @etf_has(ptr %sp, i64 %end_i, i64 2)
+  br i1 %s_ok0, label %s_len_step, label %etf_bad
+s_len_step:
   %slen = call i64 @read_u16_be(ptr %sp)
   %sdata = getelementptr i8, ptr %sp, i64 2
+  %s_ok1 = call i1 @etf_has(ptr %sdata, i64 %end_i, i64 %slen)
+  br i1 %s_ok1, label %s_go, label %etf_bad
+s_go:
   %send = getelementptr i8, ptr %sdata, i64 %slen
   store ptr %send, ptr %pp, align 8
   %s_empty = icmp eq i64 %slen, 0
@@ -1301,18 +1374,27 @@ str_done:
 
 etf_list:
   %lp = load ptr, ptr %pp, align 8
+  %l_ok0 = call i1 @etf_has(ptr %lp, i64 %end_i, i64 4)
+  br i1 %l_ok0, label %l_len_step, label %etf_bad
+l_len_step:
   %llen = call i64 @read_u32_be(ptr %lp)
   %lp4 = getelementptr i8, ptr %lp, i64 4
+  %l_ok1 = call i1 @etf_has(ptr %lp4, i64 %end_i, i64 %llen)
+  br i1 %l_ok1, label %l_go, label %etf_bad
+l_go:
   store ptr %lp4, ptr %pp, align 8
   %lcells_bytes = shl i64 %llen, 4
   %lcells = call ptr @loader_alloc(i64 %lcells_bytes)
   br label %l_loop
 l_loop:
-  %li = phi i64 [ 0, %etf_list ], [ %li_n, %l_body ], [ %li_n, %l_link ]
+  %li = phi i64 [ 0, %l_go ], [ %li_n, %l_store ], [ %li_n, %l_link ]
   %lcmp = icmp slt i64 %li, %llen
   br i1 %lcmp, label %l_body, label %l_tail
 l_body:
-  %lv = call i64 @etf_decode_term(ptr %pp)
+  %lv = call i64 @etf_decode_term(ptr %pp, i64 %end_i)
+  %lv_ok = icmp ne i64 %lv, 0
+  br i1 %lv_ok, label %l_store, label %etf_bad
+l_store:
   %lcidx = shl i64 %li, 1
   %lcp = getelementptr i64, ptr %lcells, i64 %lcidx
   store i64 %lv, ptr %lcp, align 8
@@ -1329,7 +1411,10 @@ l_link:
   store i64 %lnext_t, ptr %ltl_p, align 8
   br label %l_loop
 l_tail:
-  %tail_v = call i64 @etf_decode_term(ptr %pp)
+  %tail_v = call i64 @etf_decode_term(ptr %pp, i64 %end_i)
+  %tv_ok = icmp ne i64 %tail_v, 0
+  br i1 %tv_ok, label %l_tail_ok, label %etf_bad
+l_tail_ok:
   %l_empty = icmp eq i64 %llen, 0
   br i1 %l_empty, label %ret_tail, label %set_tail
 ret_tail:
@@ -1346,8 +1431,14 @@ set_tail:
 
 etf_binary:
   %bp = load ptr, ptr %pp, align 8
+  %b_ok0 = call i1 @etf_has(ptr %bp, i64 %end_i, i64 4)
+  br i1 %b_ok0, label %b_len_step, label %etf_bad
+b_len_step:
   %blen = call i64 @read_u32_be(ptr %bp)
   %bdata = getelementptr i8, ptr %bp, i64 4
+  %b_ok1 = call i1 @etf_has(ptr %bdata, i64 %end_i, i64 %blen)
+  br i1 %b_ok1, label %b_go, label %etf_bad
+b_go:
   %bend = getelementptr i8, ptr %bdata, i64 %blen
   store ptr %bend, ptr %pp, align 8
   %bwd0 = add i64 %blen, 7
@@ -1370,8 +1461,15 @@ etf_binary:
 
 etf_map:
   %mp = load ptr, ptr %pp, align 8
+  %m_ok0 = call i1 @etf_has(ptr %mp, i64 %end_i, i64 4)
+  br i1 %m_ok0, label %m_len_step, label %etf_bad
+m_len_step:
   %msz = call i64 @read_u32_be(ptr %mp)
   %mp4 = getelementptr i8, ptr %mp, i64 4
+  %msz2_chk = shl i64 %msz, 1
+  %m_ok1 = call i1 @etf_has(ptr %mp4, i64 %end_i, i64 %msz2_chk)
+  br i1 %m_ok1, label %m_go, label %etf_bad
+m_go:
   store ptr %mp4, ptr %pp, align 8
   %msz2 = shl i64 %msz, 1
   %marity = add i64 %msz2, 1
@@ -1385,12 +1483,18 @@ etf_map:
   store i64 %msz, ptr %mszp, align 8
   br label %m_loop
 m_loop:
-  %mi = phi i64 [ 0, %etf_map ], [ %mi_n, %m_body ]
+  %mi = phi i64 [ 0, %m_go ], [ %mi_n, %m_store ]
   %mcmp = icmp slt i64 %mi, %msz
   br i1 %mcmp, label %m_body, label %m_done
 m_body:
-  %mk = call i64 @etf_decode_term(ptr %pp)
-  %mv = call i64 @etf_decode_term(ptr %pp)
+  %mk = call i64 @etf_decode_term(ptr %pp, i64 %end_i)
+  %mk_ok = icmp ne i64 %mk, 0
+  br i1 %mk_ok, label %m_val_step, label %etf_bad
+m_val_step:
+  %mv = call i64 @etf_decode_term(ptr %pp, i64 %end_i)
+  %mv_ok = icmp ne i64 %mv, 0
+  br i1 %mv_ok, label %m_store, label %etf_bad
+m_store:
   %mk_off = add i64 2, %mi
   %mv_base = add i64 2, %msz
   %mv_off = add i64 %mv_base, %mi
@@ -1407,18 +1511,24 @@ m_done:
 
 etf_small_big:
   %sbp = load ptr, ptr %pp, align 8
+  %sb_ok0 = call i1 @etf_has(ptr %sbp, i64 %end_i, i64 2)
+  br i1 %sb_ok0, label %sb_len_step, label %etf_bad
+sb_len_step:
   %sb_n8 = load i8, ptr %sbp, align 1
   %sb_sign_p = getelementptr i8, ptr %sbp, i64 1
   %sb_sign8 = load i8, ptr %sb_sign_p, align 1
   %sb_n = zext i8 %sb_n8 to i64
   %sb_data = getelementptr i8, ptr %sbp, i64 2
+  %sb_ok1 = call i1 @etf_has(ptr %sb_data, i64 %end_i, i64 %sb_n)
+  br i1 %sb_ok1, label %sb_go, label %etf_bad
+sb_go:
   %sb_end = getelementptr i8, ptr %sb_data, i64 %sb_n
   store ptr %sb_end, ptr %pp, align 8
   ; Decode up to 7 bytes as small int (little-endian)
   br label %sb_loop
 sb_loop:
-  %sbi = phi i64 [ 0, %etf_small_big ], [ %sbi_n, %sb_body ]
-  %sb_acc = phi i64 [ 0, %etf_small_big ], [ %sb_acc_n, %sb_body ]
+  %sbi = phi i64 [ 0, %sb_go ], [ %sbi_n, %sb_body ]
+  %sb_acc = phi i64 [ 0, %sb_go ], [ %sb_acc_n, %sb_body ]
   %sbcmp = icmp slt i64 %sbi, %sb_n
   br i1 %sbcmp, label %sb_body, label %sb_done
 sb_body:
@@ -1447,11 +1557,11 @@ entry:
   %p_start = getelementptr i8, ptr %buf, i64 1
   %p_init = select i1 %is_131, ptr %p_start, ptr %buf
   store ptr %p_init, ptr %pp, align 8
-  %t = call i64 @etf_decode_term(ptr %pp)
+  %t = call i64 @etf_decode_term(ptr %pp, i64 0)
   ret i64 %t
 }
 
-; Exported ETF decoder for erlang:binary_to_term/1 (returns 0 on invalid header)
+; Exported ETF decoder for erlang:binary_to_term/1 (returns 0 on invalid/truncated input)
 define i64 @beam_etf_decode(ptr %buf, i64 %len) {
 entry:
   %ok_len = icmp sge i64 %len, 2
@@ -1463,8 +1573,10 @@ chk_ver:
 decode:
   %pp = alloca ptr, align 8
   %p_start = getelementptr i8, ptr %buf, i64 1
+  %p_end = getelementptr i8, ptr %buf, i64 %len
+  %end_i = ptrtoint ptr %p_end to i64
   store ptr %p_start, ptr %pp, align 8
-  %t = call i64 @etf_decode_term(ptr %pp)
+  %t = call i64 @etf_decode_term(ptr %pp, i64 %end_i)
   ret i64 %t
 bad:
   ret i64 0
@@ -1603,6 +1715,10 @@ read_chunk:
   %cid = call i64 @read_u32_be(ptr %cp)
   %cszp = getelementptr i8, ptr %cp, i64 4
   %csz = call i64 @read_u32_be(ptr %cszp)
+  %rem_data = sub i64 %rem, 8
+  %csz_ok = icmp ule i64 %csz, %rem_data
+  br i1 %csz_ok, label %chunk_dispatch, label %fail
+chunk_dispatch:
   %cdata = getelementptr i8, ptr %cp, i64 8
 
   ; AtU8 = 0x41745538 = 1098143032, Atom = 0x41746F6D = 1098149741

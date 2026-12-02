@@ -944,21 +944,19 @@ err:
 ; Shared Runtime Helpers Invoked From Native JIT Machine Code
 ; -----------------------------------------------------------------------------
 
-; Resolve & cache %struct.Import[import_idx].export_ptr
+; Resolve %struct.Import[import_idx] dynamically via @beam_find_export so live
+; hot code reload (code:load_binary/3) immediately dispatches to the newest version!
 define ptr @jit_helper_resolve_import(ptr %mod, i64 %import_idx) {
 entry:
+  %nimp_p = getelementptr %struct.Module, ptr %mod, i64 0, i32 5
+  %nimp = load i64, ptr %nimp_p, align 8
+  %in_b = icmp ult i64 %import_idx, %nimp
+  br i1 %in_b, label %do_lookup, label %ret_null
+
+do_lookup:
   %imps_ptr = getelementptr %struct.Module, ptr %mod, i64 0, i32 6
   %imps = load ptr, ptr %imps_ptr, align 8
   %imp = getelementptr %struct.Import, ptr %imps, i64 %import_idx
-  %exp_slot = getelementptr %struct.Import, ptr %imp, i64 0, i32 3
-  %cached = load ptr, ptr %exp_slot, align 8
-  %has_cached = icmp ne ptr %cached, null
-  br i1 %has_cached, label %ret_cached, label %do_lookup
-
-ret_cached:
-  ret ptr %cached
-
-do_lookup:
   %m_ptr = getelementptr %struct.Import, ptr %imp, i64 0, i32 0
   %f_ptr = getelementptr %struct.Import, ptr %imp, i64 0, i32 1
   %a_ptr = getelementptr %struct.Import, ptr %imp, i64 0, i32 2
@@ -966,11 +964,6 @@ do_lookup:
   %f = load i64, ptr %f_ptr, align 8
   %a = load i64, ptr %a_ptr, align 8
   %exp = call ptr @beam_find_export(i64 %m, i64 %f, i64 %a)
-  %found = icmp ne ptr %exp, null
-  br i1 %found, label %cache_it, label %ret_null
-
-cache_it:
-  store ptr %exp, ptr %exp_slot, align 8
   ret ptr %exp
 
 ret_null:
@@ -982,6 +975,12 @@ ret_null:
 ; Returns the result Eterm (or 0 = THE_NON_VALUE on exception).
 define i64 @jit_helper_call_bif(ptr %proc, ptr %mod, i64 %import_idx, i64 %arity) {
 entry:
+  %nimp_p = getelementptr %struct.Module, ptr %mod, i64 0, i32 5
+  %nimp = load i64, ptr %nimp_p, align 8
+  %in_b = icmp ult i64 %import_idx, %nimp
+  br i1 %in_b, label %do_call, label %ret_err
+
+do_call:
   %imps_ptr = getelementptr %struct.Module, ptr %mod, i64 0, i32 6
   %imps = load ptr, ptr %imps_ptr, align 8
   %imp = getelementptr %struct.Import, ptr %imps, i64 %import_idx
@@ -991,6 +990,9 @@ entry:
   %f = load i64, ptr %f_ptr, align 8
   %res = call i64 @bif_dispatch(ptr %proc, i64 %m, i64 %f, i64 %arity)
   ret i64 %res
+
+ret_err:
+  ret i64 0
 }
 
 ; Call a 1-arg BIF with explicit arg without clobbering proc->xregs[0]
@@ -1033,12 +1035,18 @@ scan_init:
   %he_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 7
   %st = load ptr, ptr %st_p, align 8
   %he = load ptr, ptr %he_p, align 8
-  br label %scan_loop
+  %st_ok = icmp ne ptr %st, null
+  %he_ok = icmp ne ptr %he, null
+  %both_ok = and i1 %st_ok, %he_ok
+  br i1 %both_ok, label %scan_loop, label %ret_zero
 
 scan_loop:
   %cur = phi ptr [ %st, %scan_init ], [ %nxt, %scan_next ]
+  %cnt = phi i64 [ 0, %scan_init ], [ %cnt_n, %scan_next ]
   %lt = icmp ult ptr %cur, %he
-  br i1 %lt, label %scan_body, label %ret_zero
+  %under_cap = icmp ult i64 %cnt, 65536
+  %go = and i1 %lt, %under_cap
+  br i1 %go, label %scan_body, label %ret_zero
 
 scan_body:
   %w = load ptr, ptr %cur, align 8
@@ -1048,6 +1056,7 @@ scan_body:
 
 scan_next:
   %nxt = getelementptr ptr, ptr %cur, i64 1
+  %cnt_n = add i64 %cnt, 1
   br label %scan_loop
 
 ret_one:
@@ -1063,6 +1072,12 @@ ret_zero:
 ;          1 = YIELD, 2 = WAIT, 3 = EXIT/exception (caller exits JIT immediately with rc-1).
 define i64 @jit_helper_call_ext(ptr %proc, ptr %mod, i64 %import_idx, i64 %arity, ptr %ret_bc_ip) {
 entry:
+  %nimp_p = getelementptr %struct.Module, ptr %mod, i64 0, i32 5
+  %nimp = load i64, ptr %nimp_p, align 8
+  %in_b = icmp ult i64 %import_idx, %nimp
+  br i1 %in_b, label %load_imp, label %ret_exit
+
+load_imp:
   %imps_ptr = getelementptr %struct.Module, ptr %mod, i64 0, i32 6
   %imps = load ptr, ptr %imps_ptr, align 8
   %imp = getelementptr %struct.Import, ptr %imps, i64 %import_idx
@@ -1115,7 +1130,7 @@ run_ext_jit:
   br label %run_ext_jit_loop
 
 run_ext_jit_loop:
-  %rj_entry = phi ptr [ %jp, %run_ext_jit ], [ %rj_next_ip, %run_ext_jit_refill ]
+  %rj_entry = phi ptr [ %jp, %run_ext_jit ], [ %rj_next_ip, %run_ext_jit_refill_go ]
   %rc_j = call i64 @jit_enter(ptr %proc, ptr %rj_entry)
   %is_norm_ret = icmp eq i64 %rc_j, 2
   br i1 %is_norm_ret, label %jit_norm_ret, label %run_ext_jit_chk_yield
@@ -1125,6 +1140,12 @@ run_ext_jit_chk_yield:
   br i1 %rj_is_yield, label %run_ext_jit_refill, label %propagate_status
 
 run_ext_jit_refill:
+  %rj_st_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 1
+  %rj_st = load atomic i64, ptr %rj_st_p acquire, align 8
+  %rj_killed = icmp eq i64 %rj_st, 4
+  br i1 %rj_killed, label %ret_exit, label %run_ext_jit_refill_go
+
+run_ext_jit_refill_go:
   %rj_fc_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 2
   store i64 4000, ptr %rj_fc_p, align 8
   %rj_ip_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 13
@@ -1178,6 +1199,12 @@ ext_interp_nested_chk_yield:
   br i1 %ns_yield, label %ext_interp_nested_refill, label %ext_interp_nested_prop
 
 ext_interp_nested_refill:
+  %ns_st_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 1
+  %ns_st = load atomic i64, ptr %ns_st_p acquire, align 8
+  %ns_killed = icmp eq i64 %ns_st, 4
+  br i1 %ns_killed, label %ret_exit, label %ext_interp_nested_refill_go
+
+ext_interp_nested_refill_go:
   %fc_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 2
   store i64 4000, ptr %fc_p, align 8
   br label %ext_interp_nested_loop
@@ -1214,6 +1241,12 @@ ext_interp_tail_jitcp_chk_y:
   br i1 %tj_yield, label %ext_interp_tail_jitcp_refill, label %ext_interp_tail_jitcp_prop
 
 ext_interp_tail_jitcp_refill:
+  %tj_st_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 1
+  %tj_st = load atomic i64, ptr %tj_st_p acquire, align 8
+  %tj_killed = icmp eq i64 %tj_st, 4
+  br i1 %tj_killed, label %ret_exit, label %ext_interp_tail_jitcp_refill_go
+
+ext_interp_tail_jitcp_refill_go:
   %tj_fc_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 2
   store i64 4000, ptr %tj_fc_p, align 8
   br label %ext_interp_tail_jitcp_loop

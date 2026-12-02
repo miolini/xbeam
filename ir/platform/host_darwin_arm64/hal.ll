@@ -422,11 +422,13 @@ ret_err:
 define i64 @hal_tcp_send(i32 %fd, ptr %buf, i64 %len) {
 entry:
   %bad_fd = icmp slt i32 %fd, 0
-  br i1 %bad_fd, label %fail, label %chk_len
+  %neg_len = icmp slt i64 %len, 0
+  %bad1 = or i1 %bad_fd, %neg_len
+  br i1 %bad1, label %fail, label %chk_len
 
 chk_len:
-  %nonpos = icmp sle i64 %len, 0
-  br i1 %nonpos, label %ret_zero, label %chk_buf
+  %is_zero = icmp eq i64 %len, 0
+  br i1 %is_zero, label %ret_zero, label %chk_buf
 
 chk_buf:
   %is_null = icmp eq ptr %buf, null
@@ -482,7 +484,9 @@ done:
 ; Non-blocking/timed readiness check: returns 1 if readable/HUP, 0 on timeout, -1 on error
 define i32 @hal_tcp_poll_read(i32 %fd, i32 %timeout_ms) {
 entry:
-  %bad = icmp slt i32 %fd, 0
+  %bad_fd = icmp slt i32 %fd, 0
+  %bad_to = icmp slt i32 %timeout_ms, -1
+  %bad = or i1 %bad_fd, %bad_to
   br i1 %bad, label %err, label %do_poll
 
 do_poll:
@@ -498,7 +502,14 @@ do_poll:
 retry:
   %rc = call i32 @poll(ptr %pfd, i32 1, i32 %timeout_ms)
   %pos = icmp sgt i32 %rc, 0
-  br i1 %pos, label %ready, label %chk_zero
+  br i1 %pos, label %chk_revents, label %chk_zero
+
+chk_revents:
+  %rev = load i16, ptr %rev_p, align 2
+  ; POLLERR = 0x0008, POLLNVAL = 0x0020 -> mask 0x0028 (40)
+  %err_bits = and i16 %rev, 40
+  %has_err = icmp ne i16 %err_bits, 0
+  br i1 %has_err, label %err, label %ready
 
 ready:
   ret i32 1
@@ -522,6 +533,32 @@ err:
 ; 4c. File I/O HAL (Darwin POSIX open/close/pread/pwrite/lseek/fsync/unlink)
 ; ============================================================================
 
+define internal i1 @host_has_nul(ptr %p, i64 %len) {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %cont ]
+  %more = icmp slt i64 %i, %len
+  br i1 %more, label %body, label %no_nul
+
+body:
+  %bp = getelementptr i8, ptr %p, i64 %i
+  %b = load i8, ptr %bp, align 1
+  %is0 = icmp eq i8 %b, 0
+  br i1 %is0, label %found_nul, label %cont
+
+cont:
+  %next = add i64 %i, 1
+  br label %loop
+
+found_nul:
+  ret i1 true
+
+no_nul:
+  ret i1 false
+}
+
 ; flags: bit 0=read, bit 1=write, bit 2=create(0x200), bit 3=trunc(0x400), bit 4=append(0x8)
 define i32 @hal_file_open(ptr %path, i64 %path_len, i32 %flags) {
 entry:
@@ -530,7 +567,11 @@ entry:
   %bad_l2 = icmp sgt i64 %path_len, 1020
   %b1 = or i1 %bad_p, %bad_l1
   %bad = or i1 %b1, %bad_l2
-  br i1 %bad, label %fail, label %prep
+  br i1 %bad, label %fail, label %chk_nul
+
+chk_nul:
+  %has_nul = call i1 @host_has_nul(ptr %path, i64 %path_len)
+  br i1 %has_nul, label %fail, label %prep
 
 prep:
   %pbuf = alloca [1024 x i8], align 1
@@ -598,13 +639,15 @@ entry:
   %bad_fd = icmp slt i32 %fd, 0
   %bad_buf = icmp eq ptr %buf, null
   %bad_off = icmp slt i64 %offset, 0
+  %bad_len = icmp slt i64 %len, 0
   %b1 = or i1 %bad_fd, %bad_buf
-  %bad = or i1 %b1, %bad_off
+  %b2 = or i1 %bad_off, %bad_len
+  %bad = or i1 %b1, %b2
   br i1 %bad, label %fail, label %chk_len
 
 chk_len:
-  %nonpos = icmp sle i64 %len, 0
-  br i1 %nonpos, label %ret0, label %retry
+  %is_zero = icmp eq i64 %len, 0
+  br i1 %is_zero, label %ret0, label %retry
 
 ret0:
   ret i64 0
@@ -629,12 +672,17 @@ define i64 @hal_file_pwrite(i32 %fd, ptr %buf, i64 %len, i64 %offset) {
 entry:
   %bad_fd = icmp slt i32 %fd, 0
   %bad_off = icmp slt i64 %offset, 0
-  %bad1 = or i1 %bad_fd, %bad_off
+  %bad_len = icmp slt i64 %len, 0
+  %end_off = add i64 %offset, %len
+  %off_wrap = icmp slt i64 %end_off, %offset
+  %b1 = or i1 %bad_fd, %bad_off
+  %b2 = or i1 %bad_len, %off_wrap
+  %bad1 = or i1 %b1, %b2
   br i1 %bad1, label %fail, label %chk_len
 
 chk_len:
-  %nonpos = icmp sle i64 %len, 0
-  br i1 %nonpos, label %ret0, label %chk_buf
+  %is_zero = icmp eq i64 %len, 0
+  br i1 %is_zero, label %ret0, label %chk_buf
 
 chk_buf:
   %is_null = icmp eq ptr %buf, null
@@ -692,10 +740,18 @@ fail:
 define i32 @hal_file_sync(i32 %fd) {
 entry:
   %bad = icmp slt i32 %fd, 0
-  br i1 %bad, label %fail, label %do_sync
+  br i1 %bad, label %fail, label %retry
 
-do_sync:
+retry:
   %rc = call i32 @fsync(i32 %fd)
+  %ok = icmp sge i32 %rc, 0
+  br i1 %ok, label %done, label %chk_eintr
+
+chk_eintr:
+  %eintr = call i1 @host_is_eintr()
+  br i1 %eintr, label %retry, label %fail
+
+done:
   ret i32 %rc
 
 fail:
@@ -709,7 +765,11 @@ entry:
   %bad_l2 = icmp sgt i64 %path_len, 1020
   %b1 = or i1 %bad_p, %bad_l1
   %bad = or i1 %b1, %bad_l2
-  br i1 %bad, label %fail, label %do_unlink
+  br i1 %bad, label %fail, label %chk_nul
+
+chk_nul:
+  %has_nul = call i1 @host_has_nul(ptr %path, i64 %path_len)
+  br i1 %has_nul, label %fail, label %do_unlink
 
 do_unlink:
   %pbuf = alloca [1024 x i8], align 1
@@ -979,7 +1039,11 @@ chk_args:
   %bad_len2 = icmp sgt i64 %mod_len, 512
   %b1 = or i1 %bad_name, %bad_len1
   %bad = or i1 %b1, %bad_len2
-  br i1 %bad, label %not_found, label %start_search
+  br i1 %bad, label %not_found, label %chk_mod_nul
+
+chk_mod_nul:
+  %has_mnul = call i1 @host_has_nul(ptr %mod_name, i64 %mod_len)
+  br i1 %has_mnul, label %not_found, label %start_search
 
 start_search:
   %path_buf = alloca [1024 x i8], align 1
