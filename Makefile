@@ -54,7 +54,7 @@ QEMU_X86_FLAGS := -M q35 -smp 4,sockets=2,cores=2 -m 512M \
 	-numa node,nodeid=0,cpus=0-1,memdev=m0 -numa node,nodeid=1,cpus=2-3,memdev=m1 \
 	-nic none -nographic -monitor none
 
-.PHONY: all host unikernel-arm64 unikernel-x86_64 phoenix-hello openriak rabbitmq ra-raft emqx-mqtt cowboy-ws couchdb broadway-oban selfhost-compiler membrane dist-erlang repl otp-dist-wire bench-1m test-host test-arm64 test-x86_64 test-phoenix test-openriak test-rabbitmq test-ra-raft test-emqx-mqtt test-cowboy-ws test-couchdb test-broadway-oban test-selfhost-compiler test-membrane test-roadmap test-dist test-repl test-unikernel-net test-otp-dist-wire test-prod-gaps test-unikernel-blk test-otp test-otp-suites verify-pure-ir clean
+.PHONY: all host unikernel-arm64 unikernel-x86_64 phoenix-hello openriak rabbitmq ra-raft emqx-mqtt cowboy-ws couchdb broadway-oban selfhost-compiler membrane dist-erlang repl otp-dist-wire tls13-https bench-1m test-host test-arm64 test-x86_64 test-phoenix test-openriak test-rabbitmq test-ra-raft test-emqx-mqtt test-cowboy-ws test-couchdb test-broadway-oban test-selfhost-compiler test-membrane test-roadmap test-dist test-repl test-unikernel-net test-otp-dist-wire test-prod-gaps test-unikernel-blk test-tls13 test-final-tier test-otp test-otp-suites verify-pure-ir clean
 
 all: verify-pure-ir host unikernel-arm64 unikernel-x86_64
 
@@ -414,6 +414,30 @@ test-unikernel-blk: unikernel-arm64
 		QEMU=$(QEMU_ARM64) ERLC=$(ERLC) ELF=$(UNI_ARM64_ELF) tests/run_unikernel_blk_test.sh; \
 	else \
 		echo "tests/run_unikernel_blk_test.sh not found yet."; exit 1; \
+	fi
+
+# ---------------------------------------------------------------------------
+# Milestone 15: End-to-End TLS 1.3 HTTPS Server & Final-Tier Suite
+# ---------------------------------------------------------------------------
+tls13-https: host
+	@mkdir -p examples/tls13_https/ebin
+	@echo "==> Compiling RFC 8446 TLS 1.3 HTTPS server with erlc..."
+	$(ERLC) -o examples/tls13_https/ebin examples/tls13_https/src/*.erl
+
+test-tls13: tls13-https
+	@if [ -x tests/run_tls13_test.sh ]; then \
+		OTP_KERNEL_EBIN=$(OTP_KERNEL_EBIN) OTP_STDLIB_EBIN=$(OTP_STDLIB_EBIN) \
+		ERLC=$(ERLC) XBEAM=$(HOST_BIN) tests/run_tls13_test.sh; \
+	else \
+		echo "tests/run_tls13_test.sh not found yet."; exit 1; \
+	fi
+
+test-final-tier: host
+	@if [ -x tests/run_final_tier_test.sh ]; then \
+		OTP_KERNEL_EBIN=$(OTP_KERNEL_EBIN) OTP_STDLIB_EBIN=$(OTP_STDLIB_EBIN) \
+		ERLC=$(ERLC) XBEAM=$(HOST_BIN) tests/run_final_tier_test.sh; \
+	else \
+		echo "tests/run_final_tier_test.sh not found yet."; exit 1; \
 	fi
 
 clean:

@@ -324,3 +324,21 @@
 - **Verified (ALL 23/23 Targets Passing — 100%)**:
   - `./tests/audit.sh` & `make verify-pure-ir`: **PASS** — **23 `.ll` files (48,649 lines) + 2 `.ld` linker scripts (96 lines)** in `ir/`, 0 forbidden files.
   - `make test-prod-gaps` (PASS JIT & `--no-jit`), `make test-otp-dist-wire` (`{ok,otp_wire_verified,stock_otp,60}`), `make test-unikernel-blk` (persisted `/disk/persist.txt` across cold ARM64 HVF reboot), plus all 19 existing targets (`test-host` 18/18 at **23.21x** ARM64 JIT speedup, `test-otp-suites` 50/50, `test-selfhost-compiler` `mods=19 funcs=270 entries=4792`, `test-arm64`, `test-x86_64`, etc.): **23/23 PASS**.
+
+---
+
+## 2026-12-02 — Milestone 15: Final-Tier Production Ecosystem (`kqueue`, End-to-End TLS 1.3 HTTPS, Pure-IR Regex, Unikernel DHCP/DNS/TCP-Retx, `ordered_set` B-Search, NIF Loader; 25/25 Targets Passing)
+
+- **Event-Driven `kqueue` I/O Poller (`docs/ABI.md`, `ir/platform/host_darwin_arm64/hal.ll`, `ir/runtime/scheduler.ll`, `ir/core/`)**:
+  - Implemented Darwin `kqueue`/`kevent` HAL (`@hal_kq_{create,watch_read,unwatch,poll}`) with dedicated poller thread (`@iopoll_watch`/`@iopoll_unwatch`/`@iopoll_thread_entry`) delivering `{tcp, Sock, Bin}` and `{tcp_closed, Sock}` directly into process mailboxes for `inet:setopts(Sock, [{active, once | true | false}])` and `gen_tcp:controlling_process/2`.
+- **End-to-End RFC 8446 TLS 1.3 HTTPS Server (`examples/tls13_https/`, `Makefile`, `.gitignore`, `tests/run_tls13_test.sh`)**:
+  - Full RFC 8446 TLS 1.3 server (`tls13_hkdf.erl`, `tls13_cert.erl`, `tls13_server.erl`, `run.sh`) using `xbeam`'s pure LLVM IR `X25519` ECDH, `Ed25519` DER X.509 v3 self-signed certificate & `CertificateVerify`, `HKDF-SHA256`, and `AES-128-GCM` record encryption — verified live with real OpenSSL 3 strict `TLSv1.3` (`10/10` parallel HTTPS requests).
+- **Pure LLVM IR NFA Regex Engine (`ir/core/regex.ll` — 1,286 lines, wired into `sys_bifs.ll`/`bifs.ll`/`loader.ll`)**:
+  - Recursive-descent regex bytecode compiler + iterative backtracking NFA VM (`@re_match_nfa`) backing `re:{compile/1,2, run/2,3, replace/3,4, split/2,3}` with captures, character classes, anchors, quantifiers, alternation, and `caseless`/`global` options.
+- **`ets:ordered_set` O(log N) Binary Search, NIF Loader & Unikernel DHCP/DNS/TCP-Retx (`ir/core/ets.ll`, `ir/core/sys_bifs.ll`, `ir/platform/unikernel_{arm64,x86_64}/virtio_net.ll`)**:
+  - Upgraded `ets:ordered_set` to sorted `@ets_bsearch` (`@term_compare`) for O(log N) `lookup`/`member`/`delete`/`next` and O(1) `first`.
+  - Added `@hal_dlopen`/`@hal_dlsym` + `erlang:load_nif/2`, `erl_prim_loader:get_file/1`, and `prim_net:gethostname/0`.
+  - Added DHCP client (`@vnet_dhcp_acquire`), DNS A-record resolver (`@vnet_dns_resolve`), and 200 ms TCP TX retransmission to both ARM64 & x86_64 bare-metal VirtIO-Net stacks.
+- **Verified (ALL 25/25 Targets Passing — 100%)**:
+  - `./tests/audit.sh` & `make verify-pure-ir`: **PASS** — **24 `.ll` files (52,198 lines) + 2 `.ld` linker scripts (96 lines)** in `ir/`, 0 forbidden files.
+  - `make test-tls13` (OpenSSL 3 strict `TLSv1.3` + 10/10 parallel HTTPS), `make test-final-tier` (`{ok,kqueue_ok,re_ok,ordered_set_ok,nif_boot_ok}` JIT & `--no-jit`), plus all 22 existing targets (`test-host` 18/18 at **23.29x** ARM64 JIT speedup, `test-otp-suites` 50/50, `test-prod-gaps`, `test-otp-dist-wire`, `test-unikernel-blk`, `test-unikernel-net`, `test-roadmap`, `test-dist`, `test-repl`, `test-phoenix`, `test-openriak`, `test-rabbitmq`, `test-ra-raft`, `test-emqx-mqtt`, `test-cowboy-ws`, `test-couchdb`, `test-broadway-oban`, `test-selfhost-compiler`, `test-membrane`, `test-arm64`, `test-x86_64`): **25/25 PASS**.

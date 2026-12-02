@@ -296,6 +296,41 @@ entry:
   ret i64 %k
 }
 
+; Binary search in sorted ordered_set entries [0..cnt) by @term_compare.
+; Sets *out_found = 1 if exact key match (returns match index), else 0 (returns insertion index).
+define internal i64 @ets_bsearch(ptr %ents, i64 %cnt, i64 %kpos, i64 %key, ptr %out_found) {
+entry:
+  store i64 0, ptr %out_found, align 8
+  br label %loop
+loop:
+  %lo = phi i64 [ 0, %entry ], [ %lo_n, %go_right ], [ %lo, %go_left ]
+  %hi = phi i64 [ %cnt, %entry ], [ %hi, %go_right ], [ %mid, %go_left ]
+  %c = icmp slt i64 %lo, %hi
+  br i1 %c, label %body, label %not_found
+body:
+  %sum = add i64 %lo, %hi
+  %mid = lshr i64 %sum, 1
+  %ep = getelementptr i64, ptr %ents, i64 %mid
+  %ev = load i64, ptr %ep, align 8
+  %ek = call i64 @ets_tuple_key(i64 %ev, i64 %kpos)
+  %cmp = call i64 @term_compare(i64 %ek, i64 %key)
+  %is_eq = icmp eq i64 %cmp, 0
+  br i1 %is_eq, label %found, label %chk_lt
+chk_lt:
+  %is_lt = icmp slt i64 %cmp, 0
+  br i1 %is_lt, label %go_right, label %go_left
+go_right:
+  %lo_n = add i64 %mid, 1
+  br label %loop
+go_left:
+  br label %loop
+found:
+  store i64 1, ptr %out_found, align 8
+  ret i64 %mid
+not_found:
+  ret i64 %lo
+}
+
 ; Insert a single tuple into table (caller holds table lock)
 define internal i64 @ets_insert_one(ptr %tab, i64 %tup, i64 %only_new) {
 entry:
@@ -308,7 +343,49 @@ entry:
   %cnt  = load i64, ptr %cnt_p, align 8
   %ents = load ptr, ptr %ent_p, align 8
   %key  = call i64 @ets_tuple_key(i64 %tup, i64 %kpos)
-  %is_set = icmp sle i64 %type, 1
+  %is_oset = icmp eq i64 %type, 1
+  br i1 %is_oset, label %oset_ins, label %chk_set
+
+oset_ins:
+  %os_fnd = alloca i64, align 8
+  %os_pos = call i64 @ets_bsearch(ptr %ents, i64 %cnt, i64 %kpos, i64 %key, ptr %os_fnd)
+  %os_fv = load i64, ptr %os_fnd, align 8
+  %os_hit = icmp ne i64 %os_fv, 0
+  br i1 %os_hit, label %oset_ov_chk, label %oset_new
+oset_ov_chk:
+  %os_no_ov = icmp ne i64 %only_new, 0
+  br i1 %os_no_ov, label %ret_false, label %oset_ov
+oset_ov:
+  %os_cl = call i64 @ets_clone_term(i64 %tup)
+  %os_ep = getelementptr i64, ptr %ents, i64 %os_pos
+  store i64 %os_cl, ptr %os_ep, align 8
+  ret i64 75
+oset_new:
+  %os_full = icmp sge i64 %cnt, 1024
+  br i1 %os_full, label %ret_false, label %oset_shift_init
+oset_shift_init:
+  br label %oset_shift
+oset_shift:
+  %osi = phi i64 [ %cnt, %oset_shift_init ], [ %osi_m1, %oset_shift_body ]
+  %os_more = icmp sgt i64 %osi, %os_pos
+  br i1 %os_more, label %oset_shift_body, label %oset_store
+oset_shift_body:
+  %osi_m1 = sub i64 %osi, 1
+  %os_sp = getelementptr i64, ptr %ents, i64 %osi_m1
+  %os_dp = getelementptr i64, ptr %ents, i64 %osi
+  %os_sv = load i64, ptr %os_sp, align 8
+  store i64 %os_sv, ptr %os_dp, align 8
+  br label %oset_shift
+oset_store:
+  %os_cl2 = call i64 @ets_clone_term(i64 %tup)
+  %os_dst = getelementptr i64, ptr %ents, i64 %os_pos
+  store i64 %os_cl2, ptr %os_dst, align 8
+  %os_cnt1 = add i64 %cnt, 1
+  store i64 %os_cnt1, ptr %cnt_p, align 8
+  ret i64 75
+
+chk_set:
+  %is_set = icmp eq i64 %type, 0
   br i1 %is_set, label %search_set, label %append_new
 
 search_set:
@@ -556,12 +633,30 @@ b_lkp_go:
   %lk_lk = getelementptr %struct.EtsTable, ptr %lk_tab, i32 0, i32 5
   call void @spin_lock(ptr %lk_lk)
   %lk_kpp = getelementptr %struct.EtsTable, ptr %lk_tab, i32 0, i32 3
+  %lk_typ = getelementptr %struct.EtsTable, ptr %lk_tab, i32 0, i32 4
   %lk_cnp = getelementptr %struct.EtsTable, ptr %lk_tab, i32 0, i32 6
   %lk_enp = getelementptr %struct.EtsTable, ptr %lk_tab, i32 0, i32 7
   %lk_kp = load i64, ptr %lk_kpp, align 8
+  %lk_ty = load i64, ptr %lk_typ, align 8
   %lk_cnt = load i64, ptr %lk_cnp, align 8
   %lk_ents = load ptr, ptr %lk_enp, align 8
-  br label %lk_loop
+  %lk_is_os = icmp eq i64 %lk_ty, 1
+  br i1 %lk_is_os, label %lk_bsearch, label %lk_loop
+lk_bsearch:
+  %lk_fnd = alloca i64, align 8
+  %lk_pos = call i64 @ets_bsearch(ptr %lk_ents, i64 %lk_cnt, i64 %lk_kp, i64 %a1, ptr %lk_fnd)
+  %lk_fv = load i64, ptr %lk_fnd, align 8
+  %lk_fhit = icmp ne i64 %lk_fv, 0
+  br i1 %lk_fhit, label %lk_bs_hit, label %lk_bs_miss
+lk_bs_hit:
+  %lk_bep = getelementptr i64, ptr %lk_ents, i64 %lk_pos
+  %lk_bev = load i64, ptr %lk_bep, align 8
+  %lk_bres = call i64 @term_make_cons(ptr %proc, i64 %lk_bev, i64 59)
+  call void @spin_unlock(ptr %lk_lk)
+  ret i64 %lk_bres
+lk_bs_miss:
+  call void @spin_unlock(ptr %lk_lk)
+  ret i64 59
 lk_loop:
   %lki = phi i64 [ %lk_cnt, %b_lkp_go ], [ %lki1, %lk_cont ]
   %lk_acc = phi i64 [ 59, %b_lkp_go ], [ %lk_acc_n, %lk_cont ]
@@ -660,12 +755,41 @@ b_del_key:
   %dl_lk = getelementptr %struct.EtsTable, ptr %dl_tab, i32 0, i32 5
   call void @spin_lock(ptr %dl_lk)
   %dl_kp_p = getelementptr %struct.EtsTable, ptr %dl_tab, i32 0, i32 3
+  %dl_ty_p = getelementptr %struct.EtsTable, ptr %dl_tab, i32 0, i32 4
   %dl_cn_p = getelementptr %struct.EtsTable, ptr %dl_tab, i32 0, i32 6
   %dl_en_p = getelementptr %struct.EtsTable, ptr %dl_tab, i32 0, i32 7
   %dl_kp = load i64, ptr %dl_kp_p, align 8
+  %dl_ty = load i64, ptr %dl_ty_p, align 8
   %dl_cnt = load i64, ptr %dl_cn_p, align 8
   %dl_ents = load ptr, ptr %dl_en_p, align 8
-  br label %dl_loop
+  %dl_is_os = icmp eq i64 %dl_ty, 1
+  br i1 %dl_is_os, label %dl_bsearch, label %dl_loop
+dl_bsearch:
+  %dl_fnd = alloca i64, align 8
+  %dl_pos = call i64 @ets_bsearch(ptr %dl_ents, i64 %dl_cnt, i64 %dl_kp, i64 %a1, ptr %dl_fnd)
+  %dl_fv = load i64, ptr %dl_fnd, align 8
+  %dl_fhit = icmp ne i64 %dl_fv, 0
+  br i1 %dl_fhit, label %dl_bs_shift_init, label %dl_bs_done
+dl_bs_shift_init:
+  %dl_cnt_m1 = sub i64 %dl_cnt, 1
+  br label %dl_bs_shift
+dl_bs_shift:
+  %dlsi = phi i64 [ %dl_pos, %dl_bs_shift_init ], [ %dlsi1, %dl_bs_body ]
+  %dlsc = icmp slt i64 %dlsi, %dl_cnt_m1
+  br i1 %dlsc, label %dl_bs_body, label %dl_bs_store
+dl_bs_body:
+  %dlsi1 = add i64 %dlsi, 1
+  %dlsp = getelementptr i64, ptr %dl_ents, i64 %dlsi1
+  %dldp = getelementptr i64, ptr %dl_ents, i64 %dlsi
+  %dlsv = load i64, ptr %dlsp, align 8
+  store i64 %dlsv, ptr %dldp, align 8
+  br label %dl_bs_shift
+dl_bs_store:
+  store i64 %dl_cnt_m1, ptr %dl_cn_p, align 8
+  br label %dl_bs_done
+dl_bs_done:
+  call void @spin_unlock(ptr %dl_lk)
+  ret i64 75
 dl_loop:
   %dli = phi i64 [ 0, %b_del_key ], [ %dli1, %dl_next ]
   %dlw = phi i64 [ 0, %b_del_key ], [ %dlw1, %dl_next ]
@@ -720,12 +844,23 @@ b_mem_go:
   %mb_lk = getelementptr %struct.EtsTable, ptr %mb_tab, i32 0, i32 5
   call void @spin_lock(ptr %mb_lk)
   %mb_kp_p = getelementptr %struct.EtsTable, ptr %mb_tab, i32 0, i32 3
+  %mb_ty_p = getelementptr %struct.EtsTable, ptr %mb_tab, i32 0, i32 4
   %mb_cn_p = getelementptr %struct.EtsTable, ptr %mb_tab, i32 0, i32 6
   %mb_en_p = getelementptr %struct.EtsTable, ptr %mb_tab, i32 0, i32 7
   %mb_kp = load i64, ptr %mb_kp_p, align 8
+  %mb_ty = load i64, ptr %mb_ty_p, align 8
   %mb_cnt = load i64, ptr %mb_cn_p, align 8
   %mb_ents = load ptr, ptr %mb_en_p, align 8
-  br label %mb_loop
+  %mb_is_os = icmp eq i64 %mb_ty, 1
+  br i1 %mb_is_os, label %mb_bsearch, label %mb_loop
+mb_bsearch:
+  %mb_fnd = alloca i64, align 8
+  %mb_pos = call i64 @ets_bsearch(ptr %mb_ents, i64 %mb_cnt, i64 %mb_kp, i64 %a1, ptr %mb_fnd)
+  %mb_fv = load i64, ptr %mb_fnd, align 8
+  %mb_fhit = icmp ne i64 %mb_fv, 0
+  call void @spin_unlock(ptr %mb_lk)
+  %mb_br = select i1 %mb_fhit, i64 75, i64 11
+  ret i64 %mb_br
 mb_loop:
   %mbi = phi i64 [ 0, %b_mem_go ], [ %mbi1, %mb_cont ]
   %mbc = icmp slt i64 %mbi, %mb_cnt
@@ -964,12 +1099,30 @@ b_nxt_go:
   %nx_lk = getelementptr %struct.EtsTable, ptr %nx_tab, i32 0, i32 5
   call void @spin_lock(ptr %nx_lk)
   %nx_kpp = getelementptr %struct.EtsTable, ptr %nx_tab, i32 0, i32 3
+  %nx_typ = getelementptr %struct.EtsTable, ptr %nx_tab, i32 0, i32 4
   %nx_cnp = getelementptr %struct.EtsTable, ptr %nx_tab, i32 0, i32 6
   %nx_enp = getelementptr %struct.EtsTable, ptr %nx_tab, i32 0, i32 7
   %nx_kp = load i64, ptr %nx_kpp, align 8
+  %nx_ty = load i64, ptr %nx_typ, align 8
   %nx_cnt = load i64, ptr %nx_cnp, align 8
   %nx_ents = load ptr, ptr %nx_enp, align 8
-  br label %nx_loop
+  %nx_is_os = icmp eq i64 %nx_ty, 1
+  br i1 %nx_is_os, label %nx_bsearch, label %nx_loop
+nx_bsearch:
+  %nx_fnd = alloca i64, align 8
+  %nx_pos = call i64 @ets_bsearch(ptr %nx_ents, i64 %nx_cnt, i64 %nx_kp, i64 %a1, ptr %nx_fnd)
+  %nx_fv = load i64, ptr %nx_fnd, align 8
+  %nx_fhit = icmp ne i64 %nx_fv, 0
+  %nx_pos1 = add i64 %nx_pos, 1
+  %nx_idx = select i1 %nx_fhit, i64 %nx_pos1, i64 %nx_pos
+  %nx_bok = icmp slt i64 %nx_idx, %nx_cnt
+  br i1 %nx_bok, label %nx_bs_ret, label %nx_eot
+nx_bs_ret:
+  %nx_bnp = getelementptr i64, ptr %nx_ents, i64 %nx_idx
+  %nx_bnv = load i64, ptr %nx_bnp, align 8
+  %nx_bnk = call i64 @ets_tuple_key(i64 %nx_bnv, i64 %nx_kp)
+  call void @spin_unlock(ptr %nx_lk)
+  ret i64 %nx_bnk
 nx_loop:
   %nxi = phi i64 [ 0, %b_nxt_go ], [ %nxi1, %nx_cont ]
   %nxc = icmp slt i64 %nxi, %nx_cnt

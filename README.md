@@ -73,11 +73,15 @@ make test-unikernel-net       # Live HTTP server inside bare-metal ARM64 HVF uni
 make test-unikernel-blk       # Persistent VirtIO-Blk storage surviving cold ARM64 HVF unikernel reboot!
 make test-otp-dist-wire       # Wire-compatible OTP 28 Distribution v6 (xbeam <-> stock erl node RPC!)
 make test-prod-gaps           # UDP, os:cmd/Ports, CSPRNG, TLS 1.3 AEAD/X25519/Ed25519, atomics/counters
+make test-tls13               # Real RFC 8446 TLS 1.3 HTTPS server verified live with OpenSSL 3!
+make test-final-tier          # Darwin kqueue {active,once|true}, NFA regex re, ets ordered_set, load_nif
 ```
 
 ## Verified Results
 
-- **100% Pure LLVM IR**: 23 `.ll` files (~48,649 lines) + 2 linker scripts (`.ld`), zero C/C++/Rust/Zig/.s files (`make verify-pure-ir` & `./tests/audit.sh` pass).
+- **100% Pure LLVM IR**: 24 `.ll` files (~52,198 lines) + 2 linker scripts (`.ld`), zero C/C++/Rust/Zig/.s files (`make verify-pure-ir` & `./tests/audit.sh` pass).
+- **End-to-End RFC 8446 TLS 1.3 HTTPS Server (`make test-tls13`)**: Pure Erlang TLS 1.3 server backed by `xbeam`'s pure LLVM IR `X25519`, `Ed25519` X.509 certificate, `HKDF-SHA256`, and `AES-128-GCM` — verified live with OpenSSL 3 strict `TLSv1.3` (`10/10` parallel HTTPS requests).
+- **Event-Driven `kqueue`, Pure-IR Regex, `ordered_set` B-Search & NIF Loader (`make test-final-tier`)**: Darwin `kqueue` `{active, once|true}` TCP mailbox delivery, pure LLVM IR NFA `re:{compile,run,replace,split}`, O(log N) binary-search `ets:ordered_set`, `erlang:load_nif/2`, and bare-metal unikernel DHCP/DNS/TCP-retransmit.
 - **Wire-Compatible OTP 28 Distribution (`make test-otp-dist-wire`)**: Connects `xbeam` directly to a real stock Erlang/OTP 28 `erl -sname stock_otp` node via EPMD + Distribution v6 MD5 challenge-response handshake and executes live `rex` RPC.
 - **TLS 1.3 Crypto, UDP, Ports, Generational GC & `atomics`/`counters` (`make test-prod-gaps`)**: Pure LLVM IR `AES-128/256-GCM`, `ChaCha20-Poly1305`, `X25519` ECDH, `Ed25519` Sign/Verify, `gen_udp`, `os:cmd/1`, `crypto:strong_rand_bytes/1`, lock-free `atomics`/`counters`, float format/parse, UTF-8 `unicode`, and Generational Minor+Major Cheney copying GC.
 - **Bare-Metal ARM64 HVF Unikernel VirtIO-Net & VirtIO-Blk (`make test-unikernel-net`, `make test-unikernel-blk`)**: Serves live `HTTP/1.1 200 OK` over pure LLVM IR VirtIO-MMIO Net + Ethernet/ARP/IPv4/TCP and persists files across cold VM reboots via pure LLVM IR VirtIO-Blk inside Apple Hypervisor (`qemu-system-aarch64 -M virt -accel hvf`) with native ARM64 JIT.
@@ -96,7 +100,7 @@ make test-prod-gaps           # UDP, os:cmd/Ports, CSPRNG, TLS 1.3 AEAD/X25519/E
 - **Official Erlang/OTP 28 BEAM Emulator Test Suites (`make test-otp-suites`)**: **50/50 PASS** across 12 unmodified official `erts/emulator/test/*_SUITE.erl` suites (`nested_SUITE`, `beam_literals_SUITE`, `tuple_SUITE`, `map_SUITE`, `monitor_SUITE`, `bs_match_int_SUITE`, `list_bif_SUITE`, `after_SUITE`, `op_SUITE`, `guard_SUITE`, `exception_SUITE`, `fun_SUITE`) running natively on `xbeam --smp 4 --numa 2`.
 - **Full OTP 28 Support (`make test-otp`)**: Lazy `-pa` loading and native execution of real OTP 28 `stdlib`/`kernel` `.beam` modules (`gen_server.beam`, `supervisor.beam` with live `one_for_one` child auto-restart, `proc_lib.beam`, `lists.beam`, `maps.beam`, `proplists.beam`, `queue.beam`), thread-safe `ets` & `persistent_term`, process dictionary, monitors, links, `trap_exit`, and timers — all under full JIT + 4 SMP schedulers / 2 NUMA nodes.
 - **OTP-Supervised Elixir / Phoenix Hello Web App (`make test-phoenix`)**: Real Elixir 1.19 + Phoenix (`Plug.Conn`, `Phoenix.Controller`, `Phoenix.Router`, `Phoenix.Endpoint`, `HelloWeb.Supervisor` -> `HelloWeb.StatsServer` backed by `:supervisor`, `:gen_server`, and `:ets`) compiled with `elixirc`, running 100% natively on `xbeam` with live TCP HTTP/1.1 (`GET /`, `/hello/:name`, `/api/status` with `"otp":true`, `/health`, `404`, and 20/20 concurrent requests across 4 SMP schedulers / 2 NUMA nodes).
-- **Host macOS ARM64 (`make test-host`)**: 18/18 tests pass against Erlang/OTP 28 `erl` oracle (JIT and `--no-jit`, including adversarial suites `t08_bug_hunt` & `t09_bug_hunt_v2`), 4/4 schedulers active across 2 NUMA nodes, **23.2x ARM64 JIT speedup**.
+- **Host macOS ARM64 (`make test-host`)**: 18/18 tests pass against Erlang/OTP 28 `erl` oracle (JIT and `--no-jit`, including adversarial suites `t08_bug_hunt` & `t09_bug_hunt_v2`), 4/4 schedulers active across 2 NUMA nodes, **23.3x ARM64 JIT speedup**.
 - **Bare-Metal ARM64 HVF Unikernel (`make test-arm64`)**: Boots on `qemu-system-aarch64 -M virt -accel hvf` with 4 CPUs / 2 NUMA nodes and native ARM64 JIT.
 - **Bare-Metal x86_64 QEMU Unikernel (`make test-x86_64`)**: Boots PVH ELF64 on `qemu-system-x86_64 -M q35` with 4 CPUs / 2 NUMA nodes and native x86_64 JIT.
 

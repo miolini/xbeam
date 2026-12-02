@@ -73,6 +73,11 @@ declare i64  @sys_float_to_str(ptr, i64, i64, i1)
 declare i64  @sys_str_to_float(ptr, i64)
 declare i64  @sys_os_cmd(ptr, i64)
 declare i64  @sys_open_port(ptr, i64, i64)
+declare i64  @inet_dispatch(ptr, i64, i64)
+declare i64  @re_dispatch(ptr, i64, i64)
+declare i64  @sys_load_nif(ptr, i64, i64)
+declare i64  @erl_prim_loader_dispatch(ptr, i64, i64)
+declare i64  @prim_net_dispatch(ptr, i64, i64)
 declare i64  @gc_reclaim_copy(ptr, i64, i64)
 declare i64  @sched_dirty_cpu_count()
 declare i64  @sched_dirty_io_count()
@@ -164,6 +169,12 @@ declare i64  @beam_call_mfa_sync(ptr, i64, i64, i64)
 @.f_l2f     = private unnamed_addr constant [13 x i8] c"list_to_float"
 @.f_oport   = private unnamed_addr constant [9 x i8]  c"open_port"
 @.f_pclose  = private unnamed_addr constant [10 x i8] c"port_close"
+@.f_loadnif = private unnamed_addr constant [8 x i8]  c"load_nif"
+@.f_cproc   = private unnamed_addr constant [19 x i8] c"controlling_process"
+@.m_inet    = private unnamed_addr constant [4 x i8]  c"inet"
+@.m_re      = private unnamed_addr constant [2 x i8]  c"re"
+@.m_epl     = private unnamed_addr constant [15 x i8] c"erl_prim_loader"
+@.m_pnet    = private unnamed_addr constant [8 x i8]  c"prim_net"
 @.s_dcpu    = private unnamed_addr constant [20 x i8] c"dirty_cpu_schedulers"
 @.s_dcpuo   = private unnamed_addr constant [27 x i8] c"dirty_cpu_schedulers_online"
 @.s_dio     = private unnamed_addr constant [19 x i8] c"dirty_io_schedulers"
@@ -1198,9 +1209,33 @@ mod_purger:
   ret i64 %pg_r
 chk_peval:
   %is_mpe = call i1 @streq(ptr %mname, i64 %mlen, ptr @.m_peval, i64 9)
-  br i1 %is_mpe, label %mod_peval, label %undef_err
+  br i1 %is_mpe, label %mod_peval, label %chk_inet
 mod_peval:
   ret i64 1227 ; timeout
+chk_inet:
+  %is_minet = call i1 @streq(ptr %mname, i64 %mlen, ptr @.m_inet, i64 4)
+  br i1 %is_minet, label %mod_inet, label %chk_re
+mod_inet:
+  %minet_r = call i64 @inet_dispatch(ptr %proc, i64 %fun_atom, i64 %arity)
+  ret i64 %minet_r
+chk_re:
+  %is_mre = call i1 @streq(ptr %mname, i64 %mlen, ptr @.m_re, i64 2)
+  br i1 %is_mre, label %mod_re, label %chk_epl
+mod_re:
+  %mre_r = call i64 @re_dispatch(ptr %proc, i64 %fun_atom, i64 %arity)
+  ret i64 %mre_r
+chk_epl:
+  %is_mepl = call i1 @streq(ptr %mname, i64 %mlen, ptr @.m_epl, i64 15)
+  br i1 %is_mepl, label %mod_epl, label %chk_pnet
+mod_epl:
+  %mepl_r = call i64 @erl_prim_loader_dispatch(ptr %proc, i64 %fun_atom, i64 %arity)
+  ret i64 %mepl_r
+chk_pnet:
+  %is_mpnet = call i1 @streq(ptr %mname, i64 %mlen, ptr @.m_pnet, i64 8)
+  br i1 %is_mpnet, label %mod_pnet, label %undef_err
+mod_pnet:
+  %mpnet_r = call i64 @prim_net_dispatch(ptr %proc, i64 %fun_atom, i64 %arity)
+  ret i64 %mpnet_r
 
 undef_err:
   %ur = call i64 @bif_raise(ptr %proc, i64 203, i64 715) ; error:undef
@@ -3284,9 +3319,16 @@ b_oport:
 
 c_otp_pclose:
   %is_pcl = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_pclose, i64 10)
-  br i1 %is_pcl, label %b_pclose, label %c_otp_sublst
+  br i1 %is_pcl, label %b_pclose, label %c_otp_loadnif
 b_pclose:
   ret i64 75 ; true
+
+c_otp_loadnif:
+  %is_lnif = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_loadnif, i64 8)
+  br i1 %is_lnif, label %b_loadnif, label %c_otp_sublst
+b_loadnif:
+  %lnif_r = call i64 @sys_load_nif(ptr %proc, i64 %a0, i64 %a1)
+  ret i64 %lnif_r
 
 c_otp_sublst:
   %is_sl = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_sublst, i64 2)
@@ -4450,6 +4492,11 @@ mr_take_err:
 ; Module: gen_tcp
 ; =============================================================================
 mod_gentcp:
+  %is_tcproc = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_cproc, i64 19)
+  br i1 %is_tcproc, label %b_tcp_cproc, label %c_tlist
+b_tcp_cproc:
+  ret i64 139 ; ok
+c_tlist:
   %is_tlist = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_listen, i64 6)
   br i1 %is_tlist, label %b_tcp_listen, label %c_tconn
 c_tconn:

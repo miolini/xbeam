@@ -319,6 +319,14 @@ declare i64  @hal_udp_recv(i32 %fd, ptr %buf, i64 %len, ptr %out_ip, ptr %out_po
 declare void @hal_udp_close(i32 %fd)
 declare i32  @hal_random_bytes(ptr %buf, i64 %len)                        ; CSPRNG bytes; 0 on ok, -1 on error
 declare i64  @hal_popen_cmd(ptr %cmd, i64 %cmd_len, ptr %out_buf, i64 %out_cap) ; OS command stdout; bytes or -1
+
+; Event-driven kqueue I/O poller & dynamic NIF loader (Darwin on host; stubs on bare-metal unikernels)
+declare i32  @hal_kq_create()                                             ; returns kqueue fd or -1
+declare i32  @hal_kq_watch_read(i32 %kq, i32 %fd, i64 %udata)             ; register EVFILT_READ EV_ONESHOT; 0 or -1
+declare i32  @hal_kq_unwatch(i32 %kq, i32 %fd)                            ; remove EVFILT_READ; 0 or -1
+declare i64  @hal_kq_poll(i32 %kq, ptr %out_fds, ptr %out_udata, i64 %max_ev, i32 %timeout_ms)
+declare ptr  @hal_dlopen(ptr %path, i64 %len)                             ; dynamic library handle or null
+declare ptr  @hal_dlsym(ptr %handle, ptr %sym, i64 %len)                  ; symbol address or null
 ```
 
 ### 4.2 Core BEAM VM (`ir/core/`)
@@ -391,6 +399,9 @@ declare i64  @gc_reclaim_copy(ptr %proc, i64 %live_x, i64 %need_words)
 declare ptr  @procbin_alloc(i64 %byte_len)
 declare void @procbin_incref(ptr %pb)
 declare void @procbin_decref(ptr %pb)
+
+; Pure LLVM IR NFA regex engine (ir/core/regex.ll)
+declare i64  @re_match_nfa(ptr %pat, i64 %plen, ptr %subj, i64 %slen, i64 %start_pos, ptr %out_starts, ptr %out_ends, i64 %max_caps, i32 %caseless)
 ```
 
 ### 4.3 SMP/NUMA Runtime (`ir/runtime/`)
@@ -406,6 +417,8 @@ declare void @sched_worker_loop(ptr %sched)
 declare ptr  @numa_alloc_pages(i64 %numa_node, i64 %num_pages)
 declare i64  @sched_dirty_cpu_count()
 declare i64  @sched_dirty_io_count()
+declare i32  @iopoll_watch(i32 %fd, i64 %owner_pid, i32 %mode)            ; mode: 0=false, 1=once, 2=true
+declare void @iopoll_unwatch(i32 %fd)
 
 ; Process lifecycle & messaging
 declare i64  @proc_spawn(ptr %parent, i64 %mod_atom, i64 %fun_atom, i64 %arity, ptr %args)

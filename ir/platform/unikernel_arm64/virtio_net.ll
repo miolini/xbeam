@@ -24,6 +24,12 @@ declare ptr  @memset(ptr, i32, i64)
 @g_vnet_hdr_len    = internal global i64 12, align 8
 
 @g_our_mac         = internal global [6 x i8] zeroinitializer, align 1
+@g_our_ip          = internal global i32 167772687, align 4 ; default 10.0.2.15, updated by DHCP
+@g_dhcp_state      = internal global i64 0, align 8
+@g_dhcp_offered_ip = internal global i32 0, align 4
+@g_dhcp_server_ip  = internal global i32 0, align 4
+@g_dns_result_ip   = internal global i32 0, align 4
+@g_dns_ready       = internal global i64 0, align 8
 @g_listen_port     = internal global i16 0, align 2
 @g_tcp_isn         = internal global i32 65536, align 4
 @g_ip_id           = internal global i16 1, align 2
@@ -57,6 +63,13 @@ declare ptr  @memset(ptr, i32, i64)
 @g_conn_rx_head    = internal global [8 x i64] zeroinitializer, align 8
 @g_conn_rx_tail    = internal global [8 x i64] zeroinitializer, align 8
 @g_conn_fin        = internal global [8 x i64] zeroinitializer, align 8
+
+; TCP TX retransmission state per connection (retransmit if unacked > 200ms)
+@g_conn_retx_buf   = internal global [8 x [1500 x i8]] zeroinitializer, align 8
+@g_conn_retx_len   = internal global [8 x i64] zeroinitializer, align 8
+@g_conn_retx_seq   = internal global [8 x i32] zeroinitializer, align 4
+@g_conn_retx_flags = internal global [8 x i8] zeroinitializer, align 1
+@g_conn_retx_ts    = internal global [8 x i64] zeroinitializer, align 8
 
 ; UDP socket state (single bound UDP port on fd 10)
 @g_udp_port        = internal global i16 0, align 2
@@ -725,9 +738,12 @@ chk_ip:
   %proto = load i8, ptr %proto_p, align 1
   %dip_p = getelementptr i8, ptr %ip, i64 16
   %dip = call i32 @get_be32(ptr %dip_p)
-  %is_us = icmp eq i32 %dip, 167772687 ; 10.0.2.15
+  %our_ip = load i32, ptr @g_our_ip, align 4
+  %is_us = icmp eq i32 %dip, %our_ip
+  %is_bcast = icmp eq i32 %dip, -1
+  %ip_match = or i1 %is_us, %is_bcast
   %a1 = and i1 %is_v4, %ihl_ok
-  %ok_base = and i1 %a1, %is_us
+  %ok_base = and i1 %a1, %ip_match
   br i1 %ok_base, label %chk_proto, label %done
 
 chk_proto:
@@ -752,6 +768,59 @@ do_udp:
   %ulen_p = getelementptr i8, ptr %uhdr, i64 4
   %ulen16 = call i16 @get_be16(ptr %ulen_p)
   %ulen = zext i16 %ulen16 to i64
+  %is_dhcp_p = icmp eq i16 %udport, 68
+  %is_dhcp_s = icmp eq i16 %usport, 67
+  %is_dhcp = and i1 %is_dhcp_p, %is_dhcp_s
+  br i1 %is_dhcp, label %handle_dhcp_rx, label %chk_dns_rx
+
+handle_dhcp_rx:
+  %dpay = getelementptr i8, ptr %frame, i64 %umin
+  %dplen = sub i64 %flen, %umin
+  %dok = icmp sge i64 %dplen, 240
+  br i1 %dok, label %parse_dhcp, label %done
+
+parse_dhcp:
+  %dop = load i8, ptr %dpay, align 1
+  %is_rep = icmp eq i8 %dop, 2
+  br i1 %is_rep, label %take_dhcp, label %done
+
+take_dhcp:
+  %yi_p = getelementptr i8, ptr %dpay, i64 16
+  %yi = call i32 @get_be32(ptr %yi_p)
+  %si_p = getelementptr i8, ptr %dpay, i64 20
+  %si = call i32 @get_be32(ptr %si_p)
+  %yi_nz = icmp ne i32 %yi, 0
+  br i1 %yi_nz, label %store_dhcp, label %done
+
+store_dhcp:
+  store i32 %yi, ptr @g_dhcp_offered_ip, align 4
+  store i32 %si, ptr @g_dhcp_server_ip, align 4
+  %dst = load i64, ptr @g_dhcp_state, align 8
+  %dst2 = add i64 %dst, 1
+  store i64 %dst2, ptr @g_dhcp_state, align 8
+  br label %done
+
+chk_dns_rx:
+  %is_dns_s = icmp eq i16 %usport, 53
+  %is_dns_d = icmp eq i16 %udport, -12483
+  %is_dns = and i1 %is_dns_s, %is_dns_d
+  br i1 %is_dns, label %handle_dns_rx, label %chk_app_udp
+
+handle_dns_rx:
+  %dnsp = getelementptr i8, ptr %frame, i64 %umin
+  %dnslen = sub i64 %flen, %umin
+  %dns_ok = icmp sge i64 %dnslen, 16
+  br i1 %dns_ok, label %take_dns, label %done
+
+take_dns:
+  %aoff = sub i64 %dnslen, 4
+  %ap = getelementptr i8, ptr %dnsp, i64 %aoff
+  %aip = call i32 @get_be32(ptr %ap)
+  store i32 %aip, ptr @g_dns_result_ip, align 4
+  store i64 1, ptr @g_dns_ready, align 8
+  br label %done
+
+chk_app_udp:
   %bound_p = load i16, ptr @g_udp_port, align 2
   %match_up = icmp eq i16 %udport, %bound_p
   %up_nz = icmp ne i16 %bound_p, 0
@@ -886,6 +955,32 @@ on_rst:
   br label %done
 
 chk_data:
+  %ack_flag = and i8 %flags, 16
+  %has_ack = icmp ne i8 %ack_flag, 0
+  br i1 %has_ack, label %chk_retx_ack, label %chk_data2
+
+chk_retx_ack:
+  %rlen_p = getelementptr [8 x i64], ptr @g_conn_retx_len, i64 0, i64 %cslot
+  %rlen = load i64, ptr %rlen_p, align 8
+  %has_retx = icmp sgt i64 %rlen, 0
+  br i1 %has_retx, label %cmp_retx_ack, label %chk_data2
+
+cmp_retx_ack:
+  %pack_p = getelementptr i8, ptr %tcp, i64 8
+  %pack = call i32 @get_be32(ptr %pack_p)
+  %rseq_p = getelementptr [8 x i32], ptr @g_conn_retx_seq, i64 0, i64 %cslot
+  %rseq = load i32, ptr %rseq_p, align 4
+  %rlen32 = trunc i64 %rlen to i32
+  %rend = add i32 %rseq, %rlen32
+  %diff = sub i32 %pack, %rend
+  %acked = icmp sge i32 %diff, 0
+  br i1 %acked, label %clear_retx, label %chk_data2
+
+clear_retx:
+  store i64 0, ptr %rlen_p, align 8
+  br label %chk_data2
+
+chk_data2:
   %data_off = add i64 %tcp_off, %thl
   %plen = sub i64 %tcp_end, %data_off
   %has_data = icmp sgt i64 %plen, 0
@@ -1022,6 +1117,7 @@ repost:
   br label %loop
 
 done:
+  call void @net_check_retx_locked()
   ret void
 }
 
@@ -1305,10 +1401,20 @@ send_body:
   %gt_mss = icmp sgt i64 %rem, 1400
   %chunk = select i1 %gt_mss, i64 1400, i64 %rem
   %src = getelementptr i8, ptr %buf, i64 %sent
-  ; PSH+ACK = 0x18 (24)
-  call void @net_send_tcp(i64 %slot, i8 24, ptr %src, i64 %chunk)
   %seq_p = getelementptr [8 x i32], ptr @g_conn_seq, i64 0, i64 %slot
   %seq = load i32, ptr %seq_p, align 4
+  %rbuf_p = getelementptr [8 x [1500 x i8]], ptr @g_conn_retx_buf, i64 0, i64 %slot, i64 0
+  %rmc = call ptr @memcpy(ptr %rbuf_p, ptr %src, i64 %chunk)
+  %rlen_p = getelementptr [8 x i64], ptr @g_conn_retx_len, i64 0, i64 %slot
+  %rseq_p = getelementptr [8 x i32], ptr @g_conn_retx_seq, i64 0, i64 %slot
+  %rflg_p = getelementptr [8 x i8], ptr @g_conn_retx_flags, i64 0, i64 %slot
+  %rts_p  = getelementptr [8 x i64], ptr @g_conn_retx_ts, i64 0, i64 %slot
+  store i64 %chunk, ptr %rlen_p, align 8
+  store i32 %seq, ptr %rseq_p, align 4
+  store i8 24, ptr %rflg_p, align 1
+  %now_tx = call i64 @hal_time_ns()
+  store i64 %now_tx, ptr %rts_p, align 8
+  call void @net_send_tcp(i64 %slot, i8 24, ptr %src, i64 %chunk)
   %c32 = trunc i64 %chunk to i32
   %seq2 = add i32 %seq, %c32
   store i32 %seq2, ptr %seq_p, align 4
@@ -1583,4 +1689,270 @@ do_c:
 
 done:
   ret void
+}
+
+; TCP TX retransmission check (retransmit unacked segment after 200ms)
+define internal void @net_check_retx_locked() {
+entry:
+  %now = call i64 @hal_time_ns()
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %entry ], [ %inext, %cont ]
+  %more = icmp slt i64 %i, 8
+  br i1 %more, label %body, label %done
+
+body:
+  %sp = getelementptr [8 x i64], ptr @g_conn_state, i64 0, i64 %i
+  %st = load i64, ptr %sp, align 8
+  %rlen_p = getelementptr [8 x i64], ptr @g_conn_retx_len, i64 0, i64 %i
+  %rlen = load i64, ptr %rlen_p, align 8
+  %act = icmp ne i64 %st, 0
+  %has = icmp sgt i64 %rlen, 0
+  %chk = and i1 %act, %has
+  br i1 %chk, label %chk_age, label %cont
+
+chk_age:
+  %rts_p = getelementptr [8 x i64], ptr @g_conn_retx_ts, i64 0, i64 %i
+  %rts = load i64, ptr %rts_p, align 8
+  %age = sub i64 %now, %rts
+  %expired = icmp uge i64 %age, 200000000
+  br i1 %expired, label %do_retx, label %cont
+
+do_retx:
+  store i64 %now, ptr %rts_p, align 8
+  %seq_p = getelementptr [8 x i32], ptr @g_conn_seq, i64 0, i64 %i
+  %saved_seq = load i32, ptr %seq_p, align 4
+  %rseq_p = getelementptr [8 x i32], ptr @g_conn_retx_seq, i64 0, i64 %i
+  %rseq = load i32, ptr %rseq_p, align 4
+  %rflg_p = getelementptr [8 x i8], ptr @g_conn_retx_flags, i64 0, i64 %i
+  %rflg = load i8, ptr %rflg_p, align 1
+  %rbuf = getelementptr [8 x [1500 x i8]], ptr @g_conn_retx_buf, i64 0, i64 %i, i64 0
+  store i32 %rseq, ptr %seq_p, align 4
+  call void @net_send_tcp(i64 %i, i8 %rflg, ptr %rbuf, i64 %rlen)
+  store i32 %saved_seq, ptr %seq_p, align 4
+  br label %cont
+
+cont:
+  %inext = add i64 %i, 1
+  br label %loop
+
+done:
+  ret void
+}
+
+; DHCP Client (UDP 68->67 DISCOVER/OFFER) & DNS A-Record Resolver Helper
+define void @vnet_dhcp_acquire() {
+entry:
+  call void @net_lock()
+  %ok = call i1 @vnet_init_locked()
+  br i1 %ok, label %send_disc, label %unlock_done
+
+send_disc:
+  store i64 0, ptr @g_dhcp_state, align 8
+  %tx = getelementptr [1600 x i8], ptr @g_tx_frame, i64 0, i64 0
+  %z = call ptr @memset(ptr %tx, i32 0, i64 300)
+  %bcast = call ptr @memset(ptr %tx, i32 255, i64 6)
+  %tx6 = getelementptr i8, ptr %tx, i64 6
+  %c1 = call ptr @memcpy(ptr %tx6, ptr @g_our_mac, i64 6)
+  %tx12 = getelementptr i8, ptr %tx, i64 12
+  call void @put_be16(ptr %tx12, i16 2048)
+  %ip = getelementptr i8, ptr %tx, i64 14
+  store i8 69, ptr %ip, align 1
+  %ip2 = getelementptr i8, ptr %ip, i64 2
+  call void @put_be16(ptr %ip2, i16 276)
+  %ip8 = getelementptr i8, ptr %ip, i64 8
+  store i8 64, ptr %ip8, align 1
+  %ip9 = getelementptr i8, ptr %ip, i64 9
+  store i8 17, ptr %ip9, align 1
+  %ip16 = getelementptr i8, ptr %ip, i64 16
+  call void @put_be32(ptr %ip16, i32 -1)
+  %ip10 = getelementptr i8, ptr %ip, i64 10
+  %isum = call i64 @cksum_add(ptr %ip, i64 20, i64 0)
+  %ick = call i16 @cksum_fold(i64 %isum)
+  call void @put_be16(ptr %ip10, i16 %ick)
+  %udp = getelementptr i8, ptr %tx, i64 34
+  call void @put_be16(ptr %udp, i16 68)
+  %u2 = getelementptr i8, ptr %udp, i64 2
+  call void @put_be16(ptr %u2, i16 67)
+  %u4 = getelementptr i8, ptr %udp, i64 4
+  call void @put_be16(ptr %u4, i16 256)
+  %dp = getelementptr i8, ptr %tx, i64 42
+  store i8 1, ptr %dp, align 1
+  %dp1 = getelementptr i8, ptr %dp, i64 1
+  store i8 1, ptr %dp1, align 1
+  %dp2 = getelementptr i8, ptr %dp, i64 2
+  store i8 6, ptr %dp2, align 1
+  %dp4 = getelementptr i8, ptr %dp, i64 4
+  call void @put_be32(ptr %dp4, i32 1480740097)
+  %dp28 = getelementptr i8, ptr %dp, i64 28
+  %cm = call ptr @memcpy(ptr %dp28, ptr @g_our_mac, i64 6)
+  %dp236 = getelementptr i8, ptr %dp, i64 236
+  call void @put_be32(ptr %dp236, i32 1669485411)
+  %dp240 = getelementptr i8, ptr %dp, i64 240
+  store i8 53, ptr %dp240, align 1
+  %dp241 = getelementptr i8, ptr %dp, i64 241
+  store i8 1, ptr %dp241, align 1
+  %dp242 = getelementptr i8, ptr %dp, i64 242
+  store i8 1, ptr %dp242, align 1
+  %dp243 = getelementptr i8, ptr %dp, i64 243
+  store i8 -1, ptr %dp243, align 1
+  call void @vnet_send_eth(ptr %tx, i64 290)
+
+  %t0 = call i64 @hal_time_ns()
+  %dl = add i64 %t0, 50000000
+  br label %wait_offer
+
+wait_offer:
+  call void @net_poll_locked()
+  %st = load i64, ptr @g_dhcp_state, align 8
+  %got = icmp sge i64 %st, 1
+  br i1 %got, label %got_offer, label %chk_to
+
+chk_to:
+  %now = call i64 @hal_time_ns()
+  %exp = icmp uge i64 %now, %dl
+  br i1 %exp, label %unlock_done, label %wait_offer
+
+got_offer:
+  %off_ip = load i32, ptr @g_dhcp_offered_ip, align 4
+  store i32 %off_ip, ptr @g_our_ip, align 4
+  br label %unlock_done
+
+unlock_done:
+  call void @net_unlock()
+  ret void
+}
+
+define i32 @vnet_dns_resolve(ptr %name, i64 %len) {
+entry:
+  %b1 = icmp eq ptr %name, null
+  %b2 = icmp sle i64 %len, 0
+  %b3 = icmp sgt i64 %len, 200
+  %ba = or i1 %b1, %b2
+  %bad = or i1 %ba, %b3
+  br i1 %bad, label %ret0, label %do_q
+
+do_q:
+  call void @net_lock()
+  %ok = call i1 @vnet_init_locked()
+  br i1 %ok, label %build, label %unlock0
+
+build:
+  store i64 0, ptr @g_dns_ready, align 8
+  store i32 0, ptr @g_dns_result_ip, align 4
+  %tx = getelementptr [1600 x i8], ptr @g_tx_frame, i64 0, i64 0
+  %z = call ptr @memset(ptr %tx, i32 0, i64 300)
+  %bc = call ptr @memset(ptr %tx, i32 255, i64 6)
+  %tx6 = getelementptr i8, ptr %tx, i64 6
+  %c1 = call ptr @memcpy(ptr %tx6, ptr @g_our_mac, i64 6)
+  %tx12 = getelementptr i8, ptr %tx, i64 12
+  call void @put_be16(ptr %tx12, i16 2048)
+  %dns = getelementptr i8, ptr %tx, i64 42
+  call void @put_be16(ptr %dns, i16 4660)
+  %d2 = getelementptr i8, ptr %dns, i64 2
+  call void @put_be16(ptr %d2, i16 256)
+  %d4 = getelementptr i8, ptr %dns, i64 4
+  call void @put_be16(ptr %d4, i16 1)
+  %qlen = add i64 %len, 2
+  %d12 = getelementptr i8, ptr %dns, i64 12
+  %l8 = trunc i64 %len to i8
+  store i8 %l8, ptr %d12, align 1
+  %d13 = getelementptr i8, ptr %dns, i64 13
+  %cm = call ptr @memcpy(ptr %d13, ptr %name, i64 %len)
+  %qend = add i64 12, %qlen
+  %qt = getelementptr i8, ptr %dns, i64 %qend
+  call void @put_be16(ptr %qt, i16 1)
+  %qc = getelementptr i8, ptr %qt, i64 2
+  call void @put_be16(ptr %qc, i16 1)
+  %dns_len = add i64 %qend, 4
+  %udp_len = add i64 8, %dns_len
+  %ip_len = add i64 20, %udp_len
+
+  %ip = getelementptr i8, ptr %tx, i64 14
+  store i8 69, ptr %ip, align 1
+  %ip2 = getelementptr i8, ptr %ip, i64 2
+  %ip_len16 = trunc i64 %ip_len to i16
+  call void @put_be16(ptr %ip2, i16 %ip_len16)
+  %ip8 = getelementptr i8, ptr %ip, i64 8
+  store i8 64, ptr %ip8, align 1
+  %ip9 = getelementptr i8, ptr %ip, i64 9
+  store i8 17, ptr %ip9, align 1
+  %ip12 = getelementptr i8, ptr %ip, i64 12
+  %our_ip = load i32, ptr @g_our_ip, align 4
+  call void @put_be32(ptr %ip12, i32 %our_ip)
+  %ip16 = getelementptr i8, ptr %ip, i64 16
+  call void @put_be32(ptr %ip16, i32 167772675)
+  %ip10 = getelementptr i8, ptr %ip, i64 10
+  %isum = call i64 @cksum_add(ptr %ip, i64 20, i64 0)
+  %ick = call i16 @cksum_fold(i64 %isum)
+  call void @put_be16(ptr %ip10, i16 %ick)
+
+  %udp = getelementptr i8, ptr %tx, i64 34
+  call void @put_be16(ptr %udp, i16 -12483)
+  %u2 = getelementptr i8, ptr %udp, i64 2
+  call void @put_be16(ptr %u2, i16 53)
+  %u4 = getelementptr i8, ptr %udp, i64 4
+  %ulen16 = trunc i64 %udp_len to i16
+  call void @put_be16(ptr %u4, i16 %ulen16)
+  %flen = add i64 14, %ip_len
+  call void @vnet_send_eth(ptr %tx, i64 %flen)
+
+  %t0 = call i64 @hal_time_ns()
+  %dl = add i64 %t0, 100000000
+  br label %wait_dns
+
+wait_dns:
+  call void @net_poll_locked()
+  %drdy = load i64, ptr @g_dns_ready, align 8
+  %got = icmp ne i64 %drdy, 0
+  br i1 %got, label %got_dns, label %chk_dto
+
+chk_dto:
+  %now = call i64 @hal_time_ns()
+  %exp = icmp uge i64 %now, %dl
+  br i1 %exp, label %unlock0, label %wait_dns
+
+got_dns:
+  %res = load i32, ptr @g_dns_result_ip, align 4
+  call void @net_unlock()
+  ret i32 %res
+
+unlock0:
+  call void @net_unlock()
+  br label %ret0
+
+ret0:
+  ret i32 0
+}
+
+; kqueue & dynamic NIF loader stubs for bare-metal ARM64 unikernel
+define i32 @hal_kq_create() {
+entry:
+  ret i32 -1
+}
+
+define i32 @hal_kq_watch_read(i32 %kq, i32 %fd, i64 %udata) {
+entry:
+  ret i32 -1
+}
+
+define i32 @hal_kq_unwatch(i32 %kq, i32 %fd) {
+entry:
+  ret i32 -1
+}
+
+define i64 @hal_kq_poll(i32 %kq, ptr %out_fds, ptr %out_udata, i64 %max_ev, i32 %timeout_ms) {
+entry:
+  ret i64 0
+}
+
+define ptr @hal_dlopen(ptr %path, i64 %len) {
+entry:
+  ret ptr null
+}
+
+define ptr @hal_dlsym(ptr %handle, ptr %sym, i64 %len) {
+entry:
+  ret ptr null
 }

@@ -104,6 +104,10 @@ declare i64  @bif_dispatch(ptr, i64, i64, i64)
 @.nl_pfile   = private unnamed_addr constant [9 x i8]  c"prim_file"
 @.nl_purger  = private unnamed_addr constant [16 x i8] c"erts_code_purger"
 @.nl_peval   = private unnamed_addr constant [9 x i8]  c"prim_eval"
+@.nl_inet    = private unnamed_addr constant [4 x i8]  c"inet"
+@.nl_re      = private unnamed_addr constant [2 x i8]  c"re"
+@.nl_epl     = private unnamed_addr constant [15 x i8] c"erl_prim_loader"
+@.nl_pnet    = private unnamed_addr constant [8 x i8]  c"prim_net"
 @.nl_lists   = private unnamed_addr constant [5 x i8]  c"lists"
 @.nl_maps    = private unnamed_addr constant [4 x i8]  c"maps"
 
@@ -2565,6 +2569,10 @@ chk_n2:
   %b20 = call i1 @ldr_streq(ptr %nptr, i64 %nlen, ptr @.nl_pfile, i64 9)
   %b21 = call i1 @ldr_streq(ptr %nptr, i64 %nlen, ptr @.nl_purger, i64 16)
   %b22 = call i1 @ldr_streq(ptr %nptr, i64 %nlen, ptr @.nl_peval, i64 9)
+  %b23 = call i1 @ldr_streq(ptr %nptr, i64 %nlen, ptr @.nl_inet, i64 4)
+  %b24 = call i1 @ldr_streq(ptr %nptr, i64 %nlen, ptr @.nl_re, i64 2)
+  %b25 = call i1 @ldr_streq(ptr %nptr, i64 %nlen, ptr @.nl_epl, i64 15)
+  %b26 = call i1 @ldr_streq(ptr %nptr, i64 %nlen, ptr @.nl_pnet, i64 8)
   %o01 = or i1 %b0, %b1
   %o23 = or i1 %b2, %b3
   %o45 = or i1 %b4, %b5
@@ -2576,8 +2584,12 @@ chk_n2:
   %o1718 = or i1 %b17, %b18
   %o1920 = or i1 %b19, %b20
   %o2122 = or i1 %b21, %b22
+  %o2324 = or i1 %b23, %b24
+  %o2526 = or i1 %b25, %b26
+  %o2326 = or i1 %o2324, %o2526
+  %o2126 = or i1 %o2122, %o2326
   %o1720 = or i1 %o1718, %o1920
-  %o1722 = or i1 %o1720, %o2122
+  %o1722 = or i1 %o1720, %o2126
   %o1622 = or i1 %b16, %o1722
   %o1416 = or i1 %o1415, %o1622
   %o1214 = or i1 %o1213, %o1416

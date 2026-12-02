@@ -13,6 +13,7 @@ examples/membrane/ebin/
 examples/dist_erlang/ebin/
 examples/repl/ebin/
 examples/otp_dist_wire/ebin/
+examples/tls13_https/ebin/
 benchmarks/*.beam
 *.o
 *.bc

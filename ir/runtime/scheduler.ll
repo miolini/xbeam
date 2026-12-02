@@ -94,6 +94,11 @@ declare i64  @hal_spawn_cpu_thread(i64 %cpu_id, ptr %entry_fn, ptr %arg)
 declare void @hal_yield()
 declare i64  @hal_load_beam_bundle(ptr %out_buf_ptr, ptr %out_len_ptr)
 declare i64  @hal_write(ptr %buf, i64 %len)
+declare i64  @hal_tcp_recv(i32 %fd, ptr %buf, i64 %len)
+declare i32  @hal_kq_create()
+declare i32  @hal_kq_watch_read(i32 %kq, i32 %fd, i64 %udata)
+declare i32  @hal_kq_unwatch(i32 %kq, i32 %fd)
+declare i64  @hal_kq_poll(i32 %kq, ptr %out_fds, ptr %out_udata, i64 %max_ev, i32 %timeout_ms)
 
 ; Core BEAM VM declarations (docs/ABI.md section 4.2)
 declare void @atom_init()
@@ -119,6 +124,7 @@ declare ptr  @numa_get_node(i64 %node_id)
 declare void @numa_record_migration()
 declare void @numa_print_stats()
 declare void @rt_memzero(ptr %dst, i64 %bytes)
+declare void @rt_memcpy(ptr %dst, ptr %src, i64 %bytes)
 
 declare void @proc_init()
 declare i64  @proc_alive_count()
@@ -161,6 +167,22 @@ declare void @proc_exit(ptr %proc, i64 %reason)
 @g_send_timers      = global [512 x %struct.SendTimer] zeroinitializer, align 8
 @g_send_timer_lock  = global i64 0, align 8
 @g_send_timer_count = global i64 0, align 8
+
+; Event-driven kqueue I/O poller state (256 concurrent active sockets)
+%struct.IoWatch = type {
+  i32,            ; 0 (+0)  fd
+  i32,            ; 1 (+4)  mode (0=inactive, 1=once, 2=true)
+  i64             ; 2 (+8)  owner_pid
+}
+@g_iopoll_watches   = global [256 x %struct.IoWatch] zeroinitializer, align 8
+@g_iopoll_lock      = global i64 0, align 8
+@g_iopoll_kq        = global i32 -1, align 4
+@g_iopoll_started   = global i64 0, align 8
+@g_iopoll_done      = global i64 1, align 8
+@g_atom_tcp         = global i64 0, align 8
+@g_atom_tcp_closed  = global i64 0, align 8
+@.str_tcp           = private unnamed_addr constant [3 x i8]  c"tcp"
+@.str_tcp_closed    = private unnamed_addr constant [10 x i8] c"tcp_closed"
 
 ; String constants
 @.str_main         = private unnamed_addr constant [4 x i8] c"main"
@@ -1112,6 +1134,344 @@ wait_yield:
   br i1 %keep_waiting, label %wait_outer, label %done
 
 done:
+  ; Wait briefly for kqueue I/O poller thread (if started) to exit cleanly
+  br label %wait_iopoll
+
+wait_iopoll:
+  %ip_spin = phi i64 [ 0, %done ], [ %ip_spin_next, %wait_iopoll_yield ]
+  %ip_done = load atomic i64, ptr @g_iopoll_done acquire, align 8
+  %ip_ok = icmp ne i64 %ip_done, 0
+  br i1 %ip_ok, label %sched_all_ret, label %wait_iopoll_yield
+
+wait_iopoll_yield:
+  call void @hal_yield()
+  %ip_spin_next = add nuw i64 %ip_spin, 1
+  %ip_keep = icmp ult i64 %ip_spin_next, 10000
+  br i1 %ip_keep, label %wait_iopoll, label %sched_all_ret
+
+sched_all_ret:
+  ret void
+}
+
+; =============================================================================
+; Event-Driven kqueue I/O Poller (ABI: @iopoll_watch, @iopoll_unwatch)
+; =============================================================================
+
+define internal i64 @iopoll_get_atom_tcp() #0 {
+entry:
+  %c = load atomic i64, ptr @g_atom_tcp acquire, align 8
+  %has = icmp ne i64 %c, 0
+  br i1 %has, label %ret_c, label %intern
+ret_c:
+  ret i64 %c
+intern:
+  %a = call i64 @atom_intern(ptr @.str_tcp, i64 3)
+  store atomic i64 %a, ptr @g_atom_tcp release, align 8
+  ret i64 %a
+}
+
+define internal i64 @iopoll_get_atom_tcp_closed() #0 {
+entry:
+  %c = load atomic i64, ptr @g_atom_tcp_closed acquire, align 8
+  %has = icmp ne i64 %c, 0
+  br i1 %has, label %ret_c, label %intern
+ret_c:
+  ret i64 %c
+intern:
+  %a = call i64 @atom_intern(ptr @.str_tcp_closed, i64 10)
+  store atomic i64 %a, ptr @g_atom_tcp_closed release, align 8
+  ret i64 %a
+}
+
+define internal void @iopoll_ensure_started_locked() #0 {
+entry:
+  %started = load atomic i64, ptr @g_iopoll_started acquire, align 8
+  %is_up = icmp ne i64 %started, 0
+  br i1 %is_up, label %done, label %create_kq
+
+create_kq:
+  %kq = call i32 @hal_kq_create()
+  %kq_ok = icmp sge i32 %kq, 0
+  br i1 %kq_ok, label %spawn_thr, label %mark_done
+
+mark_done:
+  store atomic i64 1, ptr @g_iopoll_started release, align 8
+  br label %done
+
+spawn_thr:
+  store i32 %kq, ptr @g_iopoll_kq, align 4
+  store atomic i64 0, ptr @g_iopoll_done release, align 8
+  store atomic i64 1, ptr @g_iopoll_started release, align 8
+  %rc = call i64 @hal_spawn_cpu_thread(i64 0, ptr @iopoll_thread_entry, ptr null)
+  %sfail = icmp ne i64 %rc, 0
+  br i1 %sfail, label %spawn_failed, label %done
+
+spawn_failed:
+  store atomic i64 1, ptr @g_iopoll_done release, align 8
+  br label %done
+
+done:
+  ret void
+}
+
+; ABI: i32 @iopoll_watch(i32 %fd, i64 %owner_pid, i32 %mode)
+; mode: 0 = false (unwatch), 1 = once, 2 = true
+define i32 @iopoll_watch(i32 %fd, i64 %owner_pid, i32 %mode) #0 {
+entry:
+  %bad_fd = icmp slt i32 %fd, 0
+  br i1 %bad_fd, label %ret_err, label %chk_mode
+
+chk_mode:
+  %is_off = icmp eq i32 %mode, 0
+  br i1 %is_off, label %do_unwatch, label %do_watch
+
+do_unwatch:
+  call void @iopoll_unwatch(i32 %fd)
+  ret i32 0
+
+do_watch:
+  call void @sched_spin_lock(ptr @g_iopoll_lock)
+  call void @iopoll_ensure_started_locked()
+  %kq = load i32, ptr @g_iopoll_kq, align 4
+  %kq_bad = icmp slt i32 %kq, 0
+  br i1 %kq_bad, label %unlock_err, label %find_slot
+
+find_slot:
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %find_slot ], [ %i_next, %next ]
+  %free_idx = phi i64 [ -1, %find_slot ], [ %free_idx_next, %next ]
+  %w = getelementptr inbounds [256 x %struct.IoWatch], ptr @g_iopoll_watches, i64 0, i64 %i
+  %w_fd_p = getelementptr inbounds %struct.IoWatch, ptr %w, i64 0, i32 0
+  %w_mode_p = getelementptr inbounds %struct.IoWatch, ptr %w, i64 0, i32 1
+  %w_mode = load i32, ptr %w_mode_p, align 4
+  %is_act = icmp ne i32 %w_mode, 0
+  br i1 %is_act, label %chk_same_fd, label %chk_free
+
+chk_same_fd:
+  %w_fd = load i32, ptr %w_fd_p, align 4
+  %same_fd = icmp eq i32 %w_fd, %fd
+  br i1 %same_fd, label %use_slot, label %next
+
+chk_free:
+  %no_free = icmp eq i64 %free_idx, -1
+  %fi_upd = select i1 %no_free, i64 %i, i64 %free_idx
+  br label %next
+
+next:
+  %free_idx_next = phi i64 [ %free_idx, %chk_same_fd ], [ %fi_upd, %chk_free ]
+  %i_next = add nuw i64 %i, 1
+  %more = icmp ult i64 %i_next, 256
+  br i1 %more, label %loop, label %chk_found_free
+
+chk_found_free:
+  %has_free = icmp sge i64 %free_idx_next, 0
+  br i1 %has_free, label %use_slot, label %unlock_err
+
+use_slot:
+  %slot = phi i64 [ %i, %chk_same_fd ], [ %free_idx_next, %chk_found_free ]
+  %sw = getelementptr inbounds [256 x %struct.IoWatch], ptr @g_iopoll_watches, i64 0, i64 %slot
+  %sf0 = getelementptr inbounds %struct.IoWatch, ptr %sw, i64 0, i32 0
+  %sf1 = getelementptr inbounds %struct.IoWatch, ptr %sw, i64 0, i32 1
+  %sf2 = getelementptr inbounds %struct.IoWatch, ptr %sw, i64 0, i32 2
+  store i32 %fd, ptr %sf0, align 4
+  store i32 %mode, ptr %sf1, align 4
+  store i64 %owner_pid, ptr %sf2, align 8
+  %krc = call i32 @hal_kq_watch_read(i32 %kq, i32 %fd, i64 %slot)
+  call void @sched_spin_unlock(ptr @g_iopoll_lock)
+  ret i32 %krc
+
+unlock_err:
+  call void @sched_spin_unlock(ptr @g_iopoll_lock)
+  br label %ret_err
+
+ret_err:
+  ret i32 -1
+}
+
+; ABI: void @iopoll_unwatch(i32 %fd)
+define void @iopoll_unwatch(i32 %fd) #0 {
+entry:
+  %bad_fd = icmp slt i32 %fd, 0
+  br i1 %bad_fd, label %done, label %lock
+
+lock:
+  call void @sched_spin_lock(ptr @g_iopoll_lock)
+  %kq = load i32, ptr @g_iopoll_kq, align 4
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %lock ], [ %i_next, %next ]
+  %w = getelementptr inbounds [256 x %struct.IoWatch], ptr @g_iopoll_watches, i64 0, i64 %i
+  %w_fd_p = getelementptr inbounds %struct.IoWatch, ptr %w, i64 0, i32 0
+  %w_mode_p = getelementptr inbounds %struct.IoWatch, ptr %w, i64 0, i32 1
+  %w_mode = load i32, ptr %w_mode_p, align 4
+  %is_act = icmp ne i32 %w_mode, 0
+  br i1 %is_act, label %chk_fd, label %next
+
+chk_fd:
+  %w_fd = load i32, ptr %w_fd_p, align 4
+  %match = icmp eq i32 %w_fd, %fd
+  br i1 %match, label %clear_slot, label %next
+
+clear_slot:
+  store i32 0, ptr %w_mode_p, align 4
+  %w_pid_p = getelementptr inbounds %struct.IoWatch, ptr %w, i64 0, i32 2
+  store i64 0, ptr %w_pid_p, align 8
+  br label %next
+
+next:
+  %i_next = add nuw i64 %i, 1
+  %more = icmp ult i64 %i_next, 256
+  br i1 %more, label %loop, label %unwatch_kq
+
+unwatch_kq:
+  %kq_ok = icmp sge i32 %kq, 0
+  br i1 %kq_ok, label %do_kq_del, label %unlock
+
+do_kq_del:
+  %ign = call i32 @hal_kq_unwatch(i32 %kq, i32 %fd)
+  br label %unlock
+
+unlock:
+  call void @sched_spin_unlock(ptr @g_iopoll_lock)
+  br label %done
+
+done:
+  ret void
+}
+
+define internal void @iopoll_thread_entry(ptr %arg) #0 {
+entry:
+  %out_fds   = alloca [32 x i32], align 4
+  %out_udata = alloca [32 x i64], align 8
+  %rx_buf    = alloca [8192 x i8], align 8
+  %bin_buf   = alloca [1028 x i64], align 8
+  %tup_buf   = alloca [4 x i64], align 8
+  %kq = load i32, ptr @g_iopoll_kq, align 4
+  %kq_bad = icmp slt i32 %kq, 0
+  br i1 %kq_bad, label %exit_thr, label %poll_loop
+
+poll_loop:
+  %shut = load atomic i64, ptr @g_shutdown acquire, align 8
+  %is_shut = icmp ne i64 %shut, 0
+  br i1 %is_shut, label %exit_thr, label %do_poll
+
+do_poll:
+  %nev = call i64 @hal_kq_poll(i32 %kq, ptr %out_fds, ptr %out_udata, i64 32, i32 20)
+  %has_ev = icmp sgt i64 %nev, 0
+  br i1 %has_ev, label %ev_loop, label %poll_loop
+
+ev_loop:
+  %ei = phi i64 [ 0, %do_poll ], [ %ei_next, %ev_next ]
+  %ud_p = getelementptr inbounds [32 x i64], ptr %out_udata, i64 0, i64 %ei
+  %slot = load i64, ptr %ud_p, align 8
+  %slot_ok = icmp ult i64 %slot, 256
+  br i1 %slot_ok, label %fetch_watch, label %ev_next
+
+fetch_watch:
+  call void @sched_spin_lock(ptr @g_iopoll_lock)
+  %w = getelementptr inbounds [256 x %struct.IoWatch], ptr @g_iopoll_watches, i64 0, i64 %slot
+  %wf0 = getelementptr inbounds %struct.IoWatch, ptr %w, i64 0, i32 0
+  %wf1 = getelementptr inbounds %struct.IoWatch, ptr %w, i64 0, i32 1
+  %wf2 = getelementptr inbounds %struct.IoWatch, ptr %w, i64 0, i32 2
+  %w_fd = load i32, ptr %wf0, align 4
+  %w_mode = load i32, ptr %wf1, align 4
+  %w_pid = load i64, ptr %wf2, align 8
+  %is_once = icmp eq i32 %w_mode, 1
+  br i1 %is_once, label %clear_once, label %unlock_watch
+
+clear_once:
+  store i32 0, ptr %wf1, align 4
+  br label %unlock_watch
+
+unlock_watch:
+  call void @sched_spin_unlock(ptr @g_iopoll_lock)
+  %w_active = icmp ne i32 %w_mode, 0
+  %pid_ok = icmp ne i64 %w_pid, 0
+  %process_ev = and i1 %w_active, %pid_ok
+  br i1 %process_ev, label %do_recv, label %ev_next
+
+do_recv:
+  %n = call i64 @hal_tcp_recv(i32 %w_fd, ptr %rx_buf, i64 8192)
+  %fd64 = sext i32 %w_fd to i64
+  %fd_sh = shl i64 %fd64, 4
+  %sock_term = or i64 %fd_sh, 15
+  %got_data = icmp sgt i64 %n, 0
+  br i1 %got_data, label %deliver_data, label %deliver_closed
+
+deliver_data:
+  ; Build TAG_HEADER_HEAP_BITS (0x20 = 32) binary in %bin_buf
+  %np7 = add i64 %n, 7
+  %dwords = lshr i64 %np7, 3
+  %arity = add i64 %dwords, 1
+  %a_sh = shl i64 %arity, 6
+  %bhdr = or i64 %a_sh, 32
+  %bits = shl i64 %n, 3
+  store i64 %bhdr, ptr %bin_buf, align 8
+  %bb1 = getelementptr inbounds [1028 x i64], ptr %bin_buf, i64 0, i64 1
+  store i64 %bits, ptr %bb1, align 8
+  %bb_data = getelementptr inbounds [1028 x i64], ptr %bin_buf, i64 0, i64 2
+  call void @rt_memcpy(ptr %bb_data, ptr %rx_buf, i64 %n)
+  %bb_int = ptrtoint ptr %bin_buf to i64
+  %bin_term = or i64 %bb_int, 2
+
+  ; Build 3-tuple {tcp, Sock, Bin} in %tup_buf
+  %a_tcp = call i64 @iopoll_get_atom_tcp()
+  store i64 192, ptr %tup_buf, align 8
+  %t1 = getelementptr inbounds [4 x i64], ptr %tup_buf, i64 0, i64 1
+  store i64 %a_tcp, ptr %t1, align 8
+  %t2 = getelementptr inbounds [4 x i64], ptr %tup_buf, i64 0, i64 2
+  store i64 %sock_term, ptr %t2, align 8
+  %t3 = getelementptr inbounds [4 x i64], ptr %tup_buf, i64 0, i64 3
+  store i64 %bin_term, ptr %t3, align 8
+  %tb_int = ptrtoint ptr %tup_buf to i64
+  %tup_term = or i64 %tb_int, 2
+  %s1 = call i64 @proc_send(i64 %w_pid, i64 %tup_term)
+
+  ; If mode == 2 (active true), re-arm EV_ONESHOT watch if still active
+  %is_true = icmp eq i32 %w_mode, 2
+  br i1 %is_true, label %rearm_true, label %ev_next
+
+rearm_true:
+  call void @sched_spin_lock(ptr @g_iopoll_lock)
+  %cur_m = load i32, ptr %wf1, align 4
+  %still_true = icmp eq i32 %cur_m, 2
+  br i1 %still_true, label %do_rearm, label %rearm_unlock
+
+do_rearm:
+  %rrc = call i32 @hal_kq_watch_read(i32 %kq, i32 %w_fd, i64 %slot)
+  br label %rearm_unlock
+
+rearm_unlock:
+  call void @sched_spin_unlock(ptr @g_iopoll_lock)
+  br label %ev_next
+
+deliver_closed:
+  ; Clear watch slot on EOF/error and send {tcp_closed, Sock}
+  call void @sched_spin_lock(ptr @g_iopoll_lock)
+  store i32 0, ptr %wf1, align 4
+  call void @sched_spin_unlock(ptr @g_iopoll_lock)
+
+  %a_cls = call i64 @iopoll_get_atom_tcp_closed()
+  store i64 128, ptr %tup_buf, align 8
+  %c1 = getelementptr inbounds [4 x i64], ptr %tup_buf, i64 0, i64 1
+  store i64 %a_cls, ptr %c1, align 8
+  %c2 = getelementptr inbounds [4 x i64], ptr %tup_buf, i64 0, i64 2
+  store i64 %sock_term, ptr %c2, align 8
+  %cb_int = ptrtoint ptr %tup_buf to i64
+  %cls_term = or i64 %cb_int, 2
+  %s2 = call i64 @proc_send(i64 %w_pid, i64 %cls_term)
+  br label %ev_next
+
+ev_next:
+  %ei_next = add nuw i64 %ei, 1
+  %emore = icmp slt i64 %ei_next, %nev
+  br i1 %emore, label %ev_loop, label %poll_loop
+
+exit_thr:
+  store atomic i64 1, ptr @g_iopoll_done release, align 8
   ret void
 }
 
@@ -1157,6 +1517,13 @@ entry:
   call void @rt_memzero(ptr @g_timer_procs, i64 8192)
   store atomic i64 0, ptr @g_send_timer_count release, align 8
   call void @rt_memzero(ptr @g_send_timers, i64 20480)
+  store atomic i64 0, ptr @g_iopoll_lock release, align 8
+  store i32 -1, ptr @g_iopoll_kq, align 4
+  store atomic i64 0, ptr @g_iopoll_started release, align 8
+  store atomic i64 1, ptr @g_iopoll_done release, align 8
+  store atomic i64 0, ptr @g_atom_tcp release, align 8
+  store atomic i64 0, ptr @g_atom_tcp_closed release, align 8
+  call void @rt_memzero(ptr @g_iopoll_watches, i64 4096)
 
   ; 1. Initialize core atom table, ETS, process table, NUMA topology, SMP schedulers, JIT
   call void @atom_init()

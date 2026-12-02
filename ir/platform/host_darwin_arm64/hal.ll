@@ -43,6 +43,10 @@ declare void @arc4random_buf(ptr, i64)
 declare ptr  @popen(ptr, ptr)
 declare i64  @fread(ptr, i64, i64, ptr)
 declare i32  @pclose(ptr)
+declare i32  @kqueue()
+declare i32  @kevent(i32, ptr, i32, ptr, i32, ptr)
+declare ptr  @dlopen(ptr, i32)
+declare ptr  @dlsym(ptr, ptr)
 declare ptr  @opendir(ptr)
 declare ptr  @readdir(ptr)
 declare i32  @closedir(ptr)
@@ -988,6 +992,209 @@ close_fp:
 
 fail:
   ret i64 -1
+}
+
+; ============================================================================
+; 4b3. Darwin kqueue I/O Poller HAL & Dynamic NIF Loader (dlopen/dlsym)
+; macOS arm64 struct kevent (32 bytes):
+;   +0: u64 ident, +8: i16 filter, +10: u16 flags, +12: u32 fflags,
+;   +16: i64 data, +24: ptr/i64 udata
+; ============================================================================
+
+define i32 @hal_kq_create() {
+entry:
+  %kq = call i32 @kqueue()
+  ret i32 %kq
+}
+
+define i32 @hal_kq_watch_read(i32 %kq, i32 %fd, i64 %udata) {
+entry:
+  %b1 = icmp slt i32 %kq, 0
+  %b2 = icmp slt i32 %fd, 0
+  %bad = or i1 %b1, %b2
+  br i1 %bad, label %fail, label %do_reg
+
+do_reg:
+  %kev = alloca [32 x i8], align 8
+  %fd64 = zext i32 %fd to i64
+  store i64 %fd64, ptr %kev, align 8
+  %p8 = getelementptr i8, ptr %kev, i64 8
+  store i16 -1, ptr %p8, align 2       ; EVFILT_READ = -1
+  %p10 = getelementptr i8, ptr %kev, i64 10
+  store i16 21, ptr %p10, align 2      ; EV_ADD(1) | EV_ENABLE(4) | EV_ONESHOT(16) = 21
+  %p12 = getelementptr i8, ptr %kev, i64 12
+  store i32 0, ptr %p12, align 4
+  %p16 = getelementptr i8, ptr %kev, i64 16
+  store i64 0, ptr %p16, align 8
+  %p24 = getelementptr i8, ptr %kev, i64 24
+  store i64 %udata, ptr %p24, align 8
+  %rc = call i32 @kevent(i32 %kq, ptr %kev, i32 1, ptr null, i32 0, ptr null)
+  %ok = icmp sge i32 %rc, 0
+  br i1 %ok, label %ret_ok, label %fail
+
+ret_ok:
+  ret i32 0
+
+fail:
+  ret i32 -1
+}
+
+define i32 @hal_kq_unwatch(i32 %kq, i32 %fd) {
+entry:
+  %b1 = icmp slt i32 %kq, 0
+  %b2 = icmp slt i32 %fd, 0
+  %bad = or i1 %b1, %b2
+  br i1 %bad, label %fail, label %do_del
+
+do_del:
+  %kev = alloca [32 x i8], align 8
+  %fd64 = zext i32 %fd to i64
+  store i64 %fd64, ptr %kev, align 8
+  %p8 = getelementptr i8, ptr %kev, i64 8
+  store i16 -1, ptr %p8, align 2       ; EVFILT_READ = -1
+  %p10 = getelementptr i8, ptr %kev, i64 10
+  store i16 2, ptr %p10, align 2       ; EV_DELETE = 2
+  %p12 = getelementptr i8, ptr %kev, i64 12
+  store i32 0, ptr %p12, align 4
+  %p16 = getelementptr i8, ptr %kev, i64 16
+  store i64 0, ptr %p16, align 8
+  %p24 = getelementptr i8, ptr %kev, i64 24
+  store i64 0, ptr %p24, align 8
+  %rc = call i32 @kevent(i32 %kq, ptr %kev, i32 1, ptr null, i32 0, ptr null)
+  %ok = icmp sge i32 %rc, 0
+  br i1 %ok, label %ret_ok, label %fail
+
+ret_ok:
+  ret i32 0
+
+fail:
+  ret i32 -1
+}
+
+; Polls kqueue: out_fds is i32*, out_udata is i64*. Returns event count (>=0) or -1.
+define i64 @hal_kq_poll(i32 %kq, ptr %out_fds, ptr %out_udata, i64 %max_ev, i32 %timeout_ms) {
+entry:
+  %b1 = icmp slt i32 %kq, 0
+  %b2 = icmp eq ptr %out_fds, null
+  %b3 = icmp eq ptr %out_udata, null
+  %b4 = icmp sle i64 %max_ev, 0
+  %ba = or i1 %b1, %b2
+  %bb = or i1 %b3, %b4
+  %bad = or i1 %ba, %bb
+  br i1 %bad, label %fail, label %prep
+
+prep:
+  %evs = alloca [64 x [32 x i8]], align 8
+  %ts  = alloca [2 x i64], align 8
+  %gt64 = icmp sgt i64 %max_ev, 64
+  %nev64 = select i1 %gt64, i64 64, i64 %max_ev
+  %nev32 = trunc i64 %nev64 to i32
+  %has_to = icmp sge i32 %timeout_ms, 0
+  br i1 %has_to, label %set_ts, label %call_kev
+
+set_ts:
+  %ms64 = zext i32 %timeout_ms to i64
+  %sec = udiv i64 %ms64, 1000
+  %rem_ms = urem i64 %ms64, 1000
+  %nsec = mul i64 %rem_ms, 1000000
+  store i64 %sec, ptr %ts, align 8
+  %ts1 = getelementptr [2 x i64], ptr %ts, i64 0, i64 1
+  store i64 %nsec, ptr %ts1, align 8
+  br label %call_kev
+
+call_kev:
+  %ts_ptr = phi ptr [ %ts, %set_ts ], [ null, %prep ]
+  %rc = call i32 @kevent(i32 %kq, ptr null, i32 0, ptr %evs, i32 %nev32, ptr %ts_ptr)
+  %is_err = icmp slt i32 %rc, 0
+  br i1 %is_err, label %chk_eintr, label %copy_loop_init
+
+chk_eintr:
+  %eintr = call i1 @host_is_eintr()
+  br i1 %eintr, label %ret0, label %fail
+
+ret0:
+  ret i64 0
+
+copy_loop_init:
+  %cnt = sext i32 %rc to i64
+  br label %copy_loop
+
+copy_loop:
+  %i = phi i64 [ 0, %copy_loop_init ], [ %inext, %copy_body ]
+  %more = icmp slt i64 %i, %cnt
+  br i1 %more, label %copy_body, label %done
+
+copy_body:
+  %evp = getelementptr [64 x [32 x i8]], ptr %evs, i64 0, i64 %i, i64 0
+  %ident64 = load i64, ptr %evp, align 8
+  %fd32 = trunc i64 %ident64 to i32
+  %ud_p = getelementptr i8, ptr %evp, i64 24
+  %ud = load i64, ptr %ud_p, align 8
+  %ofd = getelementptr i32, ptr %out_fds, i64 %i
+  %oud = getelementptr i64, ptr %out_udata, i64 %i
+  store i32 %fd32, ptr %ofd, align 4
+  store i64 %ud, ptr %oud, align 8
+  %inext = add i64 %i, 1
+  br label %copy_loop
+
+done:
+  ret i64 %cnt
+
+fail:
+  ret i64 -1
+}
+
+define ptr @hal_dlopen(ptr %path, i64 %len) {
+entry:
+  %b1 = icmp eq ptr %path, null
+  %b2 = icmp sle i64 %len, 0
+  %b3 = icmp sgt i64 %len, 1020
+  %ba = or i1 %b1, %b2
+  %bad = or i1 %ba, %b3
+  br i1 %bad, label %fail, label %chk_nul
+
+chk_nul:
+  %hn = call i1 @host_has_nul(ptr %path, i64 %len)
+  br i1 %hn, label %fail, label %do_open
+
+do_open:
+  %pbuf = alloca [1024 x i8], align 1
+  call void @host_memcpy(ptr %pbuf, ptr %path, i64 %len)
+  %np = getelementptr i8, ptr %pbuf, i64 %len
+  store i8 0, ptr %np, align 1
+  ; RTLD_NOW = 2
+  %h = call ptr @dlopen(ptr %pbuf, i32 2)
+  ret ptr %h
+
+fail:
+  ret ptr null
+}
+
+define ptr @hal_dlsym(ptr %handle, ptr %sym, i64 %len) {
+entry:
+  %b1 = icmp eq ptr %handle, null
+  %b2 = icmp eq ptr %sym, null
+  %b3 = icmp sle i64 %len, 0
+  %b4 = icmp sgt i64 %len, 254
+  %ba = or i1 %b1, %b2
+  %bb = or i1 %b3, %b4
+  %bad = or i1 %ba, %bb
+  br i1 %bad, label %fail, label %chk_nul
+
+chk_nul:
+  %hn = call i1 @host_has_nul(ptr %sym, i64 %len)
+  br i1 %hn, label %fail, label %do_sym
+
+do_sym:
+  %sbuf = alloca [256 x i8], align 1
+  call void @host_memcpy(ptr %sbuf, ptr %sym, i64 %len)
+  %np = getelementptr i8, ptr %sbuf, i64 %len
+  store i8 0, ptr %np, align 1
+  %p = call ptr @dlsym(ptr %handle, ptr %sbuf)
+  ret ptr %p
+
+fail:
+  ret ptr null
 }
 
 ; ============================================================================
