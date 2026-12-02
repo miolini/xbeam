@@ -279,3 +279,26 @@
 - **Verified (ALL 16/16 Targets Passing)**:
   - `./tests/audit.sh` & `make verify-pure-ir`: **PASS** — 15 `.ll` files (29,485 lines) + 2 `.ld` linker scripts (96 lines) in `ir/`, 0 forbidden files.
   - `make test-host` (**18/18 PASS**, **19.28x** ARM64 JIT speedup), `make test-otp-suites` (**50/50 PASS** across 12 unmodified official OTP 28 suites), `make test-otp`, `make test-phoenix`, `make test-openriak`, `make test-rabbitmq`, `make test-ra-raft`, `make test-emqx-mqtt`, `make test-cowboy-ws`, `make test-couchdb`, `make test-broadway-oban`, `make test-selfhost-compiler`, `make test-membrane`, `make test-arm64`, `make test-x86_64`: **ALL PASS**.
+
+---
+
+## 2026-12-02 — Milestone 13: Mega-Milestone — All 10 Remaining BEAM/OTP & Unikernel Features (20/20 Targets Passing)
+
+- **Arbitrary-Precision Bignums & Modern Cryptography (`ir/core/bignum.ll`, `ir/core/crypto.ll`, `ir/core/{bifs,sys_bifs,terms,loader,interp}.ll`)**:
+  - `ir/core/bignum.ll` (1,364 lines): Full signed arbitrary-precision bignums (`POS_BIG`/`NEG_BIG`, auto-demoting to 60-bit small int), arithmetic (`+`, `-`, `*`, `div`, `rem`, `neg`, `abs`), two's-complement bitwise (`band`, `bor`, `bxor`, `bnot`, `bsl`, `bsr`), `cmp`, base 2..36 string parse/format, and >60-bit compact BEAM operand decoding (`@beam_decode_big_be`).
+  - `ir/core/crypto.ll` (1,656 lines): Pure LLVM IR FIPS 180-4 SHA-256 & SHA-512, RFC 4231 HMAC (`sha`/`sha256`/`sha512`), FIPS 197 AES-128 & AES-256 CTR and CBC modes, plus `math:*` transcendental BIFs.
+  - ETS match-specs (`ets:match_object/2`, `ets:select/2`), unaligned 3/5/7/9-bit bitstrings, `Line` chunk stacktraces, `gen_statem` support, `erlang:trace`, `application:*`, and `gen_tcp:connect/3` (`@hal_tcp_connect`).
+- **Reclaiming Cheney Copying GC, Ref-Counted `ProcBin` & Dirty Schedulers (`ir/runtime/process.ll`, `ir/runtime/scheduler.ll`)**:
+  - Implemented `@gc_reclaim_copy` (iterative Cheney breadth-first copying collector reclaiming page-allocated heaps via `@numa_free_pages`), `@procbin_{alloc,incref,decref}` (O(1) zero-copy off-heap binary messaging), and `@sched_dirty_cpu_count`/`@sched_dirty_io_count`.
+- **Native Floating-Point JIT & Bignum Overflow Fallback (`ir/jit/{jit_core,jit_arm64,jit_x86_64}.ll`)**:
+  - Added native ARM64 & x86_64 FP JIT (`fconv`, `fadd`, `fsub`, `fmul`, `fdiv`, `fnegate`, `fmove` with `@jit_helper_box_float`) and clean bignum overflow fallback on small-int arithmetic.
+- **Bare-Metal Unikernel VirtIO-Net TCP/IP Stack & In-Memory RAMFS (`ir/platform/unikernel_{arm64,x86_64}/{virtio_net,ramfs,hal}.ll`)**:
+  - Pure LLVM IR VirtIO-MMIO Net (ARM64) & VirtIO-PCI Net (x86_64) drivers + minimal Ethernet/ARP/IPv4/TCP stack wired to `@hal_tcp_*`, plus 32×64 KB in-memory RAMFS wired to `@hal_file_*` on both bare-metal unikernels!
+- **New Examples & Test Targets (`examples/dist_erlang/`, `examples/repl/`, `tests/t10_roadmap.erl`, `tests/unikernel_http.erl`, `Makefile`)**:
+  - `make test-roadmap`: PASS in both JIT & `--no-jit` (`{ok,bignum_ok,crypto_math_ok,ets_ms_ok,unaligned_bits_ok,gc_ok,st_ok,dirty_ok}`).
+  - `make test-unikernel-net`: PASS — bare-metal ARM64 Apple Hypervisor (`-accel hvf`) unikernel serving live `HTTP/1.1 200 OK` over VirtIO-Net + RAMFS (`UNIKERNEL_RAMFS_OK 42`) with native ARM64 JIT.
+  - `make test-dist`: PASS — 2 live `build/host/xbeam --smp 2 --numa 2` OS processes with cookie auth, remote send, RPC, and remote spawn (`{ok,dist_verified,pong,15,remote_spawn_ok}`).
+  - `make test-repl`: PASS — real OTP 28 `erl_scan`/`erl_parse`/`erl_eval` interactive shell + `application:set_env`/`get_env`.
+- **Verified (ALL 20/20 Targets Passing — 100%)**:
+  - `./tests/audit.sh` & `make verify-pure-ir`: **PASS** — **21 `.ll` files (40,278 lines) + 2 `.ld` linker scripts (96 lines)** in `ir/`, 0 forbidden files.
+  - All 4 new Milestone 13 targets (`test-roadmap`, `test-unikernel-net`, `test-dist`, `test-repl`) + all 16 existing targets (`test-host` 18/18, `test-otp`, `test-otp-suites` 50/50, `test-phoenix`, `test-openriak`, `test-rabbitmq`, `test-ra-raft`, `test-emqx-mqtt`, `test-cowboy-ws`, `test-couchdb`, `test-broadway-oban`, `test-selfhost-compiler`, `test-membrane`, `test-arm64`, `test-x86_64`, `verify-pure-ir`): **ALL PASS**.

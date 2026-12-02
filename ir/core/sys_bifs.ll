@@ -35,6 +35,18 @@ declare i64  @atom_intern(ptr, i64)
 declare void @xbeam_memcpy(ptr, ptr, i64)
 declare void @xbeam_memset(ptr, i8, i64)
 declare i64  @xbeam_memcmp(ptr, ptr, i64)
+declare double @llvm.sqrt.f64(double)
+declare double @llvm.fabs.f64(double)
+declare i64  @term_is_number(i64)
+declare double @term_to_double(i64)
+declare i64  @term_make_float(ptr, double)
+declare i64  @term_eq_exact(i64, i64)
+declare void @crypto_sha256(ptr, i64, ptr)
+declare void @crypto_sha512(ptr, i64, ptr)
+declare i64  @crypto_hmac(i32, ptr, i64, ptr, i64, ptr)
+declare void @crypto_aes_ctr(ptr, i32, ptr, ptr, ptr, i64)
+declare i64  @crypto_aes_cbc(ptr, i32, ptr, ptr, ptr, i64, i32)
+declare i64  @proc_send(i64, i64)
 
 ; String constants
 @.sf_open   = private unnamed_addr constant [4 x i8]  c"open"
@@ -67,6 +79,16 @@ declare i64  @xbeam_memcmp(ptr, ptr, i64)
 
 @.sc_hash   = private unnamed_addr constant [4 x i8]  c"hash"
 @.sc_sha    = private unnamed_addr constant [3 x i8]  c"sha"
+@.sc_sha256 = private unnamed_addr constant [6 x i8]  c"sha256"
+@.sc_sha512 = private unnamed_addr constant [6 x i8]  c"sha512"
+@.sc_md5    = private unnamed_addr constant [3 x i8]  c"md5"
+@.sc_mac    = private unnamed_addr constant [3 x i8]  c"mac"
+@.sc_hmac   = private unnamed_addr constant [4 x i8]  c"hmac"
+@.sc_cot    = private unnamed_addr constant [15 x i8] c"crypto_one_time"
+@.sc_a128ctr = private unnamed_addr constant [11 x i8] c"aes_128_ctr"
+@.sc_a256ctr = private unnamed_addr constant [11 x i8] c"aes_256_ctr"
+@.sc_a128cbc = private unnamed_addr constant [11 x i8] c"aes_128_cbc"
+@.sc_a256cbc = private unnamed_addr constant [11 x i8] c"aes_256_cbc"
 @.sb_enc    = private unnamed_addr constant [6 x i8]  c"encode"
 @.sb_dec    = private unnamed_addr constant [6 x i8]  c"decode"
 @.sb_alpha  = private unnamed_addr constant [64 x i8] c"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
@@ -911,6 +933,56 @@ tup_done:
   ret void
 
 chk_bin:
+  ; Boxed bignum (sub == 8 POS_BIG or sub == 12 NEG_BIG)
+  %is_pbig = icmp eq i64 %sub, 8
+  %is_nbig = icmp eq i64 %sub, 12
+  %is_big = or i1 %is_pbig, %is_nbig
+  br i1 %is_big, label %enc_boxed_big, label %chk_bin_real
+enc_boxed_big:
+  %bn_limbs = lshr i64 %hdr, 6
+  %bn_bytes = shl i64 %bn_limbs, 3
+  %bn_sgn = select i1 %is_nbig, i8 1, i8 0
+  %bn_sm = icmp sle i64 %bn_bytes, 255
+  br i1 %bn_sm, label %enc_bb_sm, label %enc_bb_lg
+enc_bb_sm:
+  call void @etf_put_u8(ptr %eb, i8 110) ; SMALL_BIG_EXT
+  %bn_b8 = trunc i64 %bn_bytes to i8
+  call void @etf_put_u8(ptr %eb, i8 %bn_b8)
+  call void @etf_put_u8(ptr %eb, i8 %bn_sgn)
+  br label %enc_bb_loop
+enc_bb_lg:
+  call void @etf_put_u8(ptr %eb, i8 111) ; LARGE_BIG_EXT
+  call void @etf_put_u32_be(ptr %eb, i64 %bn_bytes)
+  call void @etf_put_u8(ptr %eb, i8 %bn_sgn)
+  br label %enc_bb_loop
+enc_bb_loop:
+  %bbi = phi i64 [ 0, %enc_bb_sm ], [ 0, %enc_bb_lg ], [ %bbi1, %bb_byte_done ]
+  %bbc = icmp slt i64 %bbi, %bn_limbs
+  br i1 %bbc, label %enc_bb_body, label %enc_bb_done
+enc_bb_body:
+  %bb_idx = add i64 %bbi, 1
+  %bb_lp = getelementptr i64, ptr %bp, i64 %bb_idx
+  %bb_lv = load i64, ptr %bb_lp, align 8
+  ; Emit 8 bytes little-endian
+  br label %bb_byte_loop
+bb_byte_loop:
+  %bbj = phi i64 [ 0, %enc_bb_body ], [ %bbj1, %bb_byte_step ]
+  %bbjc = icmp slt i64 %bbj, 8
+  br i1 %bbjc, label %bb_byte_step, label %bb_byte_done
+bb_byte_step:
+  %bbsh = shl i64 %bbj, 3
+  %bbv = lshr i64 %bb_lv, %bbsh
+  %bbb = trunc i64 %bbv to i8
+  call void @etf_put_u8(ptr %eb, i8 %bbb)
+  %bbj1 = add i64 %bbj, 1
+  br label %bb_byte_loop
+bb_byte_done:
+  %bbi1 = add i64 %bbi, 1
+  br label %enc_bb_loop
+enc_bb_done:
+  ret void
+
+chk_bin_real:
   ; Binary (sub == 32) -> BINARY_EXT (109)
   %is_bin = icmp eq i64 %sub, 32
   br i1 %is_bin, label %enc_bin, label %chk_map
@@ -1233,40 +1305,193 @@ define i64 @crypto_dispatch(ptr %proc, i64 %fun_atom, i64 %arity) {
 entry:
   %x0p = getelementptr %struct.Process, ptr %proc, i32 0, i32 30, i64 0
   %x1p = getelementptr %struct.Process, ptr %proc, i32 0, i32 30, i64 1
+  %x2p = getelementptr %struct.Process, ptr %proc, i32 0, i32 30, i64 2
+  %x3p = getelementptr %struct.Process, ptr %proc, i32 0, i32 30, i64 3
+  %x4p = getelementptr %struct.Process, ptr %proc, i32 0, i32 30, i64 4
   %a0 = load i64, ptr %x0p, align 8
   %a1 = load i64, ptr %x1p, align 8
+  %a2 = load i64, ptr %x2p, align 8
+  %a3 = load i64, ptr %x3p, align 8
+  %a4 = load i64, ptr %x4p, align 8
   %flen_s = alloca i64, align 8
+  %alen_s = alloca i64, align 8
+  %pos_s  = alloca i64, align 8
+  %out64  = alloca [64 x i8], align 8
   %fname = call ptr @atom_name(i64 %fun_atom, ptr %flen_s)
   %flen = load i64, ptr %flen_s, align 8
   %is_hash = call i1 @sys_streq(ptr %fname, i64 %flen, ptr @.sc_hash, i64 4)
-  br i1 %is_hash, label %c_hash, label %badarg
+  br i1 %is_hash, label %c_hash, label %c_mac
+
 c_hash:
-  %alen_s = alloca i64, align 8
   %aname = call ptr @atom_name(i64 %a0, ptr %alen_s)
   %alen = load i64, ptr %alen_s, align 8
   %is_sha = call i1 @sys_streq(ptr %aname, i64 %alen, ptr @.sc_sha, i64 3)
-  br i1 %is_sha, label %do_sha, label %badarg
-do_sha:
+  %is_s256 = call i1 @sys_streq(ptr %aname, i64 %alen, ptr @.sc_sha256, i64 6)
+  %is_s512 = call i1 @sys_streq(ptr %aname, i64 %alen, ptr @.sc_sha512, i64 6)
+  %is_md5 = call i1 @sys_streq(ptr %aname, i64 %alen, ptr @.sc_md5, i64 3)
+  %h0 = select i1 %is_sha, i32 1, i32 0
+  %h1 = select i1 %is_s256, i32 2, i32 %h0
+  %h2 = select i1 %is_s512, i32 3, i32 %h1
+  %halg = select i1 %is_md5, i32 4, i32 %h2
+  %h_ok = icmp ne i32 %halg, 0
+  br i1 %h_ok, label %do_hash, label %badarg
+do_hash:
   %sz = call i64 @sys_iolist_size(i64 %a1)
-  %out20 = alloca [20 x i8], align 8
-  %z = icmp sle i64 %sz, 0
-  br i1 %z, label %sha_empty, label %sha_data
-sha_empty:
-  call void @sha1_compute(ptr %out20, i64 0, ptr %out20)
-  %eb = call i64 @sys_make_bin(ptr %proc, ptr %out20, i64 20)
-  ret i64 %eb
-sha_data:
-  %pg0 = add i64 %sz, 4095
+  %pg0 = add i64 %sz, 4096
   %pgs = lshr i64 %pg0, 12
   %dbuf = call ptr @hal_alloc_pages(i64 %pgs, i64 0)
-  %pos_s = alloca i64, align 8
   store i64 0, ptr %pos_s, align 8
+  %has_d = icmp sgt i64 %sz, 0
+  br i1 %has_d, label %h_flat, label %h_run
+h_flat:
   call void @sys_iolist_flatten(i64 %a1, ptr %dbuf, ptr %pos_s, i64 %sz)
+  br label %h_run
+h_run:
   %dlen = load i64, ptr %pos_s, align 8
-  call void @sha1_compute(ptr %dbuf, i64 %dlen, ptr %out20)
+  switch i32 %halg, label %h_done [
+    i32 1, label %h_sha1
+    i32 2, label %h_sha256
+    i32 3, label %h_sha512
+    i32 4, label %h_md5
+  ]
+h_sha1:
+  call void @sha1_compute(ptr %dbuf, i64 %dlen, ptr %out64)
+  br label %h_done
+h_sha256:
+  call void @crypto_sha256(ptr %dbuf, i64 %dlen, ptr %out64)
+  br label %h_done
+h_sha512:
+  call void @crypto_sha512(ptr %dbuf, i64 %dlen, ptr %out64)
+  br label %h_done
+h_md5:
+  call void @md5_compute(ptr %dbuf, i64 %dlen, ptr %out64)
+  br label %h_done
+h_done:
+  %dsize = phi i64 [ 20, %h_sha1 ], [ 32, %h_sha256 ], [ 64, %h_sha512 ], [ 16, %h_md5 ], [ 0, %h_run ]
   call void @hal_free_pages(ptr %dbuf, i64 %pgs)
-  %res = call i64 @sys_make_bin(ptr %proc, ptr %out20, i64 20)
-  ret i64 %res
+  %hres = call i64 @sys_make_bin(ptr %proc, ptr %out64, i64 %dsize)
+  ret i64 %hres
+
+c_mac:
+  ; crypto:mac(hmac, sha | sha256 | sha512, Key, Data)
+  %is_mac = call i1 @sys_streq(ptr %fname, i64 %flen, ptr @.sc_mac, i64 3)
+  br i1 %is_mac, label %do_mac, label %c_cot
+do_mac:
+  %mtype = call ptr @atom_name(i64 %a0, ptr %alen_s)
+  %mtlen = load i64, ptr %alen_s, align 8
+  %is_hm = call i1 @sys_streq(ptr %mtype, i64 %mtlen, ptr @.sc_hmac, i64 4)
+  br i1 %is_hm, label %mac_alg, label %badarg
+mac_alg:
+  %malgn = call ptr @atom_name(i64 %a1, ptr %alen_s)
+  %malgl = load i64, ptr %alen_s, align 8
+  %ms1 = call i1 @sys_streq(ptr %malgn, i64 %malgl, ptr @.sc_sha, i64 3)
+  %ms2 = call i1 @sys_streq(ptr %malgn, i64 %malgl, ptr @.sc_sha256, i64 6)
+  %ms3 = call i1 @sys_streq(ptr %malgn, i64 %malgl, ptr @.sc_sha512, i64 6)
+  %ma0 = select i1 %ms1, i32 1, i32 0
+  %ma1 = select i1 %ms2, i32 2, i32 %ma0
+  %malg = select i1 %ms3, i32 3, i32 %ma1
+  %ma_ok = icmp ne i32 %malg, 0
+  br i1 %ma_ok, label %mac_go, label %badarg
+mac_go:
+  %ksz = call i64 @sys_iolist_size(i64 %a2)
+  %kpg0 = add i64 %ksz, 4096
+  %kpgs = lshr i64 %kpg0, 12
+  %kbuf = call ptr @hal_alloc_pages(i64 %kpgs, i64 0)
+  store i64 0, ptr %pos_s, align 8
+  %hk = icmp sgt i64 %ksz, 0
+  br i1 %hk, label %mac_fk, label %mac_dk
+mac_fk:
+  call void @sys_iolist_flatten(i64 %a2, ptr %kbuf, ptr %pos_s, i64 %ksz)
+  br label %mac_dk
+mac_dk:
+  %klen = load i64, ptr %pos_s, align 8
+  %msz = call i64 @sys_iolist_size(i64 %a3)
+  %mpg0 = add i64 %msz, 4096
+  %mpgs = lshr i64 %mpg0, 12
+  %mbuf = call ptr @hal_alloc_pages(i64 %mpgs, i64 0)
+  store i64 0, ptr %pos_s, align 8
+  %hm = icmp sgt i64 %msz, 0
+  br i1 %hm, label %mac_fm, label %mac_run
+mac_fm:
+  call void @sys_iolist_flatten(i64 %a3, ptr %mbuf, ptr %pos_s, i64 %msz)
+  br label %mac_run
+mac_run:
+  %mlen = load i64, ptr %pos_s, align 8
+  %olen = call i64 @crypto_hmac(i32 %malg, ptr %kbuf, i64 %klen, ptr %mbuf, i64 %mlen, ptr %out64)
+  call void @hal_free_pages(ptr %kbuf, i64 %kpgs)
+  call void @hal_free_pages(ptr %mbuf, i64 %mpgs)
+  %mres = call i64 @sys_make_bin(ptr %proc, ptr %out64, i64 %olen)
+  ret i64 %mres
+
+c_cot:
+  ; crypto:crypto_one_time(Cipher, Key, IV, Data, Encrypt)
+  %is_cot = call i1 @sys_streq(ptr %fname, i64 %flen, ptr @.sc_cot, i64 15)
+  br i1 %is_cot, label %do_cot, label %badarg
+do_cot:
+  %cn = call ptr @atom_name(i64 %a0, ptr %alen_s)
+  %cl = load i64, ptr %alen_s, align 8
+  %c1 = call i1 @sys_streq(ptr %cn, i64 %cl, ptr @.sc_a128ctr, i64 11)
+  %c2 = call i1 @sys_streq(ptr %cn, i64 %cl, ptr @.sc_a256ctr, i64 11)
+  %c3 = call i1 @sys_streq(ptr %cn, i64 %cl, ptr @.sc_a128cbc, i64 11)
+  %c4 = call i1 @sys_streq(ptr %cn, i64 %cl, ptr @.sc_a256cbc, i64 11)
+  %cm0 = select i1 %c1, i32 1, i32 0
+  %cm1 = select i1 %c2, i32 2, i32 %cm0
+  %cm2 = select i1 %c3, i32 3, i32 %cm1
+  %cmode = select i1 %c4, i32 4, i32 %cm2
+  %cm_ok = icmp ne i32 %cmode, 0
+  br i1 %cm_ok, label %cot_go, label %badarg
+cot_go:
+  %ckbuf = alloca [32 x i8], align 8
+  %civbuf = alloca [16 x i8], align 8
+  store i64 0, ptr %pos_s, align 8
+  call void @sys_iolist_flatten(i64 %a1, ptr %ckbuf, ptr %pos_s, i64 32)
+  %cklen = load i64, ptr %pos_s, align 8
+  store i64 0, ptr %pos_s, align 8
+  call void @sys_iolist_flatten(i64 %a2, ptr %civbuf, ptr %pos_s, i64 16)
+  %civlen = load i64, ptr %pos_s, align 8
+  %need_k = select i1 %c1, i64 16, i64 32
+  %need_k2 = select i1 %c3, i64 16, i64 %need_k
+  %kbits = select i1 %c1, i32 128, i32 256
+  %kbits2 = select i1 %c3, i32 128, i32 %kbits
+  %kok = icmp eq i64 %cklen, %need_k2
+  %ivok = icmp eq i64 %civlen, 16
+  %kiv_ok = and i1 %kok, %ivok
+  br i1 %kiv_ok, label %cot_data, label %badarg
+cot_data:
+  %csz = call i64 @sys_iolist_size(i64 %a3)
+  %cpg0 = add i64 %csz, 4096
+  %cpgs = lshr i64 %cpg0, 12
+  %cinbuf = call ptr @hal_alloc_pages(i64 %cpgs, i64 0)
+  %coutbuf = call ptr @hal_alloc_pages(i64 %cpgs, i64 0)
+  store i64 0, ptr %pos_s, align 8
+  %hc = icmp sgt i64 %csz, 0
+  br i1 %hc, label %cot_flat, label %cot_exec
+cot_flat:
+  call void @sys_iolist_flatten(i64 %a3, ptr %cinbuf, ptr %pos_s, i64 %csz)
+  br label %cot_exec
+cot_exec:
+  %clen = load i64, ptr %pos_s, align 8
+  %is_ctr = or i1 %c1, %c2
+  br i1 %is_ctr, label %cot_ctr, label %cot_cbc
+cot_ctr:
+  call void @crypto_aes_ctr(ptr %ckbuf, i32 %kbits2, ptr %civbuf, ptr %cinbuf, ptr %coutbuf, i64 %clen)
+  br label %cot_ok
+cot_cbc:
+  %enc_flg = icmp eq i64 %a4, 75 ; true
+  %enc_i = select i1 %enc_flg, i32 1, i32 0
+  %cbc_rc = call i64 @crypto_aes_cbc(ptr %ckbuf, i32 %kbits2, ptr %civbuf, ptr %cinbuf, ptr %coutbuf, i64 %clen, i32 %enc_i)
+  %cbc_ok = icmp eq i64 %cbc_rc, 0
+  br i1 %cbc_ok, label %cot_ok, label %cot_err
+cot_ok:
+  %cres = call i64 @sys_make_bin(ptr %proc, ptr %coutbuf, i64 %clen)
+  call void @hal_free_pages(ptr %cinbuf, i64 %cpgs)
+  call void @hal_free_pages(ptr %coutbuf, i64 %cpgs)
+  ret i64 %cres
+cot_err:
+  call void @hal_free_pages(ptr %cinbuf, i64 %cpgs)
+  call void @hal_free_pages(ptr %coutbuf, i64 %cpgs)
+  br label %badarg
+
 badarg:
   %cp = getelementptr %struct.Process, ptr %proc, i32 0, i32 16
   %rp = getelementptr %struct.Process, ptr %proc, i32 0, i32 17
@@ -2002,4 +2227,913 @@ c2l_go:
   %lres = call i64 @sys_bytes_to_list(ptr %proc, ptr %lbuf, i64 %llen)
   call void @hal_free_pages(ptr %lbuf, i64 %lpgs)
   ret i64 %lres
+}
+
+; =============================================================================
+; Module: math (@math_dispatch) — Pure LLVM IR IEEE-754 f64 (Zero libm!)
+; =============================================================================
+@.sm_sin   = private unnamed_addr constant [3 x i8] c"sin"
+@.sm_cos   = private unnamed_addr constant [3 x i8] c"cos"
+@.sm_tan   = private unnamed_addr constant [3 x i8] c"tan"
+@.sm_sqrt  = private unnamed_addr constant [4 x i8] c"sqrt"
+@.sm_log   = private unnamed_addr constant [3 x i8] c"log"
+@.sm_log10 = private unnamed_addr constant [5 x i8] c"log10"
+@.sm_exp   = private unnamed_addr constant [3 x i8] c"exp"
+@.sm_pow   = private unnamed_addr constant [3 x i8] c"pow"
+@.sm_pi    = private unnamed_addr constant [2 x i8] c"pi"
+@.sm_atan2 = private unnamed_addr constant [5 x i8] c"atan2"
+
+define internal i1 @math_is_finite(double %x) {
+entry:
+  %bits = bitcast double %x to i64
+  %exp = and i64 %bits, 9218868437227405312 ; 0x7FF0000000000000
+  %inf = icmp eq i64 %exp, 9218868437227405312
+  %ok = xor i1 %inf, true
+  ret i1 %ok
+}
+
+define internal double @math_floor(double %x) {
+entry:
+  %ax = call double @llvm.fabs.f64(double %x)
+  %big = fcmp oge double %ax, 4.5035996273704960e+15
+  br i1 %big, label %ret_x, label %do_f
+ret_x:
+  ret double %x
+do_f:
+  %i = fptosi double %x to i64
+  %f = sitofp i64 %i to double
+  %lt = fcmp olt double %x, %f
+  %fm1 = fsub double %f, 1.0
+  %res = select i1 %lt, double %fm1, double %f
+  ret double %res
+}
+
+; Reduce x to [-pi, pi]
+define internal double @math_reduce_pi(double %x) {
+entry:
+  %inv2pi = fmul double %x, 0x3FC45F306DC9C883 ; 1 / (2*pi)
+  %k_f = call double @math_floor(double %inv2pi)
+  %k2pi = fmul double %k_f, 0x401921FB54442D18 ; k * 2*pi
+  %r0 = fsub double %x, %k2pi
+  %gt_pi = fcmp ogt double %r0, 0x400921FB54442D18 ; > pi
+  %r1 = fsub double %r0, 0x401921FB54442D18
+  %r = select i1 %gt_pi, double %r1, double %r0
+  ret double %r
+}
+
+define internal double @math_sin_core(double %x) {
+entry:
+  %r0 = call double @math_reduce_pi(double %x)
+  ; Fold into [-pi/2, pi/2] using sin(pi - r) = sin(r), sin(-pi - r) = sin(r)
+  %gt_hp = fcmp ogt double %r0, 0x3FF921FB54442D18 ; pi/2
+  %r_hi = fsub double 0x400921FB54442D18, %r0
+  %r1 = select i1 %gt_hp, double %r_hi, double %r0
+  %lt_nhp = fcmp olt double %r1, 0xBFF921FB54442D18 ; -pi/2
+  %r_lo = fsub double 0xC00921FB54442D18, %r1
+  %r = select i1 %lt_nhp, double %r_lo, double %r1
+  ; Taylor series: sum_{k=0..9} (-1)^k * r^(2k+1) / (2k+1)!
+  %r2 = fmul double %r, %r
+  %nr2 = fneg double %r2
+  br label %loop
+loop:
+  %k = phi i64 [ 1, %entry ], [ %k1, %body ]
+  %term = phi double [ %r, %entry ], [ %term_n, %body ]
+  %sum = phi double [ %r, %entry ], [ %sum_n, %body ]
+  %cmp = icmp sle i64 %k, 10
+  br i1 %cmp, label %body, label %done
+body:
+  %k2 = shl i64 %k, 1
+  %k2p1 = add i64 %k2, 1
+  %denom_i = mul i64 %k2, %k2p1
+  %denom = sitofp i64 %denom_i to double
+  %t0 = fmul double %term, %nr2
+  %term_n = fdiv double %t0, %denom
+  %sum_n = fadd double %sum, %term_n
+  %k1 = add i64 %k, 1
+  br label %loop
+done:
+  ret double %sum
+}
+
+define internal double @math_cos_core(double %x) {
+entry:
+  %xp = fadd double %x, 0x3FF921FB54442D18 ; x + pi/2
+  %c = call double @math_sin_core(double %xp)
+  ret double %c
+}
+
+define internal double @math_exp_core(double %x) {
+entry:
+  %too_hi = fcmp ogt double %x, 7.0978271289338397e+02
+  br i1 %too_hi, label %ret_inf, label %chk_lo
+ret_inf:
+  ret double 0x7FF0000000000000
+chk_lo:
+  %too_lo = fcmp olt double %x, -7.4500000000000000e+02
+  br i1 %too_lo, label %ret_zero, label %compute
+ret_zero:
+  ret double 0.0
+compute:
+  ; k = floor(x / ln(2) + 0.5)
+  %inv_ln2 = fmul double %x, 0x3FF71547652B82FE ; 1/ln(2)
+  %kd0 = fadd double %inv_ln2, 5.0000000000000000e-01
+  %kd = call double @math_floor(double %kd0)
+  %ki = fptosi double %kd to i64
+  %kln2 = fmul double %kd, 0x3FE62E42FEFA39EF ; ln(2)
+  %r = fsub double %x, %kln2
+  ; Taylor series for exp(r), |r| <= 0.35
+  br label %loop
+loop:
+  %i = phi i64 [ 1, %compute ], [ %i1, %body ]
+  %term = phi double [ 1.0, %compute ], [ %term_n, %body ]
+  %sum = phi double [ 1.0, %compute ], [ %sum_n, %body ]
+  %cmp = icmp sle i64 %i, 16
+  br i1 %cmp, label %body, label %scale
+body:
+  %ifp = sitofp i64 %i to double
+  %t0 = fmul double %term, %r
+  %term_n = fdiv double %t0, %ifp
+  %sum_n = fadd double %sum, %term_n
+  %i1 = add i64 %i, 1
+  br label %loop
+scale:
+  ; Multiply sum by 2^ki using IEEE-754 exponent
+  %k_lo = icmp slt i64 %ki, -1022
+  br i1 %k_lo, label %scale_sub, label %scale_norm
+scale_norm:
+  %ebias = add i64 %ki, 1023
+  %ebits = shl i64 %ebias, 52
+  %pow2 = bitcast i64 %ebits to double
+  %res = fmul double %sum, %pow2
+  ret double %res
+scale_sub:
+  ; Split exponent: 2^(-512) * 2^(ki + 512)
+  %s1 = fmul double %sum, 0x1FF0000000000000 ; 2^(-512)
+  %ki2 = add i64 %ki, 512
+  %ebias2 = add i64 %ki2, 1023
+  %ebits2 = shl i64 %ebias2, 52
+  %pow2_2 = bitcast i64 %ebits2 to double
+  %res2 = fmul double %s1, %pow2_2
+  ret double %res2
+}
+
+define internal double @math_log_core(double %x) {
+entry:
+  %bad = fcmp ole double %x, 0.0
+  br i1 %bad, label %ret_nan, label %compute
+ret_nan:
+  ret double 0x7FF8000000000000
+compute:
+  %bits = bitcast double %x to i64
+  %e_raw = lshr i64 %bits, 52
+  %e_mask = and i64 %e_raw, 2047
+  %e = sub i64 %e_mask, 1023
+  %mant_bits = and i64 %bits, 4503599627370495 ; 0x000FFFFFFFFFFFFF
+  %m_bits = or i64 %mant_bits, 4607182418800017408 ; 0x3FF0000000000000 -> [1, 2)
+  %m = bitcast i64 %m_bits to double
+  ; t = (m - 1) / (m + 1), |t| <= 1/3
+  %m_sub = fsub double %m, 1.0
+  %m_add = fadd double %m, 1.0
+  %t = fdiv double %m_sub, %m_add
+  %t2 = fmul double %t, %t
+  br label %loop
+loop:
+  %k = phi i64 [ 1, %compute ], [ %k2, %body ]
+  %tk = phi double [ %t, %compute ], [ %tk_n, %body ]
+  %sum = phi double [ 0.0, %compute ], [ %sum_n, %body ]
+  %cmp = icmp sle i64 %k, 27
+  br i1 %cmp, label %body, label %done
+body:
+  %kfp = sitofp i64 %k to double
+  %term = fdiv double %tk, %kfp
+  %sum_n = fadd double %sum, %term
+  %tk_n = fmul double %tk, %t2
+  %k2 = add i64 %k, 2
+  br label %loop
+done:
+  %lnm = fmul double %sum, 2.0
+  %efp = sitofp i64 %e to double
+  %eln2 = fmul double %efp, 0x3FE62E42FEFA39EF
+  %res = fadd double %eln2, %lnm
+  ret double %res
+}
+
+define internal double @math_atan_pos(double %t) {
+entry:
+  ; t >= 0; if t > 1, atan(t) = pi/2 - atan(1/t)
+  %gt1 = fcmp ogt double %t, 1.0
+  br i1 %gt1, label %inv, label %chk_mid
+inv:
+  %it = fdiv double 1.0, %t
+  %ai = call double @math_atan_pos(double %it)
+  %ri = fsub double 0x3FF921FB54442D18, %ai
+  ret double %ri
+chk_mid:
+  ; if t > tan(pi/8) (~0.41421356), atan(t) = pi/4 + atan((t-1)/(t+1))
+  %gt_mid = fcmp ogt double %t, 4.1421356237309505e-01
+  br i1 %gt_mid, label %mid, label %series
+mid:
+  %num = fsub double %t, 1.0
+  %den = fadd double %t, 1.0
+  %u = fdiv double %num, %den
+  %au = call double @math_atan_small(double %u)
+  %rm = fadd double 0x3FE921FB54442D18, %au ; pi/4 + atan(u)
+  ret double %rm
+series:
+  %as = call double @math_atan_small(double %t)
+  ret double %as
+}
+
+define internal double @math_atan_small(double %u) {
+entry:
+  %u2 = fmul double %u, %u
+  %nu2 = fneg double %u2
+  br label %loop
+loop:
+  %k = phi i64 [ 1, %entry ], [ %k2, %body ]
+  %uk = phi double [ %u, %entry ], [ %uk_n, %body ]
+  %sum = phi double [ 0.0, %entry ], [ %sum_n, %body ]
+  %cmp = icmp sle i64 %k, 25
+  br i1 %cmp, label %body, label %done
+body:
+  %kfp = sitofp i64 %k to double
+  %term = fdiv double %uk, %kfp
+  %sum_n = fadd double %sum, %term
+  %uk_n = fmul double %uk, %nu2
+  %k2 = add i64 %k, 2
+  br label %loop
+done:
+  ret double %sum
+}
+
+define i64 @math_dispatch(ptr %proc, i64 %fun_atom, i64 %arity) {
+entry:
+  %x0p = getelementptr %struct.Process, ptr %proc, i32 0, i32 30, i64 0
+  %x1p = getelementptr %struct.Process, ptr %proc, i32 0, i32 30, i64 1
+  %a0 = load i64, ptr %x0p, align 8
+  %a1 = load i64, ptr %x1p, align 8
+  %flen_s = alloca i64, align 8
+  %fname = call ptr @atom_name(i64 %fun_atom, ptr %flen_s)
+  %flen = load i64, ptr %flen_s, align 8
+
+  %is_pi = call i1 @sys_streq(ptr %fname, i64 %flen, ptr @.sm_pi, i64 2)
+  br i1 %is_pi, label %do_pi, label %chk_num1
+do_pi:
+  %pi_t = call i64 @term_make_float(ptr %proc, double 0x400921FB54442D18)
+  ret i64 %pi_t
+
+chk_num1:
+  %n0 = call i64 @term_is_number(i64 %a0)
+  %n0_ok = icmp ne i64 %n0, 0
+  br i1 %n0_ok, label %load_d0, label %m_badarg
+load_d0:
+  %d0 = call double @term_to_double(i64 %a0)
+
+  %is_sin = call i1 @sys_streq(ptr %fname, i64 %flen, ptr @.sm_sin, i64 3)
+  br i1 %is_sin, label %do_sin, label %c_cos
+do_sin:
+  %rsin = call double @math_sin_core(double %d0)
+  br label %ret_dbl
+
+c_cos:
+  %is_cos = call i1 @sys_streq(ptr %fname, i64 %flen, ptr @.sm_cos, i64 3)
+  br i1 %is_cos, label %do_cos, label %c_tan
+do_cos:
+  %rcos = call double @math_cos_core(double %d0)
+  br label %ret_dbl
+
+c_tan:
+  %is_tan = call i1 @sys_streq(ptr %fname, i64 %flen, ptr @.sm_tan, i64 3)
+  br i1 %is_tan, label %do_tan, label %c_sqrt
+do_tan:
+  %ts = call double @math_sin_core(double %d0)
+  %tc = call double @math_cos_core(double %d0)
+  %rtan = fdiv double %ts, %tc
+  br label %ret_dbl
+
+c_sqrt:
+  %is_sqrt = call i1 @sys_streq(ptr %fname, i64 %flen, ptr @.sm_sqrt, i64 4)
+  br i1 %is_sqrt, label %do_sqrt, label %c_log
+do_sqrt:
+  %sq_neg = fcmp olt double %d0, 0.0
+  br i1 %sq_neg, label %m_badarith, label %do_sqrt_ok
+do_sqrt_ok:
+  %rsqrt = call double @llvm.sqrt.f64(double %d0)
+  br label %ret_dbl
+
+c_log:
+  %is_log = call i1 @sys_streq(ptr %fname, i64 %flen, ptr @.sm_log, i64 3)
+  br i1 %is_log, label %do_log, label %c_log10
+do_log:
+  %rlog = call double @math_log_core(double %d0)
+  br label %ret_dbl
+
+c_log10:
+  %is_l10 = call i1 @sys_streq(ptr %fname, i64 %flen, ptr @.sm_log10, i64 5)
+  br i1 %is_l10, label %do_log10, label %c_exp
+do_log10:
+  %rl10_0 = call double @math_log_core(double %d0)
+  %rl10 = fdiv double %rl10_0, 0x40026BB1BBB55516 ; ln(10)
+  br label %ret_dbl
+
+c_exp:
+  %is_exp = call i1 @sys_streq(ptr %fname, i64 %flen, ptr @.sm_exp, i64 3)
+  br i1 %is_exp, label %do_exp, label %c_two
+do_exp:
+  %rexp = call double @math_exp_core(double %d0)
+  br label %ret_dbl
+
+c_two:
+  %n1 = call i64 @term_is_number(i64 %a1)
+  %n1_ok = icmp ne i64 %n1, 0
+  br i1 %n1_ok, label %load_d1, label %m_badarg
+load_d1:
+  %d1 = call double @term_to_double(i64 %a1)
+  %is_pow = call i1 @sys_streq(ptr %fname, i64 %flen, ptr @.sm_pow, i64 3)
+  br i1 %is_pow, label %do_pow, label %c_atan2
+do_pow:
+  %y_z = fcmp oeq double %d1, 0.0
+  br i1 %y_z, label %pow_one, label %pow_chk_x
+pow_one:
+  br label %ret_dbl
+pow_chk_x:
+  %x_z = fcmp oeq double %d0, 0.0
+  br i1 %x_z, label %pow_x0, label %pow_chk_neg
+pow_x0:
+  %y_pos = fcmp ogt double %d1, 0.0
+  br i1 %y_pos, label %pow_zero, label %m_badarith
+pow_zero:
+  br label %ret_dbl
+pow_chk_neg:
+  %x_neg = fcmp olt double %d0, 0.0
+  br i1 %x_neg, label %pow_neg, label %pow_pos
+pow_pos:
+  %lx = call double @math_log_core(double %d0)
+  %ylx = fmul double %d1, %lx
+  %rpow = call double @math_exp_core(double %ylx)
+  br label %ret_dbl
+pow_neg:
+  ; Only valid if y is an exact integer
+  %yf = call double @math_floor(double %d1)
+  %y_int = fcmp oeq double %d1, %yf
+  br i1 %y_int, label %pow_neg_int, label %m_badarith
+pow_neg_int:
+  %nx = fneg double %d0
+  %lnx = call double @math_log_core(double %nx)
+  %ylnx = fmul double %d1, %lnx
+  %rp0 = call double @math_exp_core(double %ylnx)
+  %yi = fptosi double %d1 to i64
+  %yodd = and i64 %yi, 1
+  %is_odd = icmp ne i64 %yodd, 0
+  %nrp0 = fneg double %rp0
+  %rpn = select i1 %is_odd, double %nrp0, double %rp0
+  br label %ret_dbl
+
+c_atan2:
+  %is_at2 = call i1 @sys_streq(ptr %fname, i64 %flen, ptr @.sm_atan2, i64 5)
+  br i1 %is_at2, label %do_atan2, label %m_badarg
+do_atan2:
+  ; d0 = y, d1 = x
+  %ax = call double @llvm.fabs.f64(double %d1)
+  %ay = call double @llvm.fabs.f64(double %d0)
+  %x_eq0 = fcmp oeq double %d1, 0.0
+  br i1 %x_eq0, label %at2_x0, label %at2_gen
+at2_x0:
+  %y_gt0 = fcmp ogt double %d0, 0.0
+  %y_lt0 = fcmp olt double %d0, 0.0
+  %at2_v0 = select i1 %y_lt0, double 0xBFF921FB54442D18, double 0.0
+  %at2_v1 = select i1 %y_gt0, double 0x3FF921FB54442D18, double %at2_v0
+  br label %ret_dbl
+at2_gen:
+  %ratio = fdiv double %ay, %ax
+  %a_abs = call double @math_atan_pos(double %ratio)
+  %x_lt0 = fcmp olt double %d1, 0.0
+  %pi_m_a = fsub double 0x400921FB54442D18, %a_abs
+  %ang0 = select i1 %x_lt0, double %pi_m_a, double %a_abs
+  %y_neg = fcmp olt double %d0, 0.0
+  %n_ang0 = fneg double %ang0
+  %rat2 = select i1 %y_neg, double %n_ang0, double %ang0
+  br label %ret_dbl
+
+ret_dbl:
+  %out = phi double [ %rsin, %do_sin ], [ %rcos, %do_cos ], [ %rtan, %do_tan ], [ %rsqrt, %do_sqrt_ok ], [ %rlog, %do_log ], [ %rl10, %do_log10 ], [ %rexp, %do_exp ], [ 1.0, %pow_one ], [ 0.0, %pow_zero ], [ %rpow, %pow_pos ], [ %rpn, %pow_neg_int ], [ %at2_v1, %at2_x0 ], [ %rat2, %at2_gen ]
+  %fin = call i1 @math_is_finite(double %out)
+  br i1 %fin, label %ret_ok_f, label %m_badarith
+ret_ok_f:
+  %ft = call i64 @term_make_float(ptr %proc, double %out)
+  ret i64 %ft
+
+m_badarith:
+  %acp = getelementptr %struct.Process, ptr %proc, i32 0, i32 16
+  %arp = getelementptr %struct.Process, ptr %proc, i32 0, i32 17
+  store i64 203, ptr %acp, align 8
+  store i64 395, ptr %arp, align 8 ; badarith
+  ret i64 0
+m_badarg:
+  %bcp = getelementptr %struct.Process, ptr %proc, i32 0, i32 16
+  %brp = getelementptr %struct.Process, ptr %proc, i32 0, i32 17
+  store i64 203, ptr %bcp, align 8
+  store i64 331, ptr %brp, align 8 ; badarg
+  ret i64 0
+}
+
+; =============================================================================
+; Module: application (@application_dispatch)
+; =============================================================================
+@.sa_start   = private unnamed_addr constant [5 x i8]  c"start"
+@.sa_stop    = private unnamed_addr constant [4 x i8]  c"stop"
+@.sa_eas     = private unnamed_addr constant [18 x i8] c"ensure_all_started"
+@.sa_genv    = private unnamed_addr constant [7 x i8]  c"get_env"
+@.sa_senv    = private unnamed_addr constant [7 x i8]  c"set_env"
+@.sa_loaded  = private unnamed_addr constant [19 x i8] c"loaded_applications"
+@.sa_vsn     = private unnamed_addr constant [5 x i8]  c"1.0.0"
+
+@g_app_lock    = internal global i64 0, align 8
+@g_app_cnt     = internal global i64 0, align 8
+@g_app_started = internal global [32 x i64] zeroinitializer, align 8
+@g_app_env_cnt = internal global i64 0, align 8
+@g_app_env_app = internal global [256 x i64] zeroinitializer, align 8
+@g_app_env_key = internal global [256 x i64] zeroinitializer, align 8
+@g_app_env_val = internal global [256 x i64] zeroinitializer, align 8
+
+define i64 @application_dispatch(ptr %proc, i64 %fun_atom, i64 %arity) {
+entry:
+  %x0p = getelementptr %struct.Process, ptr %proc, i32 0, i32 30, i64 0
+  %x1p = getelementptr %struct.Process, ptr %proc, i32 0, i32 30, i64 1
+  %x2p = getelementptr %struct.Process, ptr %proc, i32 0, i32 30, i64 2
+  %a0 = load i64, ptr %x0p, align 8
+  %a1 = load i64, ptr %x1p, align 8
+  %a2 = load i64, ptr %x2p, align 8
+  %flen_s = alloca i64, align 8
+  %fname = call ptr @atom_name(i64 %fun_atom, ptr %flen_s)
+  %flen = load i64, ptr %flen_s, align 8
+
+  %is_start = call i1 @sys_streq(ptr %fname, i64 %flen, ptr @.sa_start, i64 5)
+  br i1 %is_start, label %do_start, label %c_stop
+
+do_start:
+  br label %st_lk
+st_lk:
+  %st_old = atomicrmw xchg ptr @g_app_lock, i64 1 acquire, align 8
+  %st_got = icmp eq i64 %st_old, 0
+  br i1 %st_got, label %st_scan, label %st_lk
+st_scan:
+  %st_n = load i64, ptr @g_app_cnt, align 8
+  br label %st_loop
+st_loop:
+  %sti = phi i64 [ 0, %st_scan ], [ %sti1, %st_next ]
+  %stc = icmp slt i64 %sti, %st_n
+  br i1 %stc, label %st_chk, label %st_add
+st_chk:
+  %stp = getelementptr [32 x i64], ptr @g_app_started, i64 0, i64 %sti
+  %stv = load i64, ptr %stp, align 8
+  %steq = icmp eq i64 %stv, %a0
+  br i1 %steq, label %st_unlock, label %st_next
+st_next:
+  %sti1 = add i64 %sti, 1
+  br label %st_loop
+st_add:
+  %st_room = icmp slt i64 %st_n, 32
+  br i1 %st_room, label %st_ins, label %st_unlock
+st_ins:
+  %st_dp = getelementptr [32 x i64], ptr @g_app_started, i64 0, i64 %st_n
+  store i64 %a0, ptr %st_dp, align 8
+  %st_n1 = add i64 %st_n, 1
+  store i64 %st_n1, ptr @g_app_cnt, align 8
+  br label %st_unlock
+st_unlock:
+  store atomic i64 0, ptr @g_app_lock release, align 8
+  ret i64 139 ; ok
+
+c_stop:
+  %is_stop = call i1 @sys_streq(ptr %fname, i64 %flen, ptr @.sa_stop, i64 4)
+  br i1 %is_stop, label %do_stop, label %c_eas
+do_stop:
+  br label %sp_lk
+sp_lk:
+  %sp_old = atomicrmw xchg ptr @g_app_lock, i64 1 acquire, align 8
+  %sp_got = icmp eq i64 %sp_old, 0
+  br i1 %sp_got, label %sp_scan, label %sp_lk
+sp_scan:
+  %sp_n = load i64, ptr @g_app_cnt, align 8
+  br label %sp_loop
+sp_loop:
+  %spi = phi i64 [ 0, %sp_scan ], [ %spi1, %sp_next ]
+  %spc = icmp slt i64 %spi, %sp_n
+  br i1 %spc, label %sp_chk, label %sp_unlock
+sp_chk:
+  %spp = getelementptr [32 x i64], ptr @g_app_started, i64 0, i64 %spi
+  %spv = load i64, ptr %spp, align 8
+  %speq = icmp eq i64 %spv, %a0
+  br i1 %speq, label %sp_rm, label %sp_next
+sp_rm:
+  %sp_last = sub i64 %sp_n, 1
+  %sp_lp = getelementptr [32 x i64], ptr @g_app_started, i64 0, i64 %sp_last
+  %sp_lv = load i64, ptr %sp_lp, align 8
+  store i64 %sp_lv, ptr %spp, align 8
+  store i64 %sp_last, ptr @g_app_cnt, align 8
+  br label %sp_unlock
+sp_next:
+  %spi1 = add i64 %spi, 1
+  br label %sp_loop
+sp_unlock:
+  store atomic i64 0, ptr @g_app_lock release, align 8
+  ret i64 139 ; ok
+
+c_eas:
+  %is_eas = call i1 @sys_streq(ptr %fname, i64 %flen, ptr @.sa_eas, i64 18)
+  br i1 %is_eas, label %do_eas, label %c_senv
+do_eas:
+  ; Add if missing and return {ok, [App]}
+  br label %ea_lk
+ea_lk:
+  %ea_old = atomicrmw xchg ptr @g_app_lock, i64 1 acquire, align 8
+  %ea_got = icmp eq i64 %ea_old, 0
+  br i1 %ea_got, label %ea_scan, label %ea_lk
+ea_scan:
+  %ea_n = load i64, ptr @g_app_cnt, align 8
+  br label %ea_loop
+ea_loop:
+  %eai = phi i64 [ 0, %ea_scan ], [ %eai1, %ea_next ]
+  %eac = icmp slt i64 %eai, %ea_n
+  br i1 %eac, label %ea_chk, label %ea_add
+ea_chk:
+  %eap = getelementptr [32 x i64], ptr @g_app_started, i64 0, i64 %eai
+  %eav = load i64, ptr %eap, align 8
+  %eaeq = icmp eq i64 %eav, %a0
+  br i1 %eaeq, label %ea_unlock_empty, label %ea_next
+ea_next:
+  %eai1 = add i64 %eai, 1
+  br label %ea_loop
+ea_add:
+  %ea_room = icmp slt i64 %ea_n, 32
+  br i1 %ea_room, label %ea_ins, label %ea_unlock_one
+ea_ins:
+  %ea_dp = getelementptr [32 x i64], ptr @g_app_started, i64 0, i64 %ea_n
+  store i64 %a0, ptr %ea_dp, align 8
+  %ea_n1 = add i64 %ea_n, 1
+  store i64 %ea_n1, ptr @g_app_cnt, align 8
+  br label %ea_unlock_one
+ea_unlock_empty:
+  store atomic i64 0, ptr @g_app_lock release, align 8
+  %ea_t0 = call i64 @sys_tuple2(ptr %proc, i64 139, i64 59)
+  ret i64 %ea_t0
+ea_unlock_one:
+  store atomic i64 0, ptr @g_app_lock release, align 8
+  %ea_c = call ptr @heap_alloc(ptr %proc, i64 5)
+  store i64 %a0, ptr %ea_c, align 8
+  %ea_tl = getelementptr i64, ptr %ea_c, i64 1
+  store i64 59, ptr %ea_tl, align 8
+  %ea_ci = ptrtoint ptr %ea_c to i64
+  %ea_lst = or i64 %ea_ci, 1
+  %ea_tup = getelementptr i64, ptr %ea_c, i64 2
+  store i64 128, ptr %ea_tup, align 8
+  %ea_p1 = getelementptr i64, ptr %ea_tup, i64 1
+  %ea_p2 = getelementptr i64, ptr %ea_tup, i64 2
+  store i64 139, ptr %ea_p1, align 8
+  store i64 %ea_lst, ptr %ea_p2, align 8
+  %ea_ti = ptrtoint ptr %ea_tup to i64
+  %ea_tt = or i64 %ea_ti, 2
+  ret i64 %ea_tt
+
+c_senv:
+  %is_senv = call i1 @sys_streq(ptr %fname, i64 %flen, ptr @.sa_senv, i64 7)
+  br i1 %is_senv, label %do_senv, label %c_genv
+do_senv:
+  br label %se_lk
+se_lk:
+  %se_old = atomicrmw xchg ptr @g_app_lock, i64 1 acquire, align 8
+  %se_got = icmp eq i64 %se_old, 0
+  br i1 %se_got, label %se_scan, label %se_lk
+se_scan:
+  %se_n = load i64, ptr @g_app_env_cnt, align 8
+  br label %se_loop
+se_loop:
+  %sei = phi i64 [ 0, %se_scan ], [ %sei1, %se_next ]
+  %sec = icmp slt i64 %sei, %se_n
+  br i1 %sec, label %se_chk, label %se_add
+se_chk:
+  %se_ap = getelementptr [256 x i64], ptr @g_app_env_app, i64 0, i64 %sei
+  %se_kp = getelementptr [256 x i64], ptr @g_app_env_key, i64 0, i64 %sei
+  %se_av = load i64, ptr %se_ap, align 8
+  %se_kv = load i64, ptr %se_kp, align 8
+  %se_aok = icmp eq i64 %se_av, %a0
+  %se_keq = call i64 @term_eq_exact(i64 %se_kv, i64 %a1)
+  %se_kok = icmp ne i64 %se_keq, 0
+  %se_hit = and i1 %se_aok, %se_kok
+  br i1 %se_hit, label %se_upd, label %se_next
+se_upd:
+  %se_vp = getelementptr [256 x i64], ptr @g_app_env_val, i64 0, i64 %sei
+  store i64 %a2, ptr %se_vp, align 8
+  br label %se_unlock
+se_next:
+  %sei1 = add i64 %sei, 1
+  br label %se_loop
+se_add:
+  %se_room = icmp slt i64 %se_n, 256
+  br i1 %se_room, label %se_ins, label %se_unlock
+se_ins:
+  %se_da = getelementptr [256 x i64], ptr @g_app_env_app, i64 0, i64 %se_n
+  %se_dk = getelementptr [256 x i64], ptr @g_app_env_key, i64 0, i64 %se_n
+  %se_dv = getelementptr [256 x i64], ptr @g_app_env_val, i64 0, i64 %se_n
+  store i64 %a0, ptr %se_da, align 8
+  store i64 %a1, ptr %se_dk, align 8
+  store i64 %a2, ptr %se_dv, align 8
+  %se_n1 = add i64 %se_n, 1
+  store i64 %se_n1, ptr @g_app_env_cnt, align 8
+  br label %se_unlock
+se_unlock:
+  store atomic i64 0, ptr @g_app_lock release, align 8
+  ret i64 139 ; ok
+
+c_genv:
+  %is_genv = call i1 @sys_streq(ptr %fname, i64 %flen, ptr @.sa_genv, i64 7)
+  br i1 %is_genv, label %do_genv, label %c_loaded
+do_genv:
+  br label %ge_lk
+ge_lk:
+  %ge_old = atomicrmw xchg ptr @g_app_lock, i64 1 acquire, align 8
+  %ge_got = icmp eq i64 %ge_old, 0
+  br i1 %ge_got, label %ge_scan, label %ge_lk
+ge_scan:
+  %ge_n = load i64, ptr @g_app_env_cnt, align 8
+  br label %ge_loop
+ge_loop:
+  %gei = phi i64 [ 0, %ge_scan ], [ %gei1, %ge_next ]
+  %gec = icmp slt i64 %gei, %ge_n
+  br i1 %gec, label %ge_chk, label %ge_miss
+ge_chk:
+  %ge_ap = getelementptr [256 x i64], ptr @g_app_env_app, i64 0, i64 %gei
+  %ge_kp = getelementptr [256 x i64], ptr @g_app_env_key, i64 0, i64 %gei
+  %ge_av = load i64, ptr %ge_ap, align 8
+  %ge_kv = load i64, ptr %ge_kp, align 8
+  %ge_aok = icmp eq i64 %ge_av, %a0
+  %ge_keq = call i64 @term_eq_exact(i64 %ge_kv, i64 %a1)
+  %ge_kok = icmp ne i64 %ge_keq, 0
+  %ge_hit = and i1 %ge_aok, %ge_kok
+  br i1 %ge_hit, label %ge_found, label %ge_next
+ge_found:
+  %ge_vp = getelementptr [256 x i64], ptr @g_app_env_val, i64 0, i64 %gei
+  %ge_val = load i64, ptr %ge_vp, align 8
+  store atomic i64 0, ptr @g_app_lock release, align 8
+  %ge_is3 = icmp eq i64 %arity, 3
+  br i1 %ge_is3, label %ge_ret_val, label %ge_ret_ok
+ge_ret_val:
+  ret i64 %ge_val
+ge_ret_ok:
+  %ge_tup = call i64 @sys_tuple2(ptr %proc, i64 139, i64 %ge_val)
+  ret i64 %ge_tup
+ge_next:
+  %gei1 = add i64 %gei, 1
+  br label %ge_loop
+ge_miss:
+  store atomic i64 0, ptr @g_app_lock release, align 8
+  %ge_m3 = icmp eq i64 %arity, 3
+  %ge_mret = select i1 %ge_m3, i64 %a2, i64 267 ; Default or undefined
+  ret i64 %ge_mret
+
+c_loaded:
+  %is_ld = call i1 @sys_streq(ptr %fname, i64 %flen, ptr @.sa_loaded, i64 19)
+  br i1 %is_ld, label %do_loaded, label %app_ok
+do_loaded:
+  %ld_n = load i64, ptr @g_app_cnt, align 8
+  %vsn_str = call i64 @sys_bytes_to_list(ptr %proc, ptr @.sa_vsn, i64 5)
+  br label %ld_loop
+ld_loop:
+  %ldi = phi i64 [ %ld_n, %do_loaded ], [ %ldi1, %ld_body ]
+  %ld_acc = phi i64 [ 59, %do_loaded ], [ %ld_cons, %ld_body ]
+  %ld_more = icmp sgt i64 %ldi, 0
+  br i1 %ld_more, label %ld_body, label %ld_done
+ld_body:
+  %ldi1 = sub i64 %ldi, 1
+  %ld_ap = getelementptr [32 x i64], ptr @g_app_started, i64 0, i64 %ldi1
+  %ld_app = load i64, ptr %ld_ap, align 8
+  ; Allocate 3-tuple {App, "", "1.0.0"} (4 words) + cons cell (2 words) = 6 words
+  %ld_mem = call ptr @heap_alloc(ptr %proc, i64 6)
+  store i64 192, ptr %ld_mem, align 8 ; 3-tuple (3<<6)|0
+  %ld_t1 = getelementptr i64, ptr %ld_mem, i64 1
+  %ld_t2 = getelementptr i64, ptr %ld_mem, i64 2
+  %ld_t3 = getelementptr i64, ptr %ld_mem, i64 3
+  store i64 %ld_app, ptr %ld_t1, align 8
+  store i64 59, ptr %ld_t2, align 8
+  store i64 %vsn_str, ptr %ld_t3, align 8
+  %ld_ti = ptrtoint ptr %ld_mem to i64
+  %ld_tup = or i64 %ld_ti, 2
+  %ld_c = getelementptr i64, ptr %ld_mem, i64 4
+  store i64 %ld_tup, ptr %ld_c, align 8
+  %ld_ctl = getelementptr i64, ptr %ld_mem, i64 5
+  store i64 %ld_acc, ptr %ld_ctl, align 8
+  %ld_ci = ptrtoint ptr %ld_c to i64
+  %ld_cons = or i64 %ld_ci, 1
+  br label %ld_loop
+ld_done:
+  ret i64 %ld_acc
+
+app_ok:
+  ret i64 139 ; ok
+}
+
+; =============================================================================
+; Process Tracing: erlang:trace/3, erlang:trace_pattern/3, @trace_emit_*
+; =============================================================================
+@g_trace_target = internal global i64 0, align 8  ; PID or 1 (all)
+@g_trace_tracer = internal global i64 0, align 8  ; Tracer PID
+@g_trace_flags  = internal global i64 0, align 8  ; bit0=send, bit1=receive, bit2=call
+
+@.st_trace   = private unnamed_addr constant [5 x i8] c"trace"
+@.st_send    = private unnamed_addr constant [4 x i8] c"send"
+@.st_recv    = private unnamed_addr constant [7 x i8] c"receive"
+@.st_call    = private unnamed_addr constant [4 x i8] c"call"
+@.st_all     = private unnamed_addr constant [3 x i8] c"all"
+
+define i64 @sys_trace(ptr %proc, i64 %pid_spec, i64 %how, i64 %flags_list) {
+entry:
+  %self_p = getelementptr %struct.Process, ptr %proc, i32 0, i32 0
+  %self_pid = load i64, ptr %self_p, align 8
+  ; Parse FlagList -> bitmask
+  %flen_s = alloca i64, align 8
+  br label %floop
+floop:
+  %c = phi i64 [ %flags_list, %entry ], [ %tl, %fnext ]
+  %mask = phi i64 [ 0, %entry ], [ %mask_n, %fnext ]
+  %pt = and i64 %c, 3
+  %isl = icmp eq i64 %pt, 1
+  br i1 %isl, label %fstep, label %fdone
+fstep:
+  %ca = and i64 %c, -4
+  %cp = inttoptr i64 %ca to ptr
+  %hd = load i64, ptr %cp, align 8
+  %tlp = getelementptr i64, ptr %cp, i64 1
+  %tl = load i64, ptr %tlp, align 8
+  %hm = and i64 %hd, 63
+  %isa = icmp eq i64 %hm, 11
+  br i1 %isa, label %fatom, label %fnext
+fatom:
+  %an = call ptr @atom_name(i64 %hd, ptr %flen_s)
+  %al = load i64, ptr %flen_s, align 8
+  %is_s = call i1 @sys_streq(ptr %an, i64 %al, ptr @.st_send, i64 4)
+  %is_r = call i1 @sys_streq(ptr %an, i64 %al, ptr @.st_recv, i64 7)
+  %is_c = call i1 @sys_streq(ptr %an, i64 %al, ptr @.st_call, i64 4)
+  %is_a = call i1 @sys_streq(ptr %an, i64 %al, ptr @.st_all, i64 3)
+  %b0 = select i1 %is_s, i64 1, i64 0
+  %b1 = select i1 %is_r, i64 2, i64 0
+  %b2 = select i1 %is_c, i64 4, i64 0
+  %b3 = select i1 %is_a, i64 7, i64 0
+  %b01 = or i64 %b0, %b1
+  %b23 = or i64 %b2, %b3
+  %ball = or i64 %b01, %b23
+  %mask_a = or i64 %mask, %ball
+  br label %fnext
+fnext:
+  %mask_n = phi i64 [ %mask, %fstep ], [ %mask_a, %fatom ]
+  br label %floop
+fdone:
+  %is_on = icmp eq i64 %how, 75 ; true
+  br i1 %is_on, label %enable, label %disable
+enable:
+  ; Check if PidSpec is atom 'all' -> store 1, else store PidSpec
+  %pm = and i64 %pid_spec, 63
+  %pisa = icmp eq i64 %pm, 11
+  %tgt = select i1 %pisa, i64 1, i64 %pid_spec
+  store atomic i64 %tgt, ptr @g_trace_target release, align 8
+  store atomic i64 %self_pid, ptr @g_trace_tracer release, align 8
+  %cur_f = load atomic i64, ptr @g_trace_flags acquire, align 8
+  %new_f = or i64 %cur_f, %mask
+  store atomic i64 %new_f, ptr @g_trace_flags release, align 8
+  ret i64 31 ; small int 1
+disable:
+  %cur_fd = load atomic i64, ptr @g_trace_flags acquire, align 8
+  %nmask = xor i64 %mask, -1
+  %new_fd = and i64 %cur_fd, %nmask
+  store atomic i64 %new_fd, ptr @g_trace_flags release, align 8
+  ret i64 31 ; small int 1
+}
+
+define void @trace_emit_send(i64 %from_pid, i64 %to_pid, i64 %msg) {
+entry:
+  %fl = load atomic i64, ptr @g_trace_flags monotonic, align 8
+  %on = and i64 %fl, 1
+  %is_on = icmp ne i64 %on, 0
+  br i1 %is_on, label %chk_tgt, label %done
+chk_tgt:
+  %tracer = load atomic i64, ptr @g_trace_tracer monotonic, align 8
+  %not_self = icmp ne i64 %from_pid, %tracer
+  %tgt = load atomic i64, ptr @g_trace_target monotonic, align 8
+  %m_all = icmp eq i64 %tgt, 1
+  %m_pid = icmp eq i64 %tgt, %from_pid
+  %m_ok = or i1 %m_all, %m_pid
+  %go = and i1 %not_self, %m_ok
+  br i1 %go, label %emit, label %done
+emit:
+  ; Stack-allocate 5-tuple {trace, FromPid, send, Msg, ToPid} (proc_send deep-copies!)
+  %buf = alloca [6 x i64], align 8
+  %ta = call i64 @atom_intern(ptr @.st_trace, i64 5)
+  %sa = call i64 @atom_intern(ptr @.st_send, i64 4)
+  %w0 = getelementptr [6 x i64], ptr %buf, i64 0, i64 0
+  %w1 = getelementptr [6 x i64], ptr %buf, i64 0, i64 1
+  %w2 = getelementptr [6 x i64], ptr %buf, i64 0, i64 2
+  %w3 = getelementptr [6 x i64], ptr %buf, i64 0, i64 3
+  %w4 = getelementptr [6 x i64], ptr %buf, i64 0, i64 4
+  %w5 = getelementptr [6 x i64], ptr %buf, i64 0, i64 5
+  store i64 320, ptr %w0, align 8 ; 5-tuple
+  store i64 %ta, ptr %w1, align 8
+  store i64 %from_pid, ptr %w2, align 8
+  store i64 %sa, ptr %w3, align 8
+  store i64 %msg, ptr %w4, align 8
+  store i64 %to_pid, ptr %w5, align 8
+  %bi = ptrtoint ptr %buf to i64
+  %tup = or i64 %bi, 2
+  %s = call i64 @proc_send(i64 %tracer, i64 %tup)
+  br label %done
+done:
+  ret void
+}
+
+define void @trace_emit_recv(i64 %pid, i64 %msg) {
+entry:
+  %fl = load atomic i64, ptr @g_trace_flags monotonic, align 8
+  %on = and i64 %fl, 2
+  %is_on = icmp ne i64 %on, 0
+  br i1 %is_on, label %chk_tgt, label %done
+chk_tgt:
+  %tracer = load atomic i64, ptr @g_trace_tracer monotonic, align 8
+  %not_self = icmp ne i64 %pid, %tracer
+  %tgt = load atomic i64, ptr @g_trace_target monotonic, align 8
+  %m_all = icmp eq i64 %tgt, 1
+  %m_pid = icmp eq i64 %tgt, %pid
+  %m_ok = or i1 %m_all, %m_pid
+  %go = and i1 %not_self, %m_ok
+  br i1 %go, label %emit, label %done
+emit:
+  ; 4-tuple {trace, Pid, 'receive', Msg}
+  %buf = alloca [5 x i64], align 8
+  %ta = call i64 @atom_intern(ptr @.st_trace, i64 5)
+  %ra = call i64 @atom_intern(ptr @.st_recv, i64 7)
+  %w0 = getelementptr [5 x i64], ptr %buf, i64 0, i64 0
+  %w1 = getelementptr [5 x i64], ptr %buf, i64 0, i64 1
+  %w2 = getelementptr [5 x i64], ptr %buf, i64 0, i64 2
+  %w3 = getelementptr [5 x i64], ptr %buf, i64 0, i64 3
+  %w4 = getelementptr [5 x i64], ptr %buf, i64 0, i64 4
+  store i64 256, ptr %w0, align 8 ; 4-tuple
+  store i64 %ta, ptr %w1, align 8
+  store i64 %pid, ptr %w2, align 8
+  store i64 %ra, ptr %w3, align 8
+  store i64 %msg, ptr %w4, align 8
+  %bi = ptrtoint ptr %buf to i64
+  %tup = or i64 %bi, 2
+  %s = call i64 @proc_send(i64 %tracer, i64 %tup)
+  br label %done
+done:
+  ret void
+}
+
+define void @trace_emit_call(i64 %pid, i64 %mod, i64 %fun, i64 %arity) {
+entry:
+  %fl = load atomic i64, ptr @g_trace_flags monotonic, align 8
+  %on = and i64 %fl, 4
+  %is_on = icmp ne i64 %on, 0
+  br i1 %is_on, label %chk_tgt, label %done
+chk_tgt:
+  %tracer = load atomic i64, ptr @g_trace_tracer monotonic, align 8
+  %not_self = icmp ne i64 %pid, %tracer
+  %tgt = load atomic i64, ptr @g_trace_target monotonic, align 8
+  %m_all = icmp eq i64 %tgt, 1
+  %m_pid = icmp eq i64 %tgt, %pid
+  %m_ok = or i1 %m_all, %m_pid
+  %go = and i1 %not_self, %m_ok
+  br i1 %go, label %emit, label %done
+emit:
+  ; 4-tuple {trace, Pid, call, {Mod, Fun, Arity}}
+  %mfa = alloca [4 x i64], align 8
+  %m0 = getelementptr [4 x i64], ptr %mfa, i64 0, i64 0
+  %m1 = getelementptr [4 x i64], ptr %mfa, i64 0, i64 1
+  %m2 = getelementptr [4 x i64], ptr %mfa, i64 0, i64 2
+  %m3 = getelementptr [4 x i64], ptr %mfa, i64 0, i64 3
+  store i64 192, ptr %m0, align 8 ; 3-tuple
+  store i64 %mod, ptr %m1, align 8
+  store i64 %fun, ptr %m2, align 8
+  %ar_sh = shl i64 %arity, 4
+  %ar_t = or i64 %ar_sh, 15
+  store i64 %ar_t, ptr %m3, align 8
+  %mi = ptrtoint ptr %mfa to i64
+  %mfa_t = or i64 %mi, 2
+  %buf = alloca [5 x i64], align 8
+  %ta = call i64 @atom_intern(ptr @.st_trace, i64 5)
+  %ca = call i64 @atom_intern(ptr @.st_call, i64 4)
+  %w0 = getelementptr [5 x i64], ptr %buf, i64 0, i64 0
+  %w1 = getelementptr [5 x i64], ptr %buf, i64 0, i64 1
+  %w2 = getelementptr [5 x i64], ptr %buf, i64 0, i64 2
+  %w3 = getelementptr [5 x i64], ptr %buf, i64 0, i64 3
+  %w4 = getelementptr [5 x i64], ptr %buf, i64 0, i64 4
+  store i64 256, ptr %w0, align 8 ; 4-tuple
+  store i64 %ta, ptr %w1, align 8
+  store i64 %pid, ptr %w2, align 8
+  store i64 %ca, ptr %w3, align 8
+  store i64 %mfa_t, ptr %w4, align 8
+  %bi = ptrtoint ptr %buf to i64
+  %tup = or i64 %bi, 2
+  %s = call i64 @proc_send(i64 %tracer, i64 %tup)
+  br label %done
+done:
+  ret void
 }

@@ -717,36 +717,7 @@ done:
   ret i64 %rc
 }
 
-; TCP socket HAL stubs (bare-metal unikernel has no TCP/IP stack yet)
-define i32 @hal_tcp_listen(i32 %port) {
-entry:
-  ret i32 -1
-}
-
-define i32 @hal_tcp_accept(i32 %listen_fd) {
-entry:
-  ret i32 -1
-}
-
-define i64 @hal_tcp_recv(i32 %fd, ptr %buf, i64 %len) {
-entry:
-  ret i64 -1
-}
-
-define i64 @hal_tcp_send(i32 %fd, ptr %buf, i64 %len) {
-entry:
-  ret i64 -1
-}
-
-define void @hal_tcp_close(i32 %fd) {
-entry:
-  ret void
-}
-
-define i32 @hal_tcp_poll_read(i32 %fd, i32 %timeout_ms) {
-entry:
-  ret i32 -1
-}
+; @hal_tcp_* provided by virtio_net.ll; @hal_file_* provided by ramfs.ll
 
 define ptr @hal_find_and_load_beam(ptr %mod_name, i64 %mod_len, ptr %out_len) {
 entry:
@@ -759,42 +730,6 @@ zero_len:
 
 done:
   ret ptr null
-}
-
-; File I/O HAL stubs (bare-metal unikernel has no local filesystem yet)
-define i32 @hal_file_open(ptr %path, i64 %path_len, i32 %flags) {
-entry:
-  ret i32 -1
-}
-
-define void @hal_file_close(i32 %fd) {
-entry:
-  ret void
-}
-
-define i64 @hal_file_pread(i32 %fd, ptr %buf, i64 %len, i64 %offset) {
-entry:
-  ret i64 -1
-}
-
-define i64 @hal_file_pwrite(i32 %fd, ptr %buf, i64 %len, i64 %offset) {
-entry:
-  ret i64 -1
-}
-
-define i64 @hal_file_size(i32 %fd) {
-entry:
-  ret i64 -1
-}
-
-define i32 @hal_file_sync(i32 %fd) {
-entry:
-  ret i32 -1
-}
-
-define i32 @hal_file_delete(ptr %path, i64 %path_len) {
-entry:
-  ret i32 -1
 }
 ; ============================================================================
 

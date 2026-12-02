@@ -126,6 +126,13 @@ declare i64  @term_compare(i64 %a, i64 %b)
 ; Global lock protecting cross-process links & monitors lists
 @g_links_lock  = global i64 0, align 8
 
+; Reclaiming GC & ProcBin statistics
+@g_gc_count           = global i64 0, align 8
+@g_gc_reclaimed_words = global i64 0, align 8
+@g_procbin_allocs     = global i64 0, align 8
+@g_procbin_frees      = global i64 0, align 8
+@g_procbin_zerocopy   = global i64 0, align 8
+
 ; Cached atom 'process' for {'DOWN', Ref, process, Pid, Reason}
 @g_atom_process = global i64 0, align 8
 @.str_process   = private unnamed_addr constant [7 x i8] c"process"
@@ -1048,7 +1055,32 @@ cp_fun_loop:
 
 cp_check_sub:
   %is_sub = icmp eq i64 %subtag, 36
-  br i1 %is_sub, label %cp_sub, label %cp_flat
+  br i1 %is_sub, label %cp_sub, label %cp_check_binref
+
+cp_check_binref:
+  ; TAG_HEADER_BIN_REF (0x28 = 40): O(1) zero-copy refcount increment!
+  ; [0]=header(arity=2), [1]=bit_size, [2]=data_ptr (pb + 16)
+  %is_bref = icmp eq i64 %subtag, 40
+  br i1 %is_bref, label %cp_binref, label %cp_flat
+
+cp_binref:
+  %br1s = getelementptr inbounds i64, ptr %b_ptr, i64 1
+  %br1v = load i64, ptr %br1s, align 8
+  %br1d = getelementptr inbounds i64, ptr %dst, i64 1
+  store i64 %br1v, ptr %br1d, align 8
+  %br2s = getelementptr inbounds i64, ptr %b_ptr, i64 2
+  %br2v = load i64, ptr %br2s, align 8
+  %br2d = getelementptr inbounds i64, ptr %dst, i64 2
+  store i64 %br2v, ptr %br2d, align 8
+  %has_dptr = icmp ne i64 %br2v, 0
+  br i1 %has_dptr, label %cp_binref_inc, label %cp_ret
+
+cp_binref_inc:
+  %dptr = inttoptr i64 %br2v to ptr
+  %pb_ptr = getelementptr inbounds i8, ptr %dptr, i64 -16
+  call void @procbin_incref(ptr %pb_ptr)
+  %zc_old = atomicrmw add ptr @g_procbin_zerocopy, i64 1 monotonic, align 8
+  br label %cp_ret
 
 cp_sub:
   %s1s = getelementptr inbounds i64, ptr %b_ptr, i64 1
@@ -2020,6 +2052,526 @@ do_free_oheap_pages:
 
 done:
   ret void
+}
+
+; =============================================================================
+; Ref-Counted Off-Heap Binaries (ProcBin, 16-byte header + payload)
+; =============================================================================
+; Layout: [0..7] atomic i64 refcount, [8..15] i64 byte_size, [16..] payload
+
+define ptr @procbin_alloc(i64 %node, i64 %size) #0 {
+entry:
+  %neg = icmp slt i64 %size, 0
+  br i1 %neg, label %ret_null, label %calc
+
+calc:
+  %total = add i64 %size, 16
+  %is_page = icmp ugt i64 %total, 2048
+  br i1 %is_page, label %alloc_pages, label %alloc_slab
+
+alloc_pages:
+  %tp = add i64 %total, 4095
+  %npages = lshr i64 %tp, 12
+  %pp = call ptr @numa_alloc_pages(i64 %node, i64 %npages)
+  br label %init
+
+alloc_slab:
+  %sp = call ptr @numa_alloc_bytes(i64 %node, i64 %total)
+  br label %init
+
+init:
+  %pb = phi ptr [ %pp, %alloc_pages ], [ %sp, %alloc_slab ]
+  %ok = icmp ne ptr %pb, null
+  br i1 %ok, label %fill, label %ret_null
+
+fill:
+  store atomic i64 1, ptr %pb release, align 8
+  %sz_ptr = getelementptr inbounds i64, ptr %pb, i64 1
+  store i64 %size, ptr %sz_ptr, align 8
+  %old_a = atomicrmw add ptr @g_procbin_allocs, i64 1 monotonic, align 8
+  ret ptr %pb
+
+ret_null:
+  ret ptr null
+}
+
+define void @procbin_incref(ptr %pb) #0 {
+entry:
+  %is_null = icmp eq ptr %pb, null
+  br i1 %is_null, label %done, label %inc
+
+inc:
+  %old = atomicrmw add ptr %pb, i64 1 monotonic, align 8
+  br label %done
+
+done:
+  ret void
+}
+
+define void @procbin_decref(ptr %pb) #0 {
+entry:
+  %is_null = icmp eq ptr %pb, null
+  br i1 %is_null, label %done, label %dec
+
+dec:
+  %old = atomicrmw sub ptr %pb, i64 1 acq_rel, align 8
+  %is_last = icmp eq i64 %old, 1
+  br i1 %is_last, label %free_pb, label %done
+
+free_pb:
+  %old_f = atomicrmw add ptr @g_procbin_frees, i64 1 monotonic, align 8
+  %sz_ptr = getelementptr inbounds i64, ptr %pb, i64 1
+  %size = load i64, ptr %sz_ptr, align 8
+  %total = add i64 %size, 16
+  %was_paged = icmp ugt i64 %total, 2048
+  br i1 %was_paged, label %free_pages, label %done
+
+free_pages:
+  %tp = add i64 %total, 4095
+  %npages = lshr i64 %tp, 12
+  call void @numa_free_pages(i64 0, ptr %pb, i64 %npages)
+  br label %done
+
+done:
+  ret void
+}
+
+; =============================================================================
+; Reclaiming Cheney Copying GC (ABI: @gc_reclaim_copy, @gc_get_stats)
+; =============================================================================
+
+define void @gc_get_stats(ptr %out_gcs, ptr %out_reclaimed_words) #0 {
+entry:
+  %gcs = load atomic i64, ptr @g_gc_count monotonic, align 8
+  %rec = load atomic i64, ptr @g_gc_reclaimed_words monotonic, align 8
+  %p1 = icmp ne ptr %out_gcs, null
+  br i1 %p1, label %s1, label %c2
+s1:
+  store i64 %gcs, ptr %out_gcs, align 8
+  br label %c2
+c2:
+  %p2 = icmp ne ptr %out_reclaimed_words, null
+  br i1 %p2, label %s2, label %done
+s2:
+  store i64 %rec, ptr %out_reclaimed_words, align 8
+  br label %done
+done:
+  ret void
+}
+
+; Copy a single term if its pointer lies in [old_lo, old_hi); install forwarding ptr.
+define internal i64 @gc_copy_one(i64 %term, i64 %old_lo, i64 %old_hi, ptr %to_cur_ptr) #0 {
+entry:
+  %ptag = and i64 %term, 3
+  %is_list = icmp eq i64 %ptag, 1
+  br i1 %is_list, label %chk_list_range, label %chk_boxed
+
+chk_boxed:
+  %is_boxed = icmp eq i64 %ptag, 2
+  br i1 %is_boxed, label %chk_boxed_range, label %ret_same
+
+ret_same:
+  ret i64 %term
+
+chk_list_range:
+  %laddr = and i64 %term, -4
+  %l_ge = icmp uge i64 %laddr, %old_lo
+  %l_lt = icmp ult i64 %laddr, %old_hi
+  %l_in = and i1 %l_ge, %l_lt
+  br i1 %l_in, label %copy_list, label %ret_same
+
+copy_list:
+  %lptr = inttoptr i64 %laddr to ptr
+  %w0 = load i64, ptr %lptr, align 8
+  ; Forwarding pointer for cons cell: low 2 bits == 0 and non-zero
+  %w0_tag = and i64 %w0, 3
+  %w0_is_fwd1 = icmp eq i64 %w0_tag, 0
+  %w0_nz = icmp ne i64 %w0, 0
+  %l_fwd = and i1 %w0_is_fwd1, %w0_nz
+  br i1 %l_fwd, label %ret_list_fwd, label %do_copy_list
+
+ret_list_fwd:
+  %lf_res = or i64 %w0, 1
+  ret i64 %lf_res
+
+do_copy_list:
+  %lptr1 = getelementptr inbounds i64, ptr %lptr, i64 1
+  %w1 = load i64, ptr %lptr1, align 8
+  %dst_l = load ptr, ptr %to_cur_ptr, align 8
+  %next_l = getelementptr inbounds i64, ptr %dst_l, i64 2
+  store ptr %next_l, ptr %to_cur_ptr, align 8
+  store i64 %w0, ptr %dst_l, align 8
+  %dst_l1 = getelementptr inbounds i64, ptr %dst_l, i64 1
+  store i64 %w1, ptr %dst_l1, align 8
+  %dst_l_int = ptrtoint ptr %dst_l to i64
+  ; Install forwarding pointer (low 2 bits == 0) in old cons cell word 0
+  store i64 %dst_l_int, ptr %lptr, align 8
+  %new_list = or i64 %dst_l_int, 1
+  ret i64 %new_list
+
+chk_boxed_range:
+  %baddr = and i64 %term, -4
+  %b_ge = icmp uge i64 %baddr, %old_lo
+  %b_lt = icmp ult i64 %baddr, %old_hi
+  %b_in = and i1 %b_ge, %b_lt
+  br i1 %b_in, label %copy_boxed, label %ret_same
+
+copy_boxed:
+  %bptr = inttoptr i64 %baddr to ptr
+  %hdr = load i64, ptr %bptr, align 8
+  ; Forwarding pointer for boxed object: low 2 bits == 2
+  %hdr_tag = and i64 %hdr, 3
+  %b_fwd = icmp eq i64 %hdr_tag, 2
+  br i1 %b_fwd, label %ret_boxed_fwd, label %do_copy_boxed
+
+ret_boxed_fwd:
+  ret i64 %hdr
+
+do_copy_boxed:
+  %arity = lshr i64 %hdr, 6
+  %nwords = add i64 %arity, 1
+  %dst_b = load ptr, ptr %to_cur_ptr, align 8
+  %next_b = getelementptr inbounds i64, ptr %dst_b, i64 %nwords
+  store ptr %next_b, ptr %to_cur_ptr, align 8
+  br label %cp_words_loop
+
+cp_words_loop:
+  %wi = phi i64 [ 0, %do_copy_boxed ], [ %wi_next, %cp_words_loop ]
+  %sp = getelementptr inbounds i64, ptr %bptr, i64 %wi
+  %dp = getelementptr inbounds i64, ptr %dst_b, i64 %wi
+  %wv = load i64, ptr %sp, align 8
+  store i64 %wv, ptr %dp, align 8
+  %wi_next = add nuw i64 %wi, 1
+  %more = icmp ult i64 %wi_next, %nwords
+  br i1 %more, label %cp_words_loop, label %finish_boxed
+
+finish_boxed:
+  %dst_b_int = ptrtoint ptr %dst_b to i64
+  %new_boxed = or i64 %dst_b_int, 2
+  ; Install forwarding pointer (low 2 bits == 2) in old header word
+  store i64 %new_boxed, ptr %bptr, align 8
+  ret i64 %new_boxed
+}
+
+define i64 @gc_reclaim_copy(ptr %proc, i64 %live_x, i64 %need_words) #0 {
+entry:
+  %is_null = icmp eq ptr %proc, null
+  br i1 %is_null, label %ret_err, label %load_old
+
+load_old:
+  %f_heap = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 4
+  %f_htop = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 5
+  %f_stop = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 6
+  %f_hend = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 7
+  %f_hsz  = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 8
+  %f_node = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 26
+
+  %old_heap = load ptr, ptr %f_heap, align 8
+  %old_htop = load ptr, ptr %f_htop, align 8
+  %old_stop = load ptr, ptr %f_stop, align 8
+  %old_hend = load ptr, ptr %f_hend, align 8
+  %old_sz   = load i64, ptr %f_hsz, align 8
+  %node_id  = load i64, ptr %f_node, align 8
+
+  %old_lo = ptrtoint ptr %old_heap to i64
+  %old_hi = ptrtoint ptr %old_htop to i64
+  %old_s_int = ptrtoint ptr %old_stop to i64
+  %old_e_int = ptrtoint ptr %old_hend to i64
+
+  %used_bytes = sub i64 %old_hi, %old_lo
+  %used_words = lshr i64 %used_bytes, 3
+  %stack_bytes = sub i64 %old_e_int, %old_s_int
+  %stack_words = lshr i64 %stack_bytes, 3
+
+  ; Compute target to-space size:
+  ; Keep constant size when old_sz already accommodates worst-case live + stack + need + 1024;
+  ; otherwise double (min 2048 words = 16 KB).
+  %need_neg = icmp slt i64 %need_words, 0
+  %need_pos = select i1 %need_neg, i64 0, i64 %need_words
+  %sum1 = add i64 %used_words, %stack_words
+  %sum2 = add i64 %sum1, %need_pos
+  %min_req = add i64 %sum2, 1024
+  %fits_old = icmp ule i64 %min_req, %old_sz
+  %old_ge_2k = icmp uge i64 %old_sz, 2048
+  %keep_sz = and i1 %fits_old, %old_ge_2k
+  %doubled = shl i64 %old_sz, 1
+  %grown1 = add i64 %min_req, 1024
+  %dbl_gt = icmp ugt i64 %doubled, %grown1
+  %grown = select i1 %dbl_gt, i64 %doubled, i64 %grown1
+  %cand_sz = select i1 %keep_sz, i64 %old_sz, i64 %grown
+  %lt_2k = icmp ult i64 %cand_sz, 2048
+  %target_words = select i1 %lt_2k, i64 2048, i64 %cand_sz
+
+  %target_bytes = shl i64 %target_words, 3
+  %tb_p = add i64 %target_bytes, 4095
+  %new_pages = lshr i64 %tb_p, 12
+  %new_heap = call ptr @numa_alloc_pages(i64 %node_id, i64 %new_pages)
+  %alloc_fail = icmp eq ptr %new_heap, null
+  br i1 %alloc_fail, label %ret_err, label %setup_to
+
+setup_to:
+  %actual_bytes = shl i64 %new_pages, 12
+  %actual_words = lshr i64 %actual_bytes, 3
+  %new_hend = getelementptr inbounds i8, ptr %new_heap, i64 %actual_bytes
+  %new_stop_off = sub i64 %actual_bytes, %stack_bytes
+  %new_stop = getelementptr inbounds i8, ptr %new_heap, i64 %new_stop_off
+
+  %to_cur = alloca ptr, align 8
+  store ptr %new_heap, ptr %to_cur, align 8
+
+  ; 1. Scan X registers [0 .. live_x - 1]
+  %lx_neg = icmp slt i64 %live_x, 0
+  %lx_c1 = select i1 %lx_neg, i64 0, i64 %live_x
+  %lx_gt = icmp sgt i64 %lx_c1, 256
+  %lx_cnt = select i1 %lx_gt, i64 256, i64 %lx_c1
+  %has_x = icmp ugt i64 %lx_cnt, 0
+  br i1 %has_x, label %scan_x_loop, label %copy_stack
+
+scan_x_loop:
+  %xi = phi i64 [ 0, %setup_to ], [ %xi_next, %scan_x_loop ]
+  %xp = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 30, i64 %xi
+  %xv = load i64, ptr %xp, align 8
+  %xnew = call i64 @gc_copy_one(i64 %xv, i64 %old_lo, i64 %old_hi, ptr %to_cur)
+  store i64 %xnew, ptr %xp, align 8
+  %xi_next = add nuw i64 %xi, 1
+  %xmore = icmp ult i64 %xi_next, %lx_cnt
+  br i1 %xmore, label %scan_x_loop, label %copy_stack
+
+copy_stack:
+  ; 2. Copy & scan stack words [old_stop .. old_hend) -> [new_stop .. new_hend)
+  %has_stack = icmp ugt i64 %stack_words, 0
+  br i1 %has_stack, label %scan_stack_loop, label %scan_pdict
+
+scan_stack_loop:
+  %si = phi i64 [ 0, %copy_stack ], [ %si_next, %scan_stack_next ]
+  %osp = getelementptr inbounds i64, ptr %old_stop, i64 %si
+  %nsp = getelementptr inbounds i64, ptr %new_stop, i64 %si
+  %sv = load i64, ptr %osp, align 8
+  ; Skip CP (low 2 bits == 0) and CATCH tag (low 6 bits == 0x1B = 27)
+  %sv_t2 = and i64 %sv, 3
+  %is_cp = icmp eq i64 %sv_t2, 0
+  %sv_t6 = and i64 %sv, 63
+  %is_catch = icmp eq i64 %sv_t6, 27
+  %skip_sw = or i1 %is_cp, %is_catch
+  br i1 %skip_sw, label %store_raw_sw, label %copy_sw
+
+store_raw_sw:
+  store i64 %sv, ptr %nsp, align 8
+  br label %scan_stack_next
+
+copy_sw:
+  %snew = call i64 @gc_copy_one(i64 %sv, i64 %old_lo, i64 %old_hi, ptr %to_cur)
+  store i64 %snew, ptr %nsp, align 8
+  br label %scan_stack_next
+
+scan_stack_next:
+  %si_next = add nuw i64 %si, 1
+  %smore = icmp ult i64 %si_next, %stack_words
+  br i1 %smore, label %scan_stack_loop, label %scan_pdict
+
+scan_pdict:
+  ; 3. Scan process dictionary entries
+  %pd_ptr = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 29
+  %pd_head = load ptr, ptr %pd_ptr, align 8
+  br label %pdict_loop
+
+pdict_loop:
+  %pd_cur = phi ptr [ %pd_head, %scan_pdict ], [ %pd_next, %pdict_body ]
+  %pd_end = icmp eq ptr %pd_cur, null
+  br i1 %pd_end, label %scan_mbuf, label %pdict_body
+
+pdict_body:
+  %pdk_p = getelementptr inbounds %struct.DictNode, ptr %pd_cur, i64 0, i32 1
+  %pdv_p = getelementptr inbounds %struct.DictNode, ptr %pd_cur, i64 0, i32 2
+  %pdk = load i64, ptr %pdk_p, align 8
+  %pdv = load i64, ptr %pdv_p, align 8
+  %pdk_n = call i64 @gc_copy_one(i64 %pdk, i64 %old_lo, i64 %old_hi, ptr %to_cur)
+  %pdv_n = call i64 @gc_copy_one(i64 %pdv, i64 %old_lo, i64 %old_hi, ptr %to_cur)
+  store i64 %pdk_n, ptr %pdk_p, align 8
+  store i64 %pdv_n, ptr %pdv_p, align 8
+  %pdn_p = getelementptr inbounds %struct.DictNode, ptr %pd_cur, i64 0, i32 0
+  %pd_next = load ptr, ptr %pdn_p, align 8
+  br label %pdict_loop
+
+scan_mbuf:
+  ; 4. Scan mailbox message payloads (under mbuf_lock)
+  %mlock_p = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 22
+  call void @proc_spin_lock(ptr %mlock_p)
+  %mh_p = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 19
+  %m_head = load ptr, ptr %mh_p, align 8
+  br label %mbuf_loop
+
+mbuf_loop:
+  %m_cur = phi ptr [ %m_head, %scan_mbuf ], [ %m_next, %mbuf_body ]
+  %m_end = icmp eq ptr %m_cur, null
+  br i1 %m_end, label %mbuf_done, label %mbuf_body
+
+mbuf_body:
+  %mt_p = getelementptr inbounds %struct.Message, ptr %m_cur, i64 0, i32 1
+  %mt = load i64, ptr %mt_p, align 8
+  %mt_n = call i64 @gc_copy_one(i64 %mt, i64 %old_lo, i64 %old_hi, ptr %to_cur)
+  store i64 %mt_n, ptr %mt_p, align 8
+  %mn_p = getelementptr inbounds %struct.Message, ptr %m_cur, i64 0, i32 0
+  %m_next = load ptr, ptr %mn_p, align 8
+  br label %mbuf_loop
+
+mbuf_done:
+  call void @proc_spin_unlock(ptr %mlock_p)
+
+  ; 5. Scan exc_reason
+  %excr_p = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 17
+  %excr = load i64, ptr %excr_p, align 8
+  %excr_n = call i64 @gc_copy_one(i64 %excr, i64 %old_lo, i64 %old_hi, ptr %to_cur)
+  store i64 %excr_n, ptr %excr_p, align 8
+
+  ; 6. Cheney breadth-first scan over to-space [new_heap .. *to_cur)
+  br label %cheney_loop
+
+cheney_loop:
+  %scan = phi ptr [ %new_heap, %mbuf_done ], [ %scan_next, %cheney_advance ]
+  %cur_end = load ptr, ptr %to_cur, align 8
+  %scan_int = ptrtoint ptr %scan to i64
+  %end_int = ptrtoint ptr %cur_end to i64
+  %scan_done = icmp uge i64 %scan_int, %end_int
+  br i1 %scan_done, label %install_new_heap, label %cheney_inspect
+
+cheney_inspect:
+  %word = load i64, ptr %scan, align 8
+  %wtag = and i64 %word, 3
+  %is_hdr = icmp eq i64 %wtag, 0
+  br i1 %is_hdr, label %cheney_boxed, label %cheney_cons
+
+cheney_cons:
+  %c0 = call i64 @gc_copy_one(i64 %word, i64 %old_lo, i64 %old_hi, ptr %to_cur)
+  store i64 %c0, ptr %scan, align 8
+  %c1_p = getelementptr inbounds i64, ptr %scan, i64 1
+  %c1_v = load i64, ptr %c1_p, align 8
+  %c1 = call i64 @gc_copy_one(i64 %c1_v, i64 %old_lo, i64 %old_hi, ptr %to_cur)
+  store i64 %c1, ptr %c1_p, align 8
+  %scan_cons_next = getelementptr inbounds i64, ptr %scan, i64 2
+  br label %cheney_advance
+
+cheney_boxed:
+  %subtag = and i64 %word, 63
+  %arity = lshr i64 %word, 6
+  %nwords = add i64 %arity, 1
+  %scan_box_next = getelementptr inbounds i64, ptr %scan, i64 %nwords
+
+  ; Tuple (0x00): scan words [1..arity]
+  %is_tup = icmp eq i64 %subtag, 0
+  br i1 %is_tup, label %ch_tup, label %ch_chk_map
+
+ch_tup:
+  %te = icmp eq i64 %arity, 0
+  br i1 %te, label %cheney_advance, label %ch_tup_loop
+
+ch_tup_loop:
+  %ti = phi i64 [ 1, %ch_tup ], [ %ti_next, %ch_tup_loop ]
+  %tp = getelementptr inbounds i64, ptr %scan, i64 %ti
+  %tv = load i64, ptr %tp, align 8
+  %tn = call i64 @gc_copy_one(i64 %tv, i64 %old_lo, i64 %old_hi, ptr %to_cur)
+  store i64 %tn, ptr %tp, align 8
+  %ti_next = add nuw i64 %ti, 1
+  %tm = icmp ule i64 %ti_next, %arity
+  br i1 %tm, label %ch_tup_loop, label %cheney_advance
+
+ch_chk_map:
+  ; Map (0x2C = 44): word 1 is size, words [2..1+2*size] are keys & values
+  %is_map = icmp eq i64 %subtag, 44
+  br i1 %is_map, label %ch_map, label %ch_chk_fun
+
+ch_map:
+  %ms_p = getelementptr inbounds i64, ptr %scan, i64 1
+  %ms = load i64, ptr %ms_p, align 8
+  %mcnt = shl i64 %ms, 1
+  %me = icmp eq i64 %mcnt, 0
+  br i1 %me, label %cheney_advance, label %ch_map_loop
+
+ch_map_loop:
+  %mi = phi i64 [ 0, %ch_map ], [ %mi_next, %ch_map_loop ]
+  %midx = add i64 %mi, 2
+  %mp = getelementptr inbounds i64, ptr %scan, i64 %midx
+  %mv = load i64, ptr %mp, align 8
+  %mn = call i64 @gc_copy_one(i64 %mv, i64 %old_lo, i64 %old_hi, ptr %to_cur)
+  store i64 %mn, ptr %mp, align 8
+  %mi_next = add nuw i64 %mi, 1
+  %mm = icmp ult i64 %mi_next, %mcnt
+  br i1 %mm, label %ch_map_loop, label %cheney_advance
+
+ch_chk_fun:
+  ; Fun (0x14 = 20): free vars in [3..arity]
+  %is_fun = icmp eq i64 %subtag, 20
+  br i1 %is_fun, label %ch_fun, label %ch_chk_sub
+
+ch_fun:
+  %fhas = icmp ugt i64 %arity, 2
+  br i1 %fhas, label %ch_fun_loop, label %cheney_advance
+
+ch_fun_loop:
+  %fi = phi i64 [ 3, %ch_fun ], [ %fi_next, %ch_fun_loop ]
+  %fp = getelementptr inbounds i64, ptr %scan, i64 %fi
+  %fv = load i64, ptr %fp, align 8
+  %fn = call i64 @gc_copy_one(i64 %fv, i64 %old_lo, i64 %old_hi, ptr %to_cur)
+  store i64 %fn, ptr %fp, align 8
+  %fi_next = add nuw i64 %fi, 1
+  %fm = icmp ule i64 %fi_next, %arity
+  br i1 %fm, label %ch_fun_loop, label %cheney_advance
+
+ch_chk_sub:
+  ; Sub-bitstring (0x24 = 36): word 3 is orig_boxed_term
+  %is_sub = icmp eq i64 %subtag, 36
+  br i1 %is_sub, label %ch_sub, label %cheney_advance
+
+ch_sub:
+  %s3p = getelementptr inbounds i64, ptr %scan, i64 3
+  %s3v = load i64, ptr %s3p, align 8
+  %s3n = call i64 @gc_copy_one(i64 %s3v, i64 %old_lo, i64 %old_hi, ptr %to_cur)
+  store i64 %s3n, ptr %s3p, align 8
+  br label %cheney_advance
+
+cheney_advance:
+  %scan_next = phi ptr [ %scan_cons_next, %cheney_cons ], [ %scan_box_next, %ch_tup ], [ %scan_box_next, %ch_tup_loop ], [ %scan_box_next, %ch_map ], [ %scan_box_next, %ch_map_loop ], [ %scan_box_next, %ch_fun ], [ %scan_box_next, %ch_fun_loop ], [ %scan_box_next, %ch_chk_sub ], [ %scan_box_next, %ch_sub ]
+  br label %cheney_loop
+
+install_new_heap:
+  %final_htop = load ptr, ptr %to_cur, align 8
+  %final_int = ptrtoint ptr %final_htop to i64
+  %new_lo = ptrtoint ptr %new_heap to i64
+  %live_bytes = sub i64 %final_int, %new_lo
+  %live_words = lshr i64 %live_bytes, 3
+
+  store ptr %new_heap, ptr %f_heap, align 8
+  store ptr %final_htop, ptr %f_htop, align 8
+  store ptr %new_stop, ptr %f_stop, align 8
+  store ptr %new_hend, ptr %f_hend, align 8
+  store i64 %actual_words, ptr %f_hsz, align 8
+
+  ; Update global GC stats
+  %gc_old = atomicrmw add ptr @g_gc_count, i64 1 monotonic, align 8
+  %has_rec = icmp ugt i64 %used_words, %live_words
+  %rec_diff = sub i64 %used_words, %live_words
+  %reclaimed = select i1 %has_rec, i64 %rec_diff, i64 0
+  %rec_old = atomicrmw add ptr @g_gc_reclaimed_words, i64 %reclaimed monotonic, align 8
+
+  ; Reclaim old heap pages back to NUMA pool (NEVER free embedded 2 KB slab heap!)
+  %emb_heap = getelementptr inbounds i8, ptr %proc, i64 2432
+  %old_nn = icmp ne ptr %old_heap, null
+  %old_not_emb = icmp ne ptr %old_heap, %emb_heap
+  %can_reclaim = and i1 %old_nn, %old_not_emb
+  br i1 %can_reclaim, label %free_old_heap, label %ret_ok
+
+free_old_heap:
+  %old_tot_bytes = shl i64 %old_sz, 3
+  %ob_p = add i64 %old_tot_bytes, 4095
+  %old_pages = lshr i64 %ob_p, 12
+  call void @numa_free_pages(i64 %node_id, ptr %old_heap, i64 %old_pages)
+  br label %ret_ok
+
+ret_ok:
+  ret i64 0
+
+ret_err:
+  ret i64 -1
 }
 
 attributes #0 = { "no-builtins" }

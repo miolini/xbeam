@@ -33,6 +33,7 @@ declare i32  @setsockopt(i32, i32, i32, ptr, i32)
 declare i32  @bind(i32, ptr, i32)
 declare i32  @listen(i32, i32)
 declare i32  @accept(i32, ptr, ptr)
+declare i32  @connect(i32, ptr, i32)
 declare i64  @recv(i32, ptr, i64, i32)
 declare i64  @send(i32, ptr, i64, i32)
 declare i32  @poll(ptr, i32, i32)
@@ -526,6 +527,156 @@ timeout:
   ret i32 0
 
 err:
+  ret i32 -1
+}
+
+; Parse IPv4 dotted-quad "A.B.C.D" into 4 bytes in %out4 (returns true on success)
+define internal i1 @host_parse_ipv4(ptr %s, i64 %len, ptr %out4) {
+entry:
+  br label %oct_loop
+
+oct_loop:
+  %oct = phi i64 [ 0, %entry ], [ %oct_next, %oct_done ]
+  %pos = phi i64 [ 0, %entry ], [ %pos_next, %oct_done ]
+  %more_oct = icmp slt i64 %oct, 4
+  br i1 %more_oct, label %dig_loop, label %chk_end
+
+dig_loop:
+  %p = phi i64 [ %pos, %oct_loop ], [ %p2, %dig_step ]
+  %val = phi i64 [ 0, %oct_loop ], [ %val2, %dig_step ]
+  %nd = phi i64 [ 0, %oct_loop ], [ %nd2, %dig_step ]
+  %in_b = icmp slt i64 %p, %len
+  br i1 %in_b, label %chk_ch, label %dig_end
+
+chk_ch:
+  %cp = getelementptr i8, ptr %s, i64 %p
+  %ch = load i8, ptr %cp, align 1
+  %ge0 = icmp uge i8 %ch, 48
+  %le9 = icmp ule i8 %ch, 57
+  %isd = and i1 %ge0, %le9
+  br i1 %isd, label %dig_step, label %dig_end
+
+dig_step:
+  %d8 = sub i8 %ch, 48
+  %d64 = zext i8 %d8 to i64
+  %m10 = mul i64 %val, 10
+  %val2 = add i64 %m10, %d64
+  %gt255 = icmp ugt i64 %val2, 255
+  %p2 = add i64 %p, 1
+  %nd2 = add i64 %nd, 1
+  br i1 %gt255, label %fail, label %dig_loop
+
+dig_end:
+  %has_d = icmp sgt i64 %nd, 0
+  br i1 %has_d, label %store_oct, label %fail
+
+store_oct:
+  %bval = trunc i64 %val to i8
+  %op = getelementptr i8, ptr %out4, i64 %oct
+  store i8 %bval, ptr %op, align 1
+  %oct_next = add i64 %oct, 1
+  %need_dot = icmp slt i64 %oct_next, 4
+  br i1 %need_dot, label %chk_dot, label %oct_done_last
+
+chk_dot:
+  %has_c = icmp slt i64 %p, %len
+  br i1 %has_c, label %chk_dot2, label %fail
+
+chk_dot2:
+  %dp = getelementptr i8, ptr %s, i64 %p
+  %dc = load i8, ptr %dp, align 1
+  %is_dot = icmp eq i8 %dc, 46 ; '.'
+  %p_after_dot = add i64 %p, 1
+  br i1 %is_dot, label %oct_done, label %fail
+
+oct_done_last:
+  br label %oct_done
+
+oct_done:
+  %pos_next = phi i64 [ %p_after_dot, %chk_dot2 ], [ %p, %oct_done_last ]
+  br label %oct_loop
+
+chk_end:
+  %at_end = icmp eq i64 %pos, %len
+  ret i1 %at_end
+
+fail:
+  ret i1 false
+}
+
+; TCP client connect: parses IPv4 dotted-quad (or defaults "localhost"/empty -> 127.0.0.1)
+define i32 @hal_tcp_connect(ptr %host, i64 %host_len, i32 %port) {
+entry:
+  %bad_p1 = icmp sle i32 %port, 0
+  %bad_p2 = icmp sgt i32 %port, 65535
+  %bad_p = or i1 %bad_p1, %bad_p2
+  br i1 %bad_p, label %fail_ret, label %prep_addr
+
+prep_addr:
+  ; Build macOS struct sockaddr_in (16 bytes)
+  %sa = alloca [16 x i8], align 4
+  store i64 0, ptr %sa, align 4
+  %sa8 = getelementptr i8, ptr %sa, i64 8
+  store i64 0, ptr %sa8, align 4
+  store i8 16, ptr %sa, align 1
+  %sa1 = getelementptr i8, ptr %sa, i64 1
+  store i8 2, ptr %sa1, align 1
+  %p_hi32 = lshr i32 %port, 8
+  %p_hi = trunc i32 %p_hi32 to i8
+  %p_lo = trunc i32 %port to i8
+  %sa2 = getelementptr i8, ptr %sa, i64 2
+  %sa3 = getelementptr i8, ptr %sa, i64 3
+  store i8 %p_hi, ptr %sa2, align 1
+  store i8 %p_lo, ptr %sa3, align 1
+
+  ; Default to 127.0.0.1
+  %sa4 = getelementptr i8, ptr %sa, i64 4
+  %sa5 = getelementptr i8, ptr %sa, i64 5
+  %sa6 = getelementptr i8, ptr %sa, i64 6
+  %sa7 = getelementptr i8, ptr %sa, i64 7
+  store i8 127, ptr %sa4, align 1
+  store i8 0, ptr %sa5, align 1
+  store i8 0, ptr %sa6, align 1
+  store i8 1, ptr %sa7, align 1
+
+  %has_h = icmp ne ptr %host, null
+  %has_l = icmp sgt i64 %host_len, 0
+  %try_parse = and i1 %has_h, %has_l
+  br i1 %try_parse, label %do_parse, label %do_sock
+
+do_parse:
+  %parsed = call i1 @host_parse_ipv4(ptr %host, i64 %host_len, ptr %sa4)
+  ; If not dotted quad (e.g. "localhost"), keep 127.0.0.1
+  br i1 %parsed, label %do_sock, label %reset_lo
+
+reset_lo:
+  store i8 127, ptr %sa4, align 1
+  store i8 0, ptr %sa5, align 1
+  store i8 0, ptr %sa6, align 1
+  store i8 1, ptr %sa7, align 1
+  br label %do_sock
+
+do_sock:
+  %fd = call i32 @socket(i32 2, i32 1, i32 0)
+  %bad_fd = icmp slt i32 %fd, 0
+  br i1 %bad_fd, label %fail_ret, label %do_conn
+
+do_conn:
+  %crc = call i32 @connect(i32 %fd, ptr %sa, i32 16)
+  %ok = icmp eq i32 %crc, 0
+  br i1 %ok, label %set_nosigpipe, label %close_fail
+
+set_nosigpipe:
+  %one = alloca i32, align 4
+  store i32 1, ptr %one, align 4
+  %sr = call i32 @setsockopt(i32 %fd, i32 65535, i32 4130, ptr %one, i32 4)
+  ret i32 %fd
+
+close_fail:
+  %cl = call i32 @close(i32 %fd)
+  br label %fail_ret
+
+fail_ret:
   ret i32 -1
 }
 

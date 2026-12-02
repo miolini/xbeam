@@ -67,6 +67,9 @@ declare i64  @jit_helper_term_cmp(i64, i64)
 declare i64  @jit_helper_term_eq_exact(i64, i64)
 declare i64  @jit_helper_send(ptr)
 declare i64  @jit_helper_interp_fallback(ptr, ptr, ptr)
+declare void @jit_helper_raise_badarith(ptr)
+declare i64  @jit_helper_box_float(ptr, i64)
+declare i64  @jit_helper_fconv_slow(ptr, i64, i64)
 
 ; =============================================================================
 ; Part 1: Pure LLVM IR AArch64 Machine-Code Instruction Encoders
@@ -579,6 +582,189 @@ entry:
   ret void
 }
 
+; --- AArch64 Floating-Point (IEEE-754 double) Encoders ---
+
+; LDR Dt, [Xn, #byte_off] -> 0xFD400000 | (((off>>3)&0xFFF)<<10) | (rn<<5) | dt
+define void @arm64_emit_ldr_d(ptr %jb, i32 %dt, i32 %rn, i32 %byte_off) {
+entry:
+  %imm12 = lshr i32 %byte_off, 3
+  %im = and i32 %imm12, 4095
+  %is = shl i32 %im, 10
+  %ns = shl i32 %rn, 5
+  %dm = and i32 %dt, 31
+  ; 0xFD400000 = -46137344
+  %w0 = or i32 -46137344, %is
+  %w1 = or i32 %w0, %ns
+  %w2 = or i32 %w1, %dm
+  call void @jit_buf_emit_u32(ptr %jb, i32 %w2)
+  ret void
+}
+
+; STR Dt, [Xn, #byte_off] -> 0xFD000000 | (((off>>3)&0xFFF)<<10) | (rn<<5) | dt
+define void @arm64_emit_str_d(ptr %jb, i32 %dt, i32 %rn, i32 %byte_off) {
+entry:
+  %imm12 = lshr i32 %byte_off, 3
+  %im = and i32 %imm12, 4095
+  %is = shl i32 %im, 10
+  %ns = shl i32 %rn, 5
+  %dm = and i32 %dt, 31
+  ; 0xFD000000 = -50331648
+  %w0 = or i32 -50331648, %is
+  %w1 = or i32 %w0, %ns
+  %w2 = or i32 %w1, %dm
+  call void @jit_buf_emit_u32(ptr %jb, i32 %w2)
+  ret void
+}
+
+; SCVTF Dd, Xn -> 0x9E620000 | (rn<<5) | dd
+define void @arm64_emit_scvtf_dx(ptr %jb, i32 %dd, i32 %xn) {
+entry:
+  %ns = shl i32 %xn, 5
+  %dm = and i32 %dd, 31
+  ; 0x9E620000 = -1637744640
+  %w0 = or i32 -1637744640, %ns
+  %w1 = or i32 %w0, %dm
+  call void @jit_buf_emit_u32(ptr %jb, i32 %w1)
+  ret void
+}
+
+; FADD Dd, Dn, Dm -> 0x1E602800 (509618176)
+define void @arm64_emit_fadd_d(ptr %jb, i32 %dd, i32 %dn, i32 %dm) {
+entry:
+  %ms = shl i32 %dm, 16
+  %ns = shl i32 %dn, 5
+  %w0 = or i32 509618176, %ms
+  %w1 = or i32 %w0, %ns
+  %w2 = or i32 %w1, %dd
+  call void @jit_buf_emit_u32(ptr %jb, i32 %w2)
+  ret void
+}
+
+; FSUB Dd, Dn, Dm -> 0x1E603800 (509622272)
+define void @arm64_emit_fsub_d(ptr %jb, i32 %dd, i32 %dn, i32 %dm) {
+entry:
+  %ms = shl i32 %dm, 16
+  %ns = shl i32 %dn, 5
+  %w0 = or i32 509622272, %ms
+  %w1 = or i32 %w0, %ns
+  %w2 = or i32 %w1, %dd
+  call void @jit_buf_emit_u32(ptr %jb, i32 %w2)
+  ret void
+}
+
+; FMUL Dd, Dn, Dm -> 0x1E600800 (509609984)
+define void @arm64_emit_fmul_d(ptr %jb, i32 %dd, i32 %dn, i32 %dm) {
+entry:
+  %ms = shl i32 %dm, 16
+  %ns = shl i32 %dn, 5
+  %w0 = or i32 509609984, %ms
+  %w1 = or i32 %w0, %ns
+  %w2 = or i32 %w1, %dd
+  call void @jit_buf_emit_u32(ptr %jb, i32 %w2)
+  ret void
+}
+
+; FDIV Dd, Dn, Dm -> 0x1E601800 (509614080)
+define void @arm64_emit_fdiv_d(ptr %jb, i32 %dd, i32 %dn, i32 %dm) {
+entry:
+  %ms = shl i32 %dm, 16
+  %ns = shl i32 %dn, 5
+  %w0 = or i32 509614080, %ms
+  %w1 = or i32 %w0, %ns
+  %w2 = or i32 %w1, %dd
+  call void @jit_buf_emit_u32(ptr %jb, i32 %w2)
+  ret void
+}
+
+; FNEG Dd, Dn -> 0x1E614000 (509689856)
+define void @arm64_emit_fneg_d(ptr %jb, i32 %dd, i32 %dn) {
+entry:
+  %ns = shl i32 %dn, 5
+  %w0 = or i32 509689856, %ns
+  %w1 = or i32 %w0, %dd
+  call void @jit_buf_emit_u32(ptr %jb, i32 %w1)
+  ret void
+}
+
+; FMOV Xd, Dn -> 0x9E660000 (-1637482496)
+define void @arm64_emit_fmov_xd(ptr %jb, i32 %xd, i32 %dn) {
+entry:
+  %ns = shl i32 %dn, 5
+  %w0 = or i32 -1637482496, %ns
+  %w1 = or i32 %w0, %xd
+  call void @jit_buf_emit_u32(ptr %jb, i32 %w1)
+  ret void
+}
+
+; Native ARM64 FP binary op (kind: 0=fadd, 1=fsub, 2=fmul, 3=fdiv) with IEEE-754 NaN/Inf -> badarith
+define internal void @arm64_emit_fp_binop(ptr %jb, i64 %kind, i64 %fr_a, i64 %fr_b, i64 %fr_dst, i64 %fail_lbl) {
+entry:
+  %a_off64 = mul i64 %fr_a, 8
+  %a_off_i = add i64 %a_off64, 2288
+  %a_off = trunc i64 %a_off_i to i32
+  %b_off64 = mul i64 %fr_b, 8
+  %b_off_i = add i64 %b_off64, 2288
+  %b_off = trunc i64 %b_off_i to i32
+  %d_off64 = mul i64 %fr_dst, 8
+  %d_off_i = add i64 %d_off64, 2288
+  %d_off = trunc i64 %d_off_i to i32
+
+  call void @arm64_emit_ldr_d(ptr %jb, i32 0, i32 19, i32 %a_off)
+  call void @arm64_emit_ldr_d(ptr %jb, i32 1, i32 19, i32 %b_off)
+  switch i64 %kind, label %do_fdiv [
+    i64 0, label %do_fadd
+    i64 1, label %do_fsub
+    i64 2, label %do_fmul
+  ]
+
+do_fadd:
+  call void @arm64_emit_fadd_d(ptr %jb, i32 0, i32 0, i32 1)
+  br label %chk_finite
+
+do_fsub:
+  call void @arm64_emit_fsub_d(ptr %jb, i32 0, i32 0, i32 1)
+  br label %chk_finite
+
+do_fmul:
+  call void @arm64_emit_fmul_d(ptr %jb, i32 0, i32 0, i32 1)
+  br label %chk_finite
+
+do_fdiv:
+  call void @arm64_emit_fdiv_d(ptr %jb, i32 0, i32 0, i32 1)
+  br label %chk_finite
+
+chk_finite:
+  ; Check NaN / Inf: (bits & 0x7FF0000000000000) == 0x7FF0000000000000 -> badarith
+  call void @arm64_emit_fmov_xd(ptr %jb, i32 9, i32 0)
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 10, i64 9218868437227405312)
+  call void @arm64_emit_and_reg(ptr %jb, i32 9, i32 9, i32 10)
+  call void @arm64_emit_cmp_reg(ptr %jb, i32 9, i32 10)
+  %ok_br = call i64 @jit_buf_cursor(ptr %jb)
+  call void @arm64_emit_b_cond(ptr %jb, i32 1, i32 0) ; b.ne .finite_ok
+  ; Non-finite -> raise badarith (or branch to fail_lbl)
+  %has_fail = icmp ne i64 %fail_lbl, 0
+  br i1 %has_fail, label %to_fail, label %to_badarith
+
+to_fail:
+  call void @arm64_emit_b_label(ptr %jb, i64 %fail_lbl)
+  br label %finite_ok
+
+to_badarith:
+  call void @arm64_emit_sync_out(ptr %jb)
+  call void @arm64_emit_mov_reg(ptr %jb, i32 0, i32 19)
+  %ba_fn = ptrtoint ptr @jit_helper_raise_badarith to i64
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 9, i64 %ba_fn)
+  call void @arm64_emit_blr(ptr %jb, i32 9)
+  call void @arm64_emit_sync_in(ptr %jb)
+  call void @arm64_emit_b_fixed(ptr %jb, i64 56) ; epilogue_exit (2)
+  br label %finite_ok
+
+finite_ok:
+  call void @arm64_patch_bcond_here(ptr %jb, i64 %ok_br)
+  call void @arm64_emit_str_d(ptr %jb, i32 0, i32 19, i32 %d_off)
+  ret void
+}
+
 ; Emit branch to BEAM label (records relocation kind 0 = B)
 define void @arm64_emit_b_label(ptr %jb, i64 %label) {
 entry:
@@ -1024,6 +1210,15 @@ read_opcode:
     i64 73,  label %op_if_end
     i64 74,  label %op_case_end
     i64 78,  label %op_call_ext_only
+    i64 94,  label %op_fclearerror
+    i64 95,  label %op_fcheckerror
+    i64 96,  label %op_fmove
+    i64 97,  label %op_fconv
+    i64 98,  label %op_fadd
+    i64 99,  label %op_fsub
+    i64 100, label %op_fmul
+    i64 101, label %op_fdiv
+    i64 102, label %op_fnegate
     i64 124, label %op_gc_bif1
     i64 125, label %op_gc_bif2
     i64 136, label %op_trim
@@ -1933,6 +2128,192 @@ pt_done:
   call void @arm64_emit_movz(ptr %jb, i32 10, i32 2, i32 0)
   call void @arm64_emit_orr_reg(ptr %jb, i32 9, i32 24, i32 10)
   call void @arm64_emit_store_op(ptr %jb, ptr %op0, i32 9)
+  br label %decode_loop
+
+; --- 94: fclearerror (no-op; NaN/Inf checked inline per FP op) ---
+op_fclearerror:
+  br label %decode_loop
+
+; --- 95: fcheckerror Fail (no-op; NaN/Inf checked inline per FP op) ---
+op_fcheckerror:
+  %r_fce0 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op0)
+  br label %decode_loop
+
+; --- 96: fmove Src Dst ---
+; Case A: Dst is {fr, K} (tag 9): unbox Src (or copy from {fr, J}) into proc->fregs[K]
+; Case B: Src is {fr, J} (tag 9), Dst is X/Y: box proc->fregs[J] onto heap -> Dst
+op_fmove:
+  %r_fm0 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op0)
+  %r_fm1 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op1)
+  %fm_st_p = getelementptr %struct.BeamOp, ptr %op0, i64 0, i32 0
+  %fm_sv_p = getelementptr %struct.BeamOp, ptr %op0, i64 0, i32 1
+  %fm_dt_p = getelementptr %struct.BeamOp, ptr %op1, i64 0, i32 0
+  %fm_dv_p = getelementptr %struct.BeamOp, ptr %op1, i64 0, i32 1
+  %fm_st = load i64, ptr %fm_st_p, align 8
+  %fm_sv = load i64, ptr %fm_sv_p, align 8
+  %fm_dt = load i64, ptr %fm_dt_p, align 8
+  %fm_dv = load i64, ptr %fm_dv_p, align 8
+  %fm_dst_is_fr = icmp eq i64 %fm_dt, 9
+  br i1 %fm_dst_is_fr, label %fm_to_fr, label %fm_to_reg
+
+fm_to_fr:
+  %fm_doff64 = mul i64 %fm_dv, 8
+  %fm_doff_i = add i64 %fm_doff64, 2288
+  %fm_doff = trunc i64 %fm_doff_i to i32
+  %fm_src_is_fr = icmp eq i64 %fm_st, 9
+  br i1 %fm_src_is_fr, label %fm_fr_to_fr, label %fm_unbox_to_fr
+
+fm_fr_to_fr:
+  %fm_soff64 = mul i64 %fm_sv, 8
+  %fm_soff_i = add i64 %fm_soff64, 2288
+  %fm_soff = trunc i64 %fm_soff_i to i32
+  call void @arm64_emit_ldr_d(ptr %jb, i32 0, i32 19, i32 %fm_soff)
+  call void @arm64_emit_str_d(ptr %jb, i32 0, i32 19, i32 %fm_doff)
+  br label %decode_loop
+
+fm_unbox_to_fr:
+  call void @arm64_emit_load_op(ptr %jb, ptr %mod, ptr %op0, i32 9)
+  call void @arm64_emit_sub_imm(ptr %jb, i32 9, i32 9, i32 2)
+  call void @arm64_emit_ldr_d(ptr %jb, i32 0, i32 9, i32 8)
+  call void @arm64_emit_str_d(ptr %jb, i32 0, i32 19, i32 %fm_doff)
+  br label %decode_loop
+
+fm_to_reg:
+  %fm_b_off64 = mul i64 %fm_sv, 8
+  %fm_b_off_i = add i64 %fm_b_off64, 2288
+  %fm_b_off = trunc i64 %fm_b_off_i to i32
+  call void @arm64_emit_ldr(ptr %jb, i32 1, i32 19, i32 %fm_b_off)
+  call void @arm64_emit_sync_out(ptr %jb)
+  call void @arm64_emit_mov_reg(ptr %jb, i32 0, i32 19)
+  %fm_box_fn = ptrtoint ptr @jit_helper_box_float to i64
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 9, i64 %fm_box_fn)
+  call void @arm64_emit_blr(ptr %jb, i32 9)
+  call void @arm64_emit_sync_in(ptr %jb)
+  call void @arm64_emit_store_op(ptr %jb, ptr %op1, i32 0)
+  br label %decode_loop
+
+; --- 97: fconv Src {fr, Dst} ---
+; Fast path: small int -> scvtf d0, x9; boxed float -> ldr d0, [ptr+8]; slow path -> @jit_helper_fconv_slow
+op_fconv:
+  %r_fc0 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op0)
+  %r_fc1 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op1)
+  %fc_fr_p = getelementptr %struct.BeamOp, ptr %op1, i64 0, i32 1
+  %fc_fr = load i64, ptr %fc_fr_p, align 8
+  %fc_off64 = mul i64 %fc_fr, 8
+  %fc_off_i = add i64 %fc_off64, 2288
+  %fc_off = trunc i64 %fc_off_i to i32
+  call void @arm64_emit_load_op(ptr %jb, ptr %mod, ptr %op0, i32 1) ; x1 = term
+  ; Fast path 1: small int (x1 & 0xF) == 0xF
+  call void @arm64_emit_movz(ptr %jb, i32 10, i32 15, i32 0)
+  call void @arm64_emit_and_reg(ptr %jb, i32 9, i32 1, i32 10)
+  call void @arm64_emit_cmp_reg(ptr %jb, i32 9, i32 10)
+  %fc_not_small = call i64 @jit_buf_cursor(ptr %jb)
+  call void @arm64_emit_b_cond(ptr %jb, i32 1, i32 0) ; b.ne .try_slow
+  call void @arm64_emit_asr_imm(ptr %jb, i32 9, i32 1, i32 4)
+  call void @arm64_emit_scvtf_dx(ptr %jb, i32 0, i32 9)
+  call void @arm64_emit_str_d(ptr %jb, i32 0, i32 19, i32 %fc_off)
+  %fc_done = call i64 @jit_buf_cursor(ptr %jb)
+  call void @arm64_emit_b(ptr %jb, i32 0)
+  ; Slow path: boxed float / bignum / badarith
+  call void @arm64_patch_bcond_here(ptr %jb, i64 %fc_not_small)
+  call void @arm64_emit_sync_out(ptr %jb)
+  call void @arm64_emit_mov_reg(ptr %jb, i32 0, i32 19)
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 2, i64 %fc_fr)
+  %fc_slow_fn = ptrtoint ptr @jit_helper_fconv_slow to i64
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 9, i64 %fc_slow_fn)
+  call void @arm64_emit_blr(ptr %jb, i32 9)
+  call void @arm64_emit_sync_in(ptr %jb)
+  call void @arm64_emit_cbnz(ptr %jb, i32 0, i32 8)
+  call void @arm64_emit_b_fixed(ptr %jb, i64 56) ; badarith -> epilogue_exit
+  call void @arm64_patch_b_here(ptr %jb, i64 %fc_done)
+  br label %decode_loop
+
+; --- 98: fadd Fail FrA FrB FrDst ---
+op_fadd:
+  %r_fa0 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op0)
+  %r_fa1 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op1)
+  %r_fa2 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op2)
+  %r_fa3 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op3)
+  %fa_fail_p = getelementptr %struct.BeamOp, ptr %op0, i64 0, i32 1
+  %fa_a_p = getelementptr %struct.BeamOp, ptr %op1, i64 0, i32 1
+  %fa_b_p = getelementptr %struct.BeamOp, ptr %op2, i64 0, i32 1
+  %fa_d_p = getelementptr %struct.BeamOp, ptr %op3, i64 0, i32 1
+  %fa_fail = load i64, ptr %fa_fail_p, align 8
+  %fa_a = load i64, ptr %fa_a_p, align 8
+  %fa_b = load i64, ptr %fa_b_p, align 8
+  %fa_d = load i64, ptr %fa_d_p, align 8
+  call void @arm64_emit_fp_binop(ptr %jb, i64 0, i64 %fa_a, i64 %fa_b, i64 %fa_d, i64 %fa_fail)
+  br label %decode_loop
+
+; --- 99: fsub Fail FrA FrB FrDst ---
+op_fsub:
+  %r_fs0 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op0)
+  %r_fs1 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op1)
+  %r_fs2 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op2)
+  %r_fs3 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op3)
+  %fs_fail_p = getelementptr %struct.BeamOp, ptr %op0, i64 0, i32 1
+  %fs_a_p = getelementptr %struct.BeamOp, ptr %op1, i64 0, i32 1
+  %fs_b_p = getelementptr %struct.BeamOp, ptr %op2, i64 0, i32 1
+  %fs_d_p = getelementptr %struct.BeamOp, ptr %op3, i64 0, i32 1
+  %fs_fail = load i64, ptr %fs_fail_p, align 8
+  %fs_a = load i64, ptr %fs_a_p, align 8
+  %fs_b = load i64, ptr %fs_b_p, align 8
+  %fs_d = load i64, ptr %fs_d_p, align 8
+  call void @arm64_emit_fp_binop(ptr %jb, i64 1, i64 %fs_a, i64 %fs_b, i64 %fs_d, i64 %fs_fail)
+  br label %decode_loop
+
+; --- 100: fmul Fail FrA FrB FrDst ---
+op_fmul:
+  %r_fmu0 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op0)
+  %r_fmu1 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op1)
+  %r_fmu2 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op2)
+  %r_fmu3 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op3)
+  %fmu_fail_p = getelementptr %struct.BeamOp, ptr %op0, i64 0, i32 1
+  %fmu_a_p = getelementptr %struct.BeamOp, ptr %op1, i64 0, i32 1
+  %fmu_b_p = getelementptr %struct.BeamOp, ptr %op2, i64 0, i32 1
+  %fmu_d_p = getelementptr %struct.BeamOp, ptr %op3, i64 0, i32 1
+  %fmu_fail = load i64, ptr %fmu_fail_p, align 8
+  %fmu_a = load i64, ptr %fmu_a_p, align 8
+  %fmu_b = load i64, ptr %fmu_b_p, align 8
+  %fmu_d = load i64, ptr %fmu_d_p, align 8
+  call void @arm64_emit_fp_binop(ptr %jb, i64 2, i64 %fmu_a, i64 %fmu_b, i64 %fmu_d, i64 %fmu_fail)
+  br label %decode_loop
+
+; --- 101: fdiv Fail FrA FrB FrDst ---
+op_fdiv:
+  %r_fdv0 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op0)
+  %r_fdv1 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op1)
+  %r_fdv2 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op2)
+  %r_fdv3 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op3)
+  %fdv_fail_p = getelementptr %struct.BeamOp, ptr %op0, i64 0, i32 1
+  %fdv_a_p = getelementptr %struct.BeamOp, ptr %op1, i64 0, i32 1
+  %fdv_b_p = getelementptr %struct.BeamOp, ptr %op2, i64 0, i32 1
+  %fdv_d_p = getelementptr %struct.BeamOp, ptr %op3, i64 0, i32 1
+  %fdv_fail = load i64, ptr %fdv_fail_p, align 8
+  %fdv_a = load i64, ptr %fdv_a_p, align 8
+  %fdv_b = load i64, ptr %fdv_b_p, align 8
+  %fdv_d = load i64, ptr %fdv_d_p, align 8
+  call void @arm64_emit_fp_binop(ptr %jb, i64 3, i64 %fdv_a, i64 %fdv_b, i64 %fdv_d, i64 %fdv_fail)
+  br label %decode_loop
+
+; --- 102: fnegate Fail FrSrc FrDst ---
+op_fnegate:
+  %r_fn0 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op0)
+  %r_fn1 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op1)
+  %r_fn2 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op2)
+  %fn_s_p = getelementptr %struct.BeamOp, ptr %op1, i64 0, i32 1
+  %fn_d_p = getelementptr %struct.BeamOp, ptr %op2, i64 0, i32 1
+  %fn_s = load i64, ptr %fn_s_p, align 8
+  %fn_d = load i64, ptr %fn_d_p, align 8
+  %fn_soff64 = mul i64 %fn_s, 8
+  %fn_soff_i = add i64 %fn_soff64, 2288
+  %fn_soff = trunc i64 %fn_soff_i to i32
+  %fn_doff64 = mul i64 %fn_d, 8
+  %fn_doff_i = add i64 %fn_doff64, 2288
+  %fn_doff = trunc i64 %fn_doff_i to i32
+  call void @arm64_emit_ldr_d(ptr %jb, i32 0, i32 19, i32 %fn_soff)
+  call void @arm64_emit_fneg_d(ptr %jb, i32 0, i32 0)
+  call void @arm64_emit_str_d(ptr %jb, i32 0, i32 19, i32 %fn_doff)
   br label %decode_loop
 
 ; --- 124: gc_bif1 Fail Live Import Arg1 Dst ---

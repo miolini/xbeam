@@ -296,6 +296,7 @@ declare ptr  @hal_find_and_load_beam(ptr %mod_name, i64 %mod_len, ptr %out_len) 
 ; TCP networking (POSIX sockets on host; stub returning -1 / no-op on bare-metal unikernels)
 declare i32  @hal_tcp_listen(i32 %port)                   ; bind 0.0.0.0:%port + SO_REUSEADDR + listen; fd or -1
 declare i32  @hal_tcp_accept(i32 %listen_fd)              ; accept connection; client fd or -1
+declare i32  @hal_tcp_connect(ptr %host, i64 %host_len, i32 %port) ; connect to IPv4/localhost:%port; fd or -1
 declare i64  @hal_tcp_recv(i32 %fd, ptr %buf, i64 %len)   ; read up to %len bytes; >0 bytes, 0=EOF, -1=error
 declare i64  @hal_tcp_send(i32 %fd, ptr %buf, i64 %len)   ; write all %len bytes; bytes written or -1
 declare i32  @hal_tcp_poll_read(i32 %fd, i32 %timeout_ms) ; poll POLLIN: 1=readable/HUP, 0=timeout, -1=error
@@ -342,6 +343,40 @@ declare void @term_print(i64 %term)
 declare void @ets_init()
 declare i64  @ets_dispatch(ptr %proc, i64 %fun_atom, i64 %arity)   ; returns result Eterm or THE_NON_VALUE
 declare i64  @pterm_dispatch(ptr %proc, i64 %fun_atom, i64 %arity) ; persistent_term:* dispatch
+
+; Arbitrary-precision signed bignums (ir/core/bignum.ll)
+declare i64  @bignum_from_i64(ptr %proc, i64 %val)
+declare i64  @bignum_from_limbs(ptr %proc, i64 %sign, ptr %limbs, i64 %n)
+declare i64  @bignum_add(ptr %proc, i64 %a, i64 %b)
+declare i64  @bignum_sub(ptr %proc, i64 %a, i64 %b)
+declare i64  @bignum_mul(ptr %proc, i64 %a, i64 %b)
+declare i64  @bignum_div(ptr %proc, i64 %a, i64 %b)
+declare i64  @bignum_rem(ptr %proc, i64 %a, i64 %b)
+declare i64  @bignum_neg(ptr %proc, i64 %a)
+declare i64  @bignum_abs(ptr %proc, i64 %a)
+declare i64  @bignum_band(ptr %proc, i64 %a, i64 %b)
+declare i64  @bignum_bor(ptr %proc, i64 %a, i64 %b)
+declare i64  @bignum_bxor(ptr %proc, i64 %a, i64 %b)
+declare i64  @bignum_bnot(ptr %proc, i64 %a)
+declare i64  @bignum_bsl(ptr %proc, i64 %a, i64 %shift)
+declare i64  @bignum_bsr(ptr %proc, i64 %a, i64 %shift)
+declare i64  @bignum_cmp(i64 %a, i64 %b)
+declare i64  @bignum_to_chars(i64 %term, i64 %base, ptr %out_buf, i64 %buf_cap)
+declare i64  @bignum_from_str(ptr %proc, ptr %str, i64 %len, i64 %base)
+declare void @bignum_print(i64 %term)
+
+; Modern pure-IR cryptography (ir/core/crypto.ll)
+declare void @crypto_sha256(ptr %data, i64 %len, ptr %out32)
+declare void @crypto_sha512(ptr %data, i64 %len, ptr %out64)
+declare i64  @crypto_hmac(i32 %alg, ptr %key, i64 %klen, ptr %data, i64 %dlen, ptr %out) ; alg: 1=sha1, 2=sha256, 3=sha512
+declare void @crypto_aes_ctr(ptr %key, i32 %kbits, ptr %iv16, ptr %in, ptr %out, i64 %len)
+declare i64  @crypto_aes_cbc(ptr %key, i32 %kbits, ptr %iv16, ptr %in, ptr %out, i64 %len, i32 %encrypt)
+
+; Reclaiming copying GC & ref-counted off-heap ProcBins
+declare i64  @gc_reclaim_copy(ptr %proc, i64 %live_x, i64 %need_words)
+declare ptr  @procbin_alloc(i64 %byte_len)
+declare void @procbin_incref(ptr %pb)
+declare void @procbin_decref(ptr %pb)
 ```
 
 ### 4.3 SMP/NUMA Runtime (`ir/runtime/`)
@@ -355,6 +390,8 @@ declare i64  @sched_init(i64 %num_scheds)
 declare void @sched_start_all()
 declare void @sched_worker_loop(ptr %sched)
 declare ptr  @numa_alloc_pages(i64 %numa_node, i64 %num_pages)
+declare i64  @sched_dirty_cpu_count()
+declare i64  @sched_dirty_io_count()
 
 ; Process lifecycle & messaging
 declare i64  @proc_spawn(ptr %parent, i64 %mod_atom, i64 %fun_atom, i64 %arity, ptr %args)

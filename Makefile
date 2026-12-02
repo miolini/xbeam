@@ -54,7 +54,7 @@ QEMU_X86_FLAGS := -M q35 -smp 4,sockets=2,cores=2 -m 512M \
 	-numa node,nodeid=0,cpus=0-1,memdev=m0 -numa node,nodeid=1,cpus=2-3,memdev=m1 \
 	-nic none -nographic -monitor none
 
-.PHONY: all host unikernel-arm64 unikernel-x86_64 phoenix-hello openriak rabbitmq ra-raft emqx-mqtt cowboy-ws couchdb broadway-oban selfhost-compiler membrane bench-1m test-host test-arm64 test-x86_64 test-phoenix test-openriak test-rabbitmq test-ra-raft test-emqx-mqtt test-cowboy-ws test-couchdb test-broadway-oban test-selfhost-compiler test-membrane test-otp test-otp-suites verify-pure-ir clean
+.PHONY: all host unikernel-arm64 unikernel-x86_64 phoenix-hello openriak rabbitmq ra-raft emqx-mqtt cowboy-ws couchdb broadway-oban selfhost-compiler membrane dist-erlang repl bench-1m test-host test-arm64 test-x86_64 test-phoenix test-openriak test-rabbitmq test-ra-raft test-emqx-mqtt test-cowboy-ws test-couchdb test-broadway-oban test-selfhost-compiler test-membrane test-roadmap test-dist test-repl test-unikernel-net test-otp test-otp-suites verify-pure-ir clean
 
 all: verify-pure-ir host unikernel-arm64 unikernel-x86_64
 
@@ -339,6 +339,50 @@ test-membrane: membrane
 		ELIXIRC=$(ELIXIRC) XBEAM=$(HOST_BIN) tests/run_membrane_test.sh; \
 	else \
 		echo "tests/run_membrane_test.sh not found yet."; exit 1; \
+	fi
+
+# ---------------------------------------------------------------------------
+# Roadmap Suite, Multi-Node Distributed Erlang, Interactive REPL & Unikernel VirtIO-Net
+# ---------------------------------------------------------------------------
+test-roadmap: host
+	@if [ -x tests/run_roadmap_tests.sh ]; then \
+		OTP_KERNEL_EBIN=$(OTP_KERNEL_EBIN) OTP_STDLIB_EBIN=$(OTP_STDLIB_EBIN) \
+		ERLC=$(ERLC) XBEAM=$(HOST_BIN) tests/run_roadmap_tests.sh; \
+	else \
+		echo "tests/run_roadmap_tests.sh not found yet."; exit 1; \
+	fi
+
+dist-erlang: host
+	@mkdir -p examples/dist_erlang/ebin
+	@echo "==> Compiling Distributed Erlang cluster example with erlc..."
+	$(ERLC) -o examples/dist_erlang/ebin examples/dist_erlang/src/*.erl
+
+test-dist: dist-erlang
+	@if [ -x tests/run_dist_test.sh ]; then \
+		OTP_KERNEL_EBIN=$(OTP_KERNEL_EBIN) OTP_STDLIB_EBIN=$(OTP_STDLIB_EBIN) \
+		ERLC=$(ERLC) XBEAM=$(HOST_BIN) tests/run_dist_test.sh; \
+	else \
+		echo "tests/run_dist_test.sh not found yet."; exit 1; \
+	fi
+
+repl: host
+	@mkdir -p examples/repl/ebin
+	@echo "==> Compiling Interactive Erlang REPL example with erlc..."
+	$(ERLC) -o examples/repl/ebin examples/repl/src/*.erl
+
+test-repl: repl
+	@if [ -x tests/run_repl_test.sh ]; then \
+		OTP_KERNEL_EBIN=$(OTP_KERNEL_EBIN) OTP_STDLIB_EBIN=$(OTP_STDLIB_EBIN) \
+		ERLC=$(ERLC) XBEAM=$(HOST_BIN) tests/run_repl_test.sh; \
+	else \
+		echo "tests/run_repl_test.sh not found yet."; exit 1; \
+	fi
+
+test-unikernel-net: unikernel-arm64
+	@if [ -x tests/run_unikernel_net_test.sh ]; then \
+		QEMU=$(QEMU_ARM64) ERLC=$(ERLC) ELF=$(UNI_ARM64_ELF) tests/run_unikernel_net_test.sh; \
+	else \
+		echo "tests/run_unikernel_net_test.sh not found yet."; exit 1; \
 	fi
 
 clean:

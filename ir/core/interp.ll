@@ -76,11 +76,20 @@ declare ptr  @beam_module_strt(ptr)
 declare ptr  @hal_alloc_pages(i64, i64)
 declare void @hal_free_pages(ptr, i64)
 declare void @xbeam_memcpy(ptr, ptr, i64)
+declare void @xbeam_memset(ptr, i8, i64)
 
 declare ptr  @heap_alloc(ptr, i64)
 declare i64  @gc_collect(ptr, i64, i64)
 declare i64  @term_make_cons(ptr, i64, i64)
 declare i64  @term_make_bin(ptr, ptr, i64)
+declare i64  @term_make_bitstring(ptr, ptr, i64)
+declare i64  @beam_lookup_line(ptr, i64, ptr, ptr)
+declare void @trace_emit_send(i64, i64, i64)
+declare void @trace_emit_recv(i64, i64)
+declare void @trace_emit_call(i64, i64, i64, i64)
+@.st_file_a = private unnamed_addr constant [4 x i8] c"file"
+@.st_line_a = private unnamed_addr constant [4 x i8] c"line"
+@.st_unk_f  = private unnamed_addr constant [7 x i8] c"unknown"
 declare i64  @term_make_float(ptr, double)
 declare double @term_to_double(i64)
 declare i64  @term_is_float(i64)
@@ -317,6 +326,117 @@ swap:
   ret ptr %new_buf
 }
 
+define internal void @bs_write_bits_be(ptr %dst, i64 %dst_bit_off, i64 %val, i64 %nbits) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i1, %body ]
+  %cmp = icmp slt i64 %i, %nbits
+  br i1 %cmp, label %body, label %done
+body:
+  %src_sh0 = sub i64 %nbits, 1
+  %src_sh = sub i64 %src_sh0, %i
+  %bit64 = lshr i64 %val, %src_sh
+  %bit1 = and i64 %bit64, 1
+  %dpos = add i64 %dst_bit_off, %i
+  %dbyte = lshr i64 %dpos, 3
+  %dbit = and i64 %dpos, 7
+  %dsh = sub i64 7, %dbit
+  %dsh8 = trunc i64 %dsh to i8
+  %dp = getelementptr i8, ptr %dst, i64 %dbyte
+  %old = load i8, ptr %dp, align 1
+  %clr_m = shl i8 1, %dsh8
+  %inv_m = xor i8 %clr_m, -1
+  %old_c = and i8 %old, %inv_m
+  %b8 = trunc i64 %bit1 to i8
+  %set_m = shl i8 %b8, %dsh8
+  %new_b = or i8 %old_c, %set_m
+  store i8 %new_b, ptr %dp, align 1
+  %i1 = add i64 %i, 1
+  br label %loop
+done:
+  ret void
+}
+
+define internal void @bs_copy_bits(ptr %dst, i64 %dst_bit_off, ptr %src, i64 %src_bit_off, i64 %nbits) {
+entry:
+  %r0 = and i64 %dst_bit_off, 7
+  %r1 = and i64 %src_bit_off, 7
+  %r2 = and i64 %nbits, 7
+  %r01 = or i64 %r0, %r1
+  %r02 = or i64 %r01, %r2
+  %aligned = icmp eq i64 %r02, 0
+  br i1 %aligned, label %fast, label %slow
+fast:
+  %db = lshr i64 %dst_bit_off, 3
+  %sb = lshr i64 %src_bit_off, 3
+  %nb = lshr i64 %nbits, 3
+  %dp = getelementptr i8, ptr %dst, i64 %db
+  %sp = getelementptr i8, ptr %src, i64 %sb
+  call void @xbeam_memcpy(ptr %dp, ptr %sp, i64 %nb)
+  ret void
+slow:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %slow ], [ %i1, %body ]
+  %cmp = icmp slt i64 %i, %nbits
+  br i1 %cmp, label %body, label %done
+body:
+  %spos = add i64 %src_bit_off, %i
+  %sbyte = lshr i64 %spos, 3
+  %sbit = and i64 %spos, 7
+  %ssh = sub i64 7, %sbit
+  %sp2 = getelementptr i8, ptr %src, i64 %sbyte
+  %sbv = load i8, ptr %sp2, align 1
+  %sbv64 = zext i8 %sbv to i64
+  %sval0 = lshr i64 %sbv64, %ssh
+  %bit1 = and i64 %sval0, 1
+  %dpos = add i64 %dst_bit_off, %i
+  %dbyte = lshr i64 %dpos, 3
+  %dbit = and i64 %dpos, 7
+  %dsh = sub i64 7, %dbit
+  %dsh8 = trunc i64 %dsh to i8
+  %dp2 = getelementptr i8, ptr %dst, i64 %dbyte
+  %old = load i8, ptr %dp2, align 1
+  %clr_m = shl i8 1, %dsh8
+  %inv_m = xor i8 %clr_m, -1
+  %old_c = and i8 %old, %inv_m
+  %b8 = trunc i64 %bit1 to i8
+  %set_m = shl i8 %b8, %dsh8
+  %new_b = or i8 %old_c, %set_m
+  store i8 %new_b, ptr %dp2, align 1
+  %i1 = add i64 %i, 1
+  br label %loop
+done:
+  ret void
+}
+
+define internal i64 @bs_slice_bits(ptr %proc, ptr %src, i64 %bit_off, i64 %nbits) {
+entry:
+  %r0 = and i64 %bit_off, 7
+  %r1 = and i64 %nbits, 7
+  %r01 = or i64 %r0, %r1
+  %aligned = icmp eq i64 %r01, 0
+  br i1 %aligned, label %fast, label %slow
+fast:
+  %boff = lshr i64 %bit_off, 3
+  %blen = lshr i64 %nbits, 3
+  %sp = getelementptr i8, ptr %src, i64 %boff
+  %t0 = call i64 @term_make_bin(ptr %proc, ptr %sp, i64 %blen)
+  ret i64 %t0
+slow:
+  %nbytes0 = add i64 %nbits, 7
+  %nbytes = lshr i64 %nbytes0, 3
+  %pg0 = add i64 %nbytes, 4096
+  %pgs = lshr i64 %pg0, 12
+  %tmp = call ptr @hal_alloc_pages(i64 %pgs, i64 0)
+  call void @xbeam_memset(ptr %tmp, i8 0, i64 %nbytes)
+  call void @bs_copy_bits(ptr %tmp, i64 0, ptr %src, i64 %bit_off, i64 %nbits)
+  %t1 = call i64 @term_make_bitstring(ptr %proc, ptr %tmp, i64 %nbits)
+  call void @hal_free_pages(ptr %tmp, i64 %pgs)
+  ret i64 %t1
+}
+
 define internal i1 @bs_streq(ptr %p, i64 %len, ptr %cp, i64 %clen) {
 entry:
   %le = icmp eq i64 %len, %clen
@@ -353,7 +473,10 @@ entry:
     i64 4,  label %t_yreg
     i64 6,  label %t_int
     i64 74, label %t_lit
+    i64 75, label %t_direct
   ]
+t_direct:
+  ret i64 %val
 t_int:
   %sh = shl i64 %val, 4
   %sm = or i64 %sh, 15
@@ -776,6 +899,8 @@ entry:
   %v7 = alloca i64, align 8
   %bcb_buf_p = alloca ptr, align 8
   %bcb_pgs_p = alloca i64, align 8
+  %cur_line_idx = alloca i64, align 8
+  store i64 0, ptr %cur_line_idx, align 8
   %ap3_nl  = alloca i64, align 8
   %ap3_arr = alloca [16 x i64], align 8
   %from_catch_exc = alloca i64, align 8
@@ -898,7 +1023,7 @@ dispatch:
     i64 121, label %op_bs_test_tail2
     i64 124, label %op_gc_bif1
     i64 125, label %op_gc_bif2
-    i64 129, label %op_is_binary
+    i64 129, label %op_is_bitstr
     i64 131, label %op_bs_test_unit
     i64 132, label %op_bs_match_string
     i64 133, label %op_bs_init_writable
@@ -907,7 +1032,7 @@ dispatch:
     i64 150, label %op_skip1
     i64 151, label %op_skip1
     i64 152, label %op_gc_bif3
-    i64 153, label %op_skip1
+    i64 153, label %op_line
     i64 154, label %op_put_map_assoc
     i64 155, label %op_put_map_exact
     i64 156, label %op_is_map
@@ -937,7 +1062,7 @@ dispatch:
     i64 180, label %op_badrecord
     i64 181, label %op_update_record
     i64 182, label %op_bs_match
-    i64 183, label %op_skip2
+    i64 183, label %op_executable_line
     i64 184, label %op_skip4
   ]
 
@@ -1303,6 +1428,9 @@ do_call_ext:
   %im_atom = load i64, ptr %im_p, align 8
   %if_atom = load i64, ptr %if_p, align 8
   %ia_val  = load i64, ptr %ia_p, align 8
+
+  %tr_c_pid = load i64, ptr %proc, align 8
+  call void @trace_emit_call(i64 %tr_c_pid, i64 %im_atom, i64 %if_atom, i64 %ia_val)
 
   ; Handle erlang:apply/2 and erlang:apply/3 directly (no nested beam_interp_fallback so WAIT/YIELD/TRY work!)
   %is_erl_m = icmp eq i64 %im_atom, 1291
@@ -1908,7 +2036,20 @@ op_is_integer:
   %ii_val = call i64 @eval_src(ptr %proc, ptr %mod, i64 %ii_t, i64 %ii_v)
   %ii_m = and i64 %ii_val, 15
   %ii_ok = icmp eq i64 %ii_m, 15
-  br i1 %ii_ok, label %dispatch, label %fail_lbl_v0
+  br i1 %ii_ok, label %dispatch, label %ii_chk_big
+ii_chk_big:
+  %ii_pt = and i64 %ii_val, 3
+  %ii_isb = icmp eq i64 %ii_pt, 2
+  br i1 %ii_isb, label %ii_hdr, label %fail_lbl_v0
+ii_hdr:
+  %ii_a = and i64 %ii_val, -4
+  %ii_p = inttoptr i64 %ii_a to ptr
+  %ii_h = load i64, ptr %ii_p, align 8
+  %ii_st = and i64 %ii_h, 63
+  %ii_pb = icmp eq i64 %ii_st, 8
+  %ii_nb = icmp eq i64 %ii_st, 12
+  %ii_big = or i1 %ii_pb, %ii_nb
+  br i1 %ii_big, label %dispatch, label %fail_lbl_v0
 
 op_is_float:
   call void @beam_decode_operand(ptr %ip_slot, ptr %t0, ptr %v0)
@@ -2101,8 +2242,31 @@ ibn_h:
   %ibn_p = inttoptr i64 %ibn_a to ptr
   %ibn_hdr = load i64, ptr %ibn_p, align 8
   %ibn_st = and i64 %ibn_hdr, 63
-  %ibn_ok = icmp eq i64 %ibn_st, 32
+  %ibn_isb = icmp eq i64 %ibn_st, 32
+  br i1 %ibn_isb, label %ibn_align, label %fail_lbl_v0
+ibn_align:
+  %ibn_bp = getelementptr i64, ptr %ibn_p, i64 1
+  %ibn_bits = load i64, ptr %ibn_bp, align 8
+  %ibn_rem = and i64 %ibn_bits, 7
+  %ibn_ok = icmp eq i64 %ibn_rem, 0
   br i1 %ibn_ok, label %dispatch, label %fail_lbl_v0
+
+op_is_bitstr:
+  call void @beam_decode_operand(ptr %ip_slot, ptr %t0, ptr %v0)
+  call void @beam_decode_operand(ptr %ip_slot, ptr %t1, ptr %v1)
+  %ibs_t = load i64, ptr %t1, align 8
+  %ibs_v = load i64, ptr %v1, align 8
+  %ibs_val = call i64 @eval_src(ptr %proc, ptr %mod, i64 %ibs_t, i64 %ibs_v)
+  %ibs_pt = and i64 %ibs_val, 3
+  %ibs_b = icmp eq i64 %ibs_pt, 2
+  br i1 %ibs_b, label %ibs_h, label %fail_lbl_v0
+ibs_h:
+  %ibs_a = and i64 %ibs_val, -4
+  %ibs_p = inttoptr i64 %ibs_a to ptr
+  %ibs_hdr = load i64, ptr %ibs_p, align 8
+  %ibs_st = and i64 %ibs_hdr, 63
+  %ibs_ok = icmp eq i64 %ibs_st, 32
+  br i1 %ibs_ok, label %dispatch, label %fail_lbl_v0
 
 op_is_map:
   call void @beam_decode_operand(ptr %ip_slot, ptr %t0, ptr %v0)
@@ -2773,6 +2937,9 @@ op_send:
   %snd_x1p = getelementptr %struct.Process, ptr %proc, i32 0, i32 30, i64 1
   %snd_dest = load i64, ptr %snd_x0p, align 8
   %snd_msg  = load i64, ptr %snd_x1p, align 8
+  %snd_pidp = getelementptr %struct.Process, ptr %proc, i32 0, i32 0
+  %snd_from = load i64, ptr %snd_pidp, align 8
+  call void @trace_emit_send(i64 %snd_from, i64 %snd_dest, i64 %snd_msg)
   %snd_r = call i64 @bif_send_impl(ptr %proc, i64 %snd_dest, i64 %snd_msg)
   store i64 %snd_msg, ptr %snd_x0p, align 8
   br label %dispatch
@@ -2843,6 +3010,11 @@ op_remove_message:
   %rm_has = icmp ne ptr %rm_tgt, null
   br i1 %rm_has, label %rm_unlink, label %rm_done
 rm_unlink:
+  %rm_msgp = getelementptr %struct.Message, ptr %rm_tgt, i32 0, i32 1
+  %rm_msgv = load i64, ptr %rm_msgp, align 8
+  %rm_pidp = getelementptr %struct.Process, ptr %proc, i32 0, i32 0
+  %rm_pidv = load i64, ptr %rm_pidp, align 8
+  call void @trace_emit_recv(i64 %rm_pidv, i64 %rm_msgv)
   %rm_nxt = load ptr, ptr %rm_tgt, align 8
   %rm_is_head = icmp eq ptr %rm_tgt, %rm_head
   br i1 %rm_is_head, label %rm_pop_head, label %rm_find_prev
@@ -3203,9 +3375,71 @@ op_raw_raise:
   store i64 %rr_rsn, ptr %rr_rp, align 8
   br label %handle_exception
 
+op_line:
+  call void @beam_decode_operand(ptr %ip_slot, ptr %t0, ptr %v0)
+  %ln_v = load i64, ptr %v0, align 8
+  store i64 %ln_v, ptr %cur_line_idx, align 8
+  br label %dispatch
+
+op_executable_line:
+  call void @beam_decode_operand(ptr %ip_slot, ptr %t0, ptr %v0)
+  call void @beam_skip_operand(ptr %ip_slot)
+  %eln_v = load i64, ptr %v0, align 8
+  store i64 %eln_v, ptr %cur_line_idx, align 8
+  br label %dispatch
+
 op_build_stacktrace:
+  ; Build real [{Mod, Fun, Arity, [{file, FileStr}, {line, LineNum}]}] in x[0]
+  %bs_lidx = load i64, ptr %cur_line_idx, align 8
+  %bs_fnp = alloca ptr, align 8
+  %bs_flp = alloca i64, align 8
+  %bs_lnum = call i64 @beam_lookup_line(ptr %mod, i64 %bs_lidx, ptr %bs_fnp, ptr %bs_flp)
+  %bs_fn = load ptr, ptr %bs_fnp, align 8
+  %bs_fl = load i64, ptr %bs_flp, align 8
+  ; Build FileStr charlist from bs_fn[0..bs_fl)
+  br label %bs_floop
+bs_floop:
+  %bs_fi = phi i64 [ %bs_fl, %op_build_stacktrace ], [ %bs_fi1, %bs_fbody ]
+  %bs_facc = phi i64 [ 59, %op_build_stacktrace ], [ %bs_facc1, %bs_fbody ]
+  %bs_fc = icmp sgt i64 %bs_fi, 0
+  br i1 %bs_fc, label %bs_fbody, label %bs_fdone
+bs_fbody:
+  %bs_fi1 = sub i64 %bs_fi, 1
+  %bs_fcp = getelementptr i8, ptr %bs_fn, i64 %bs_fi1
+  %bs_fb = load i8, ptr %bs_fcp, align 1
+  %bs_fz = zext i8 %bs_fb to i64
+  %bs_fsh = shl i64 %bs_fz, 4
+  %bs_ft = or i64 %bs_fsh, 15
+  %bs_facc1 = call i64 @term_make_cons(ptr %proc, i64 %bs_ft, i64 %bs_facc)
+  br label %bs_floop
+bs_fdone:
+  %bs_file_a = call i64 @atom_intern(ptr @.st_file_a, i64 4)
+  %bs_line_a = call i64 @atom_intern(ptr @.st_line_a, i64 4)
+  %bs_unk_a  = call i64 @atom_intern(ptr @.st_unk_f, i64 7)
+  %bs_mod_p  = getelementptr %struct.Module, ptr %mod, i32 0, i32 0
+  %bs_mod_a  = load i64, ptr %bs_mod_p, align 8
+  %bs_ln_sh  = shl i64 %bs_lnum, 4
+  %bs_ln_t   = or i64 %bs_ln_sh, 15
+  %bs_t_line = call i64 @make_tuple2(ptr %proc, i64 %bs_line_a, i64 %bs_ln_t)
+  %bs_t_file = call i64 @make_tuple2(ptr %proc, i64 %bs_file_a, i64 %bs_facc)
+  %bs_loc1   = call i64 @term_make_cons(ptr %proc, i64 %bs_t_line, i64 59)
+  %bs_loc2   = call i64 @term_make_cons(ptr %proc, i64 %bs_t_file, i64 %bs_loc1)
+  ; 4-tuple {Mod, unknown, 0, [{file, File}, {line, Line}]}
+  %bs_fr = call ptr @heap_alloc(ptr %proc, i64 5)
+  store i64 256, ptr %bs_fr, align 8 ; 4-tuple
+  %bs_f1 = getelementptr i64, ptr %bs_fr, i64 1
+  %bs_f2 = getelementptr i64, ptr %bs_fr, i64 2
+  %bs_f3 = getelementptr i64, ptr %bs_fr, i64 3
+  %bs_f4 = getelementptr i64, ptr %bs_fr, i64 4
+  store i64 %bs_mod_a, ptr %bs_f1, align 8
+  store i64 %bs_unk_a, ptr %bs_f2, align 8
+  store i64 15, ptr %bs_f3, align 8 ; arity 0
+  store i64 %bs_loc2, ptr %bs_f4, align 8
+  %bs_fri = ptrtoint ptr %bs_fr to i64
+  %bs_frt = or i64 %bs_fri, 2
+  %bs_stk = call i64 @term_make_cons(ptr %proc, i64 %bs_frt, i64 59)
   %bs_x0p = getelementptr %struct.Process, ptr %proc, i32 0, i32 30, i64 0
-  store i64 59, ptr %bs_x0p, align 8
+  store i64 %bs_stk, ptr %bs_x0p, align 8
   br label %dispatch
 
 op_badmatch:
@@ -3655,10 +3889,7 @@ bm_c_bin_do:
   %bb_fits = icmp sle i64 %bb_end, %bm_bitsz
   br i1 %bb_fits, label %bm_c_bin_read, label %bm_cont
 bm_c_bin_read:
-  %bb_boff = lshr i64 %bb_off, 3
-  %bb_blen = lshr i64 %bb_bits, 3
-  %bb_srcp = getelementptr i8, ptr %bm_data, i64 %bb_boff
-  %bb_term = call i64 @term_make_bin(ptr %proc, ptr %bb_srcp, i64 %bb_blen)
+  %bb_term = call i64 @bs_slice_bits(ptr %proc, ptr %bm_data, i64 %bb_off, i64 %bb_bits)
   store i64 %bb_end, ptr %bm_ofp, align 8
   %bb_dt = load i64, ptr %t6, align 8
   %bb_dv = load i64, ptr %v6, align 8
@@ -3714,10 +3945,7 @@ bm_c_gtail:
 bm_c_gtail_do:
   %bgt_off = load i64, ptr %bm_ofp, align 8
   %bgt_rem = sub i64 %bm_bitsz, %bgt_off
-  %bgt_boff = lshr i64 %bgt_off, 3
-  %bgt_blen = lshr i64 %bgt_rem, 3
-  %bgt_srcp = getelementptr i8, ptr %bm_data, i64 %bgt_boff
-  %bgt_term = call i64 @term_make_bin(ptr %proc, ptr %bgt_srcp, i64 %bgt_blen)
+  %bgt_term = call i64 @bs_slice_bits(ptr %proc, ptr %bm_data, i64 %bgt_off, i64 %bgt_rem)
   %bgt_dt2 = load i64, ptr %t6, align 8
   %bgt_dv2 = load i64, ptr %v6, align 8
   call void @store_dst(ptr %proc, i64 %bgt_dt2, i64 %bgt_dv2, i64 %bgt_term)
@@ -3965,13 +4193,15 @@ bcb_bin_copy:
   %bc_bp = inttoptr i64 %bc_ba_addr to ptr
   %bc_bsp = getelementptr i64, ptr %bc_bp, i64 1
   %bc_bits = load i64, ptr %bc_bsp, align 8
-  %bc_bytes = lshr i64 %bc_bits, 3
   %bc_bdata = getelementptr i64, ptr %bc_bp, i64 2
-  %bc_curp = load i64, ptr %bcb_pos, align 8
-  %bc_buf1 = call ptr @bcb_ensure(ptr %bcb_buf_p, ptr %bcb_pgs_p, i64 %bc_curp, i64 %bc_bytes)
-  %bc_dstp = getelementptr i8, ptr %bc_buf1, i64 %bc_curp
-  call void @xbeam_memcpy(ptr %bc_dstp, ptr %bc_bdata, i64 %bc_bytes)
-  %bc_newp = add i64 %bc_curp, %bc_bytes
+  %bc_curbit = load i64, ptr %bcb_pos, align 8
+  %bc_curbyte0 = add i64 %bc_curbit, 7
+  %bc_curbyte = lshr i64 %bc_curbyte0, 3
+  %bc_addbyte0 = add i64 %bc_bits, 15
+  %bc_addbyte = lshr i64 %bc_addbyte0, 3
+  %bc_buf1 = call ptr @bcb_ensure(ptr %bcb_buf_p, ptr %bcb_pgs_p, i64 %bc_curbyte, i64 %bc_addbyte)
+  call void @bs_copy_bits(ptr %bc_buf1, i64 %bc_curbit, ptr %bc_bdata, i64 0, i64 %bc_bits)
+  %bc_newp = add i64 %bc_curbit, %bc_bits
   store i64 %bc_newp, ptr %bcb_pos, align 8
   br label %bcb_cont
 
@@ -3987,11 +4217,14 @@ bcb_do_str:
   br i1 %bc_has_st, label %bcb_str_copy, label %bcb_cont
 bcb_str_copy:
   %bc_ssrc = getelementptr i8, ptr %bc_strt, i64 %bc_soff
-  %bc_scurp = load i64, ptr %bcb_pos, align 8
-  %bc_buf2 = call ptr @bcb_ensure(ptr %bcb_buf_p, ptr %bcb_pgs_p, i64 %bc_scurp, i64 %bc_slen)
-  %bc_sdstp = getelementptr i8, ptr %bc_buf2, i64 %bc_scurp
-  call void @xbeam_memcpy(ptr %bc_sdstp, ptr %bc_ssrc, i64 %bc_slen)
-  %bc_snewp = add i64 %bc_scurp, %bc_slen
+  %bc_scurbit = load i64, ptr %bcb_pos, align 8
+  %bc_scurbyte0 = add i64 %bc_scurbit, 7
+  %bc_scurbyte = lshr i64 %bc_scurbyte0, 3
+  %bc_sadd = add i64 %bc_slen, 2
+  %bc_buf2 = call ptr @bcb_ensure(ptr %bcb_buf_p, ptr %bcb_pgs_p, i64 %bc_scurbyte, i64 %bc_sadd)
+  %bc_sbits = shl i64 %bc_slen, 3
+  call void @bs_copy_bits(ptr %bc_buf2, i64 %bc_scurbit, ptr %bc_ssrc, i64 0, i64 %bc_sbits)
+  %bc_snewp = add i64 %bc_scurbit, %bc_sbits
   store i64 %bc_snewp, ptr %bcb_pos, align 8
   br label %bcb_cont
 
@@ -4010,17 +4243,28 @@ bcb_do_int:
   %bci_sz = ashr i64 %bci_sztm, 4
   %bci_unit = load i64, ptr %v4, align 8
   %bci_bits = mul i64 %bci_sz, %bci_unit
-  %bci_nbytes = lshr i64 %bci_bits, 3
   %bci_ft = load i64, ptr %t7, align 8
   %bci_fv = load i64, ptr %v7, align 8
   %bci_flags = call i64 @bs_parse_flags(ptr %proc, ptr %mod, i64 %bci_ft, i64 %bci_fv)
   %bci_lflg = and i64 %bci_flags, 2
   %bci_is_le = icmp ne i64 %bci_lflg, 0
-  %bci_p0 = load i64, ptr %bcb_pos, align 8
-  %bci_buf = call ptr @bcb_ensure(ptr %bcb_buf_p, ptr %bcb_pgs_p, i64 %bci_p0, i64 %bci_nbytes)
+  %bci_pbit = load i64, ptr %bcb_pos, align 8
+  %bci_pbyte0 = add i64 %bci_pbit, 7
+  %bci_pbyte = lshr i64 %bci_pbyte0, 3
+  %bci_addb0 = add i64 %bci_bits, 15
+  %bci_addb = lshr i64 %bci_addb0, 3
+  %bci_buf = call ptr @bcb_ensure(ptr %bcb_buf_p, ptr %bcb_pgs_p, i64 %bci_pbyte, i64 %bci_addb)
+  %bci_r0 = and i64 %bci_pbit, 7
+  %bci_r1 = and i64 %bci_bits, 7
+  %bci_r01 = or i64 %bci_r0, %bci_r1
+  %bci_byte_aligned = icmp eq i64 %bci_r01, 0
+  br i1 %bci_byte_aligned, label %bci_fast_init, label %bci_bit_path
+bci_fast_init:
+  %bci_p0 = lshr i64 %bci_pbit, 3
+  %bci_nbytes = lshr i64 %bci_bits, 3
   br label %bci_loop
 bci_loop:
-  %bcii = phi i64 [ 0, %bcb_do_int ], [ %bcii_n, %bci_body ]
+  %bcii = phi i64 [ 0, %bci_fast_init ], [ %bcii_n, %bci_body ]
   %bci_c = icmp slt i64 %bcii, %bci_nbytes
   br i1 %bci_c, label %bci_body, label %bci_done
 bci_body:
@@ -4035,8 +4279,11 @@ bci_body:
   store i8 %bci_b8, ptr %bci_dp, align 1
   %bcii_n = add i64 %bcii, 1
   br label %bci_loop
+bci_bit_path:
+  call void @bs_write_bits_be(ptr %bci_buf, i64 %bci_pbit, i64 %bci_val, i64 %bci_bits)
+  br label %bci_done
 bci_done:
-  %bci_p1 = add i64 %bci_p0, %bci_nbytes
+  %bci_p1 = add i64 %bci_pbit, %bci_bits
   store i64 %bci_p1, ptr %bcb_pos, align 8
   br label %bcb_cont
 
@@ -4049,15 +4296,14 @@ bcb_do_utf8:
   %bcu_vv = load i64, ptr %v5, align 8
   %bcu_term = call i64 @eval_src(ptr %proc, ptr %mod, i64 %bcu_vt, i64 %bcu_vv)
   %bcu_cp = ashr i64 %bcu_term, 4
-  %bcu_p0 = load i64, ptr %bcb_pos, align 8
+  %bcu_pbit = load i64, ptr %bcb_pos, align 8
+  %bcu_p0 = lshr i64 %bcu_pbit, 3
   %bcu_buf = call ptr @bcb_ensure(ptr %bcb_buf_p, ptr %bcb_pgs_p, i64 %bcu_p0, i64 4)
   %bcu_lt80 = icmp ult i64 %bcu_cp, 128
   br i1 %bcu_lt80, label %bcu_1, label %bcu_2
 bcu_1:
-  %bcu_b0 = trunc i64 %bcu_cp to i8
-  %bcu_dp0 = getelementptr i8, ptr %bcu_buf, i64 %bcu_p0
-  store i8 %bcu_b0, ptr %bcu_dp0, align 1
-  %bcu_p1 = add i64 %bcu_p0, 1
+  call void @bs_write_bits_be(ptr %bcu_buf, i64 %bcu_pbit, i64 %bcu_cp, i64 8)
+  %bcu_p1 = add i64 %bcu_pbit, 8
   store i64 %bcu_p1, ptr %bcb_pos, align 8
   br label %bcb_cont
 bcu_2:
@@ -4065,14 +4311,10 @@ bcu_2:
   %bcu_hi = or i64 %bcu_hi0, 192
   %bcu_lo0 = and i64 %bcu_cp, 63
   %bcu_lo = or i64 %bcu_lo0, 128
-  %bcu_2a = trunc i64 %bcu_hi to i8
-  %bcu_2b = trunc i64 %bcu_lo to i8
-  %bcu_dp2a = getelementptr i8, ptr %bcu_buf, i64 %bcu_p0
-  %bcu_p2x = add i64 %bcu_p0, 1
-  %bcu_dp2b = getelementptr i8, ptr %bcu_buf, i64 %bcu_p2x
-  store i8 %bcu_2a, ptr %bcu_dp2a, align 1
-  store i8 %bcu_2b, ptr %bcu_dp2b, align 1
-  %bcu_p2 = add i64 %bcu_p0, 2
+  %bcu_hi_sh = shl i64 %bcu_hi, 8
+  %bcu_u16 = or i64 %bcu_hi_sh, %bcu_lo
+  call void @bs_write_bits_be(ptr %bcu_buf, i64 %bcu_pbit, i64 %bcu_u16, i64 16)
+  %bcu_p2 = add i64 %bcu_pbit, 16
   store i64 %bcu_p2, ptr %bcb_pos, align 8
   br label %bcb_cont
 
@@ -4081,10 +4323,10 @@ bcb_cont:
   br label %bcb_loop
 
 bcb_done:
-  %bcb_final_len = load i64, ptr %bcb_pos, align 8
+  %bcb_final_bits = load i64, ptr %bcb_pos, align 8
   %bcb_final_buf = load ptr, ptr %bcb_buf_p, align 8
   %bcb_final_pgs = load i64, ptr %bcb_pgs_p, align 8
-  %bcb_res = call i64 @term_make_bin(ptr %proc, ptr %bcb_final_buf, i64 %bcb_final_len)
+  %bcb_res = call i64 @term_make_bitstring(ptr %proc, ptr %bcb_final_buf, i64 %bcb_final_bits)
   call void @hal_free_pages(ptr %bcb_final_buf, i64 %bcb_final_pgs)
   call void @store_dst(ptr %proc, i64 %bcb_dt, i64 %bcb_dv, i64 %bcb_res)
   br label %dispatch

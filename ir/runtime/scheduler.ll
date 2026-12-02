@@ -133,6 +133,8 @@ declare void @proc_exit(ptr %proc, i64 %reason)
 ; =============================================================================
 
 @g_num_scheds      = global i64 1, align 8
+@g_dirty_cpu_scheds = global i64 1, align 8
+@g_dirty_io_scheds  = global i64 10, align 8
 @g_schedulers      = global [64 x %struct.Scheduler] zeroinitializer, align 8
 @g_node_sched_ptrs = global [64 x [64 x ptr]] zeroinitializer, align 8
 @g_node_sched_cnts = global [64 x i64] zeroinitializer, align 8
@@ -217,6 +219,18 @@ entry:
   ret i64 %n
 }
 
+define i64 @sched_dirty_cpu_count() #0 {
+entry:
+  %n = load i64, ptr @g_dirty_cpu_scheds, align 8
+  ret i64 %n
+}
+
+define i64 @sched_dirty_io_count() #0 {
+entry:
+  %n = load i64, ptr @g_dirty_io_scheds, align 8
+  ret i64 %n
+}
+
 define ptr @sched_get(i64 %sched_id) #0 {
 entry:
   %n = load i64, ptr @g_num_scheds, align 8
@@ -246,6 +260,8 @@ clamp:
   %gt64 = icmp sgt i64 %c1, 64
   %ns = select i1 %gt64, i64 64, i64 %c1
   store i64 %ns, ptr @g_num_scheds, align 8
+  store i64 %ns, ptr @g_dirty_cpu_scheds, align 8
+  store i64 10, ptr @g_dirty_io_scheds, align 8
 
   ; Zero scheduler array and per-node scheduler count array
   call void @rt_memzero(ptr @g_schedulers, i64 7168)

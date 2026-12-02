@@ -66,11 +66,18 @@ make test-couchdb             # Append-only .couch DB (:5984) + MVCC _rev + MapR
 make test-emqx-mqtt           # MQTT 3.1.1 binary broker (:1883) + QoS 0/1 + wildcards + RETAIN
 make test-cowboy-ws           # HTTP/1.1 + RFC 6455 WebSockets + SHA-1 handshake + rooms
 make test-membrane            # Elixir Membrane audio DSP pipeline (Tone->Gain->Meter->WAV)
+make test-roadmap             # Bignums, SHA-256/512, HMAC, AES-CTR/CBC, ETS match-specs, GC, dirty scheds
+make test-dist                # 2-node Distributed Erlang cluster across 2 live xbeam OS processes
+make test-repl                # Interactive OTP 28 Erlang shell (erl_scan/erl_parse/erl_eval)
+make test-unikernel-net       # Live HTTP server inside bare-metal ARM64 HVF unikernel via VirtIO-Net!
 ```
 
 ## Verified Results
 
-- **100% Pure LLVM IR**: 15 `.ll` files (~29,485 lines) + 2 linker scripts (`.ld`), zero C/C++/Rust/Zig/.s files (`make verify-pure-ir` & `./tests/audit.sh` pass).
+- **100% Pure LLVM IR**: 21 `.ll` files (~40,278 lines) + 2 linker scripts (`.ld`), zero C/C++/Rust/Zig/.s files (`make verify-pure-ir` & `./tests/audit.sh` pass).
+- **Bare-Metal ARM64 HVF Unikernel HTTP Server (`make test-unikernel-net`)**: Serves live `HTTP/1.1 200 OK` over pure LLVM IR VirtIO-MMIO Net + Ethernet/ARP/IPv4/TCP + in-memory RAMFS inside Apple Hypervisor (`qemu-system-aarch64 -M virt -accel hvf`) with native ARM64 JIT.
+- **Full BEAM/OTP Roadmap Suite (`make test-roadmap`)**: Arbitrary-precision signed bignums (`50!`, `2^100`), FIPS 180-4 SHA-256/SHA-512, RFC 4231 HMAC, FIPS 197 AES-128/256 CTR/CBC, `math:*`, ETS match-specs, unaligned 3/5/7/9-bit bitstrings, reclaiming Cheney copying GC + ref-counted `ProcBin`, `Line` stacktraces, native ARM64/x86_64 FP JIT, and dirty scheduler pools.
+- **Multi-Node Distributed Erlang (`make test-dist`) & Interactive REPL (`make test-repl`)**: Cookie-authenticated TCP+ETF clustering (remote send, RPC, remote spawn across 2 live `xbeam` OS processes) and OTP 28 `erl_eval` interactive shell.
 - **Membrane Multimedia Pipeline (`make test-membrane`)**: 4-stage Elixir demand-driven audio DSP pipeline (`ToneSource` -> `GainFilter` -> `MeterFilter` -> `WavSink`) processing 4,000 `s16le` PCM samples and writing a valid 8,044-byte RIFF/WAVE `.wav` file verified by Python `wave` stdlib natively on `xbeam --smp 4 --numa 2`.
 - **Self-Hosting OTP 28 Compiler (`make test-selfhost-compiler`)**: Runs real OTP 28 `erl_scan`, `erl_parse`, `compile:forms/2`, and `code:load_binary/3` live hot code reload natively inside `xbeam` under full ARM64 JIT (`mods=8 funcs=69 entries=3042`; emitted `.beam` verified on real OTP 28 `erl`).
 - **Elixir Broadway + Oban (`make test-broadway-oban`)**: Demand-driven GenStage pipeline (`Producer` -> 4 `Processors` -> `Batcher`, 100 events / 10 batches) + Oban job queue (delayed `send_after` jobs, backoff retries, dead-letter `discarded`).

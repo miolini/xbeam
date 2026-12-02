@@ -45,6 +45,10 @@ declare void @hal_free_pages(ptr, i64)
 declare void @hal_putc(i8)
 declare i64  @hal_write(ptr, i64)
 declare ptr  @numa_alloc_pages(i64, i64)
+declare i64  @gc_reclaim_copy(ptr, i64, i64)
+declare i64  @bignum_cmp(i64, i64)
+declare void @bignum_print(i64)
+declare i64  @bignum_to_chars(i64, i64, ptr, i64)
 
 ; =============================================================================
 ; Memory Utilities (no libc dependency — works on bare-metal unikernels)
@@ -321,7 +325,7 @@ fast_alloc:
 do_gc:
   %arity_p = getelementptr %struct.Process, ptr %proc, i32 0, i32 15
   %live_x = load i64, ptr %arity_p, align 8
-  %gc_rc = call i64 @gc_collect(ptr %proc, i64 %words, i64 %live_x)
+  %gc_rc = call i64 @gc_collect_legacy(ptr %proc, i64 %words, i64 %live_x)
   %htop2 = load ptr, ptr %htop_p, align 8
   %htop2_i = ptrtoint ptr %htop2 to i64
   %next2_i = add i64 %htop2_i, %bytes
@@ -407,6 +411,12 @@ do_copy_boxed:
 ; Cheney copying collector: copies stack + live roots into a fresh NUMA-local heap
 define i64 @gc_collect(ptr %proc, i64 %need_words, i64 %live_x) {
 entry:
+  %rc = call i64 @gc_reclaim_copy(ptr %proc, i64 %live_x, i64 %need_words)
+  ret i64 %rc
+}
+
+define internal i64 @gc_collect_legacy(ptr %proc, i64 %need_words, i64 %live_x) {
+entry:
   %heap_p    = getelementptr %struct.Process, ptr %proc, i32 0, i32 4
   %htop_p    = getelementptr %struct.Process, ptr %proc, i32 0, i32 5
   %stop_p    = getelementptr %struct.Process, ptr %proc, i32 0, i32 6
@@ -490,18 +500,44 @@ define double @term_to_double(i64 %term) {
 entry:
   %im1 = and i64 %term, 15
   %is_small = icmp eq i64 %im1, 15
-  br i1 %is_small, label %from_small, label %from_float
+  br i1 %is_small, label %from_small, label %from_boxed
 from_small:
   %iv = ashr i64 %term, 4
   %dv = sitofp i64 %iv to double
   ret double %dv
-from_float:
+from_boxed:
   %addr = and i64 %term, -4
   %p = inttoptr i64 %addr to ptr
+  %hdr = load i64, ptr %p, align 8
+  %st = and i64 %hdr, 63
+  %is_f = icmp eq i64 %st, 24
+  br i1 %is_f, label %from_float, label %from_big
+from_float:
   %vp = getelementptr i64, ptr %p, i64 1
   %bits = load i64, ptr %vp, align 8
   %fv = bitcast i64 %bits to double
   ret double %fv
+from_big:
+  %nlimbs = lshr i64 %hdr, 6
+  br label %bloop
+bloop:
+  %bi = phi i64 [ %nlimbs, %from_big ], [ %bi1, %bbody ]
+  %acc = phi double [ 0.0, %from_big ], [ %acc1, %bbody ]
+  %bc = icmp sgt i64 %bi, 0
+  br i1 %bc, label %bbody, label %bdone
+bbody:
+  %lp = getelementptr i64, ptr %p, i64 %bi
+  %lv = load i64, ptr %lp, align 8
+  %lfp = uitofp i64 %lv to double
+  %acc_sh = fmul double %acc, 0x43F0000000000000 ; 2^64
+  %acc1 = fadd double %acc_sh, %lfp
+  %bi1 = sub i64 %bi, 1
+  br label %bloop
+bdone:
+  %is_neg = icmp eq i64 %st, 12
+  %nacc = fneg double %acc
+  %res = select i1 %is_neg, double %nacc, double %acc
+  ret double %res
 }
 
 define i64 @term_is_float(i64 %term) {
@@ -525,10 +561,25 @@ define i64 @term_is_number(i64 %term) {
 entry:
   %im1 = and i64 %term, 15
   %is_s = icmp eq i64 %im1, 15
-  br i1 %is_s, label %yes, label %chk_f
-chk_f:
-  %f = call i64 @term_is_float(i64 %term)
-  ret i64 %f
+  br i1 %is_s, label %yes, label %chk_box
+chk_box:
+  %pt = and i64 %term, 3
+  %is_b = icmp eq i64 %pt, 2
+  br i1 %is_b, label %chk_hdr, label %no
+chk_hdr:
+  %a = and i64 %term, -4
+  %p = inttoptr i64 %a to ptr
+  %hdr = load i64, ptr %p, align 8
+  %st = and i64 %hdr, 63
+  %is_f = icmp eq i64 %st, 24
+  %is_pb = icmp eq i64 %st, 8
+  %is_nb = icmp eq i64 %st, 12
+  %ok0 = or i1 %is_f, %is_pb
+  %ok = or i1 %ok0, %is_nb
+  %r = zext i1 %ok to i64
+  ret i64 %r
+no:
+  ret i64 0
 yes:
   ret i64 1
 }
@@ -571,6 +622,51 @@ do_zero:
   call void @xbeam_memset(ptr %dp, i8 0, i64 %byte_len)
   br label %ret_bin
 ret_bin:
+  %pi = ptrtoint ptr %p to i64
+  %boxed = or i64 %pi, 2
+  ret i64 %boxed
+}
+
+define i64 @term_make_bitstring(ptr %proc, ptr %data, i64 %bit_len) {
+entry:
+  %bl0 = add i64 %bit_len, 7
+  %byte_len = lshr i64 %bl0, 3
+  %words_data = add i64 %byte_len, 7
+  %wd = lshr i64 %words_data, 3
+  %arity = add i64 %wd, 1
+  %total_words = add i64 %arity, 1
+  %p = call ptr @heap_alloc(ptr %proc, i64 %total_words)
+  %shl = shl i64 %arity, 6
+  %hdr = or i64 %shl, 32
+  store i64 %hdr, ptr %p, align 8
+  %bp = getelementptr i64, ptr %p, i64 1
+  store i64 %bit_len, ptr %bp, align 8
+  %has_data = icmp sgt i64 %byte_len, 0
+  br i1 %has_data, label %copy, label %ret_bs
+copy:
+  %dp = getelementptr i64, ptr %p, i64 2
+  %has_src = icmp ne ptr %data, null
+  br i1 %has_src, label %do_copy, label %do_zero
+do_copy:
+  call void @xbeam_memcpy(ptr %dp, ptr %data, i64 %byte_len)
+  ; Mask off unused trailing bits in last byte for canonical equality
+  %rem_bits = and i64 %bit_len, 7
+  %has_rem = icmp ne i64 %rem_bits, 0
+  br i1 %has_rem, label %mask_last, label %ret_bs
+mask_last:
+  %last_idx = sub i64 %byte_len, 1
+  %last_p = getelementptr i8, ptr %dp, i64 %last_idx
+  %last_b = load i8, ptr %last_p, align 1
+  %sh_m = sub i64 8, %rem_bits
+  %sh_m8 = trunc i64 %sh_m to i8
+  %mask = shl i8 -1, %sh_m8
+  %masked = and i8 %last_b, %mask
+  store i8 %masked, ptr %last_p, align 1
+  br label %ret_bs
+do_zero:
+  call void @xbeam_memset(ptr %dp, i8 0, i64 %byte_len)
+  br label %ret_bs
+ret_bs:
   %pi = ptrtoint ptr %p to i64
   %boxed = or i64 %pi, 2
   ret i64 %boxed
@@ -696,6 +792,15 @@ same_rank:
   ]
 
 cmp_nums:
+  %af = call i64 @term_is_float(i64 %a)
+  %bf = call i64 @term_is_float(i64 %b)
+  %any_f0 = or i64 %af, %bf
+  %any_f = icmp ne i64 %any_f0, 0
+  br i1 %any_f, label %cmp_nums_dbl, label %cmp_nums_big
+cmp_nums_big:
+  %bc = call i64 @bignum_cmp(i64 %a, i64 %b)
+  ret i64 %bc
+cmp_nums_dbl:
   %da = call double @term_to_double(i64 %a)
   %db = call double @term_to_double(i64 %b)
   %flt = fcmp olt double %da, %db
@@ -903,6 +1008,16 @@ eq_boxed:
   br i1 %hdr_ne, label %no, label %same_hdr
 same_hdr:
   %st = and i64 %hdra, 63
+  %is_pb = icmp eq i64 %st, 8
+  %is_nb = icmp eq i64 %st, 12
+  %is_big = or i1 %is_pb, %is_nb
+  br i1 %is_big, label %eq_big, label %chk_tup
+eq_big:
+  %bc_eq = call i64 @bignum_cmp(i64 %a, i64 %b)
+  %b_is_eq = icmp eq i64 %bc_eq, 0
+  %b_res = zext i1 %b_is_eq to i64
+  ret i64 %b_res
+chk_tup:
   %is_tup = icmp eq i64 %st, 0
   br i1 %is_tup, label %eq_tup, label %chk_float
 eq_tup:
@@ -1277,11 +1392,23 @@ p_boxed:
   %st = and i64 %hdr, 63
   switch i64 %st, label %p_bin [
     i64 0,  label %p_tuple
+    i64 8,  label %p_big
+    i64 12, label %p_big
     i64 16, label %p_ref
     i64 20, label %p_fun
     i64 24, label %p_float
     i64 44, label %p_map
   ]
+p_big:
+  %pbig_buf = alloca [4096 x i8], align 1
+  %pbig_len = call i64 @bignum_to_chars(i64 %term, i64 10, ptr %pbig_buf, i64 4096)
+  %pbig_ok = icmp sgt i64 %pbig_len, 0
+  br i1 %pbig_ok, label %p_big_w, label %p_big_done
+p_big_w:
+  call i64 @hal_write(ptr %pbig_buf, i64 %pbig_len)
+  br label %p_big_done
+p_big_done:
+  ret void
 p_tuple:
   call void @hal_putc(i8 123) ; '{'
   %tarity = lshr i64 %hdr, 6

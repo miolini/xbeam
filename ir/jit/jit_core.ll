@@ -1351,6 +1351,113 @@ entry:
   ret i64 %rc
 }
 
+; Raise error:badarith on proc
+define void @jit_helper_raise_badarith(ptr %proc) {
+entry:
+  %ec_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 16
+  %er_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 17
+  store i64 203, ptr %ec_p, align 8   ; 'error'
+  store i64 395, ptr %er_p, align 8   ; 'badarith'
+  ret void
+}
+
+; Box raw IEEE-754 double bits onto process heap and return tagged BOXED term (ptr | 2)
+define i64 @jit_helper_box_float(ptr %proc, i64 %bits) {
+entry:
+  %mem = call ptr @heap_alloc(ptr %proc, i64 2)
+  ; Header: arity=1, subtag=TAG_HEADER_FLOAT (0x18) => (1 << 6) | 0x18 = 88
+  store i64 88, ptr %mem, align 8
+  %vp = getelementptr i64, ptr %mem, i64 1
+  store i64 %bits, ptr %vp, align 8
+  %mi = ptrtoint ptr %mem to i64
+  %tagged = or i64 %mi, 2
+  ret i64 %tagged
+}
+
+; Slow-path fconv: converts small-int, boxed float, or boxed bignum into proc->fregs[fr_idx].
+; Returns 1 on success, 0 on badarith (sets proc->exc_class/reason).
+define i64 @jit_helper_fconv_slow(ptr %proc, i64 %term, i64 %fr_idx) {
+entry:
+  %fr_ok = icmp ult i64 %fr_idx, 16
+  br i1 %fr_ok, label %chk_small, label %badarith
+
+chk_small:
+  %t4 = and i64 %term, 15
+  %is_small = icmp eq i64 %t4, 15
+  br i1 %is_small, label %do_small, label %chk_boxed
+
+do_small:
+  %sv = ashr i64 %term, 4
+  %fd = sitofp i64 %sv to double
+  %fp_s = getelementptr %struct.Process, ptr %proc, i64 0, i32 31, i64 %fr_idx
+  store double %fd, ptr %fp_s, align 8
+  ret i64 1
+
+chk_boxed:
+  %t2 = and i64 %term, 3
+  %is_box = icmp eq i64 %t2, 2
+  br i1 %is_box, label %load_hdr, label %badarith
+
+load_hdr:
+  %raw = sub i64 %term, 2
+  %hp = inttoptr i64 %raw to ptr
+  %hdr = load i64, ptr %hp, align 8
+  %subtag = and i64 %hdr, 63
+  %is_flt = icmp eq i64 %subtag, 24   ; TAG_HEADER_FLOAT = 0x18
+  br i1 %is_flt, label %do_float, label %chk_big
+
+do_float:
+  %dp = getelementptr double, ptr %hp, i64 1
+  %dv = load double, ptr %dp, align 8
+  %fp_f = getelementptr %struct.Process, ptr %proc, i64 0, i32 31, i64 %fr_idx
+  store double %dv, ptr %fp_f, align 8
+  ret i64 1
+
+chk_big:
+  %btag = and i64 %hdr, 59            ; 0x3B
+  %is_big = icmp eq i64 %btag, 8      ; POS_BIG (0x08) or NEG_BIG (0x0C)
+  br i1 %is_big, label %do_big_init, label %badarith
+
+do_big_init:
+  %nlimbs = lshr i64 %hdr, 6
+  br label %big_loop
+
+big_loop:
+  %i = phi i64 [ %nlimbs, %do_big_init ], [ %i_dec, %big_step ]
+  %acc = phi double [ 0.0, %do_big_init ], [ %acc_next, %big_step ]
+  %more = icmp sgt i64 %i, 0
+  br i1 %more, label %big_step, label %big_done
+
+big_step:
+  %i_dec = sub i64 %i, 1
+  %lidx = add i64 %i_dec, 1
+  %lp = getelementptr i64, ptr %hp, i64 %lidx
+  %limb = load i64, ptr %lp, align 8
+  %limb_d = uitofp i64 %limb to double
+  %scaled = fmul double %acc, 0x43F0000000000000 ; 2^64
+  %acc_next = fadd double %scaled, %limb_d
+  br label %big_loop
+
+big_done:
+  %is_neg = icmp eq i64 %subtag, 12   ; TAG_HEADER_NEG_BIG = 0x0C
+  %neg_acc = fneg double %acc
+  %res_d = select i1 %is_neg, double %neg_acc, double %acc
+  ; Check finite (not Inf/NaN)
+  %rbits = bitcast double %res_d to i64
+  %exp_bits = and i64 %rbits, 9218868437227405312 ; 0x7FF0000000000000
+  %is_bad = icmp eq i64 %exp_bits, 9218868437227405312
+  br i1 %is_bad, label %badarith, label %store_big
+
+store_big:
+  %fp_b = getelementptr %struct.Process, ptr %proc, i64 0, i32 31, i64 %fr_idx
+  store double %res_d, ptr %fp_b, align 8
+  ret i64 1
+
+badarith:
+  call void @jit_helper_raise_badarith(ptr %proc)
+  ret i64 0
+}
+
 ; Classify a 2-arg BIF import for fast-path inline small-int arithmetic:
 ; Returns: 1 = erlang:'+', 2 = erlang:'-', 3 = erlang:'*', 0 = other
 define i64 @jit_classify_bif2(ptr %mod, i64 %import_idx) {

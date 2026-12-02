@@ -10,6 +10,8 @@ examples/couchdb/ebin/
 examples/broadway_oban/ebin/
 examples/selfhost_compiler/ebin/
 examples/membrane/ebin/
+examples/dist_erlang/ebin/
+examples/repl/ebin/
 benchmarks/*.beam
 *.o
 *.bc

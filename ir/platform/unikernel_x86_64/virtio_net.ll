@@ -1,0 +1,1295 @@
+; ============================================================================
+; xbeam Bare-Metal x86_64 VirtIO-PCI Net + Ethernet/ARP/IPv4/TCP Stack
+; Pure LLVM IR (LLVM 23 opaque pointers)
+; Scans PCI (0xCF8/0xCFC) for 0x1AF4:0x1000/0x1041 (VirtIO-Net Legacy BAR0)
+; Guest IP: 10.0.2.15 (QEMU SLIRP user networking)
+; ============================================================================
+
+target triple = "x86_64-unknown-none-elf"
+target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+
+declare ptr  @hal_alloc_pages(i64, i64)
+declare i64  @hal_time_ns()
+declare void @hal_yield()
+declare ptr  @memcpy(ptr, ptr, i64)
+declare ptr  @memset(ptr, i32, i64)
+
+; ----------------------------------------------------------------------------
+; Global VirtIO-PCI & Network State
+; ----------------------------------------------------------------------------
+@g_net_lock        = internal global i64 0, align 8
+@g_vnet_probed     = internal global i64 0, align 8
+@g_vnet_ready      = internal global i64 0, align 8
+@g_vnet_iobase     = internal global i16 0, align 2
+@g_rx_qsize        = internal global i16 16, align 2
+@g_tx_qsize        = internal global i16 16, align 2
+
+@g_our_mac         = internal global [6 x i8] zeroinitializer, align 1
+@g_listen_port     = internal global i16 0, align 2
+@g_tcp_isn         = internal global i32 65536, align 4
+@g_ip_id           = internal global i16 1, align 2
+
+@g_rx_desc         = internal global ptr null, align 8
+@g_rx_avail        = internal global ptr null, align 8
+@g_rx_used         = internal global ptr null, align 8
+@g_rx_bufs         = internal global ptr null, align 8
+@g_rx_last_used    = internal global i16 0, align 2
+
+@g_tx_desc         = internal global ptr null, align 8
+@g_tx_avail        = internal global ptr null, align 8
+@g_tx_used         = internal global ptr null, align 8
+@g_tx_bufs         = internal global ptr null, align 8
+@g_tx_next         = internal global i16 0, align 2
+
+@g_tx_frame        = internal global [1600 x i8] zeroinitializer, align 8
+
+@g_conn_state      = internal global [8 x i64] zeroinitializer, align 8
+@g_conn_rmac       = internal global [8 x [6 x i8]] zeroinitializer, align 1
+@g_conn_rip        = internal global [8 x i32] zeroinitializer, align 4
+@g_conn_rport      = internal global [8 x i16] zeroinitializer, align 2
+@g_conn_lport      = internal global [8 x i16] zeroinitializer, align 2
+@g_conn_seq        = internal global [8 x i32] zeroinitializer, align 4
+@g_conn_ack        = internal global [8 x i32] zeroinitializer, align 4
+@g_conn_rx_buf     = internal global [8 x [8192 x i8]] zeroinitializer, align 8
+@g_conn_rx_head    = internal global [8 x i64] zeroinitializer, align 8
+@g_conn_rx_tail    = internal global [8 x i64] zeroinitializer, align 8
+@g_conn_fin        = internal global [8 x i64] zeroinitializer, align 8
+
+; ----------------------------------------------------------------------------
+; Port I/O, Spinlock, Byte-Order & Checksum Helpers
+; ----------------------------------------------------------------------------
+
+define internal void @pio_outb(i16 %port, i8 %val) {
+  call void asm sideeffect "outb $0, $1", "{al},{dx}"(i8 %val, i16 %port)
+  ret void
+}
+
+define internal i8 @pio_inb(i16 %port) {
+  %v = call i8 asm sideeffect "inb $1, $0", "={al},{dx}"(i16 %port)
+  ret i8 %v
+}
+
+define internal void @pio_outw(i16 %port, i16 %val) {
+  call void asm sideeffect "outw $0, $1", "{ax},{dx}"(i16 %val, i16 %port)
+  ret void
+}
+
+define internal i16 @pio_inw(i16 %port) {
+  %v = call i16 asm sideeffect "inw $1, $0", "={ax},{dx}"(i16 %port)
+  ret i16 %v
+}
+
+define internal void @pio_outl(i16 %port, i32 %val) {
+  call void asm sideeffect "outl $0, $1", "{eax},{dx}"(i32 %val, i16 %port)
+  ret void
+}
+
+define internal i32 @pio_inl(i16 %port) {
+  %v = call i32 asm sideeffect "inl $1, $0", "={eax},{dx}"(i16 %port)
+  ret i32 %v
+}
+
+define internal i32 @pci_cfg_read32(i32 %dev, i32 %reg) {
+entry:
+  %dsh = shl i32 %dev, 11
+  %rmask = and i32 %reg, 252
+  %a1 = or i32 -2147483648, %dsh ; 0x80000000 | (dev << 11)
+  %addr = or i32 %a1, %rmask
+  call void @pio_outl(i16 3320, i32 %addr) ; 0xCF8
+  %v = call i32 @pio_inl(i16 3324)         ; 0xCFC
+  ret i32 %v
+}
+
+define internal void @pci_cfg_write32(i32 %dev, i32 %reg, i32 %val) {
+entry:
+  %dsh = shl i32 %dev, 11
+  %rmask = and i32 %reg, 252
+  %a1 = or i32 -2147483648, %dsh
+  %addr = or i32 %a1, %rmask
+  call void @pio_outl(i16 3320, i32 %addr)
+  call void @pio_outl(i16 3324, i32 %val)
+  ret void
+}
+
+define internal void @net_lock() {
+entry:
+  br label %try
+
+try:
+  %r = cmpxchg ptr @g_net_lock, i64 0, i64 1 acquire monotonic
+  %ok = extractvalue { i64, i1 } %r, 1
+  br i1 %ok, label %done, label %spin
+
+spin:
+  call void asm sideeffect "pause", ""()
+  br label %try
+
+done:
+  ret void
+}
+
+define internal void @net_unlock() {
+entry:
+  store atomic i64 0, ptr @g_net_lock release, align 8
+  ret void
+}
+
+define internal i16 @get_be16(ptr %p) {
+entry:
+  %p1 = getelementptr i8, ptr %p, i64 1
+  %b0 = load i8, ptr %p, align 1
+  %b1 = load i8, ptr %p1, align 1
+  %h = zext i8 %b0 to i16
+  %l = zext i8 %b1 to i16
+  %hs = shl i16 %h, 8
+  %v = or i16 %hs, %l
+  ret i16 %v
+}
+
+define internal void @put_be16(ptr %p, i16 %v) {
+entry:
+  %hi = lshr i16 %v, 8
+  %b0 = trunc i16 %hi to i8
+  %b1 = trunc i16 %v to i8
+  %p1 = getelementptr i8, ptr %p, i64 1
+  store i8 %b0, ptr %p, align 1
+  store i8 %b1, ptr %p1, align 1
+  ret void
+}
+
+define internal i32 @get_be32(ptr %p) {
+entry:
+  %p1 = getelementptr i8, ptr %p, i64 1
+  %p2 = getelementptr i8, ptr %p, i64 2
+  %p3 = getelementptr i8, ptr %p, i64 3
+  %b0 = load i8, ptr %p, align 1
+  %b1 = load i8, ptr %p1, align 1
+  %b2 = load i8, ptr %p2, align 1
+  %b3 = load i8, ptr %p3, align 1
+  %z0 = zext i8 %b0 to i32
+  %z1 = zext i8 %b1 to i32
+  %z2 = zext i8 %b2 to i32
+  %z3 = zext i8 %b3 to i32
+  %s0 = shl i32 %z0, 24
+  %s1 = shl i32 %z1, 16
+  %s2 = shl i32 %z2, 8
+  %a01 = or i32 %s0, %s1
+  %a23 = or i32 %s2, %z3
+  %v = or i32 %a01, %a23
+  ret i32 %v
+}
+
+define internal void @put_be32(ptr %p, i32 %v) {
+entry:
+  %s0 = lshr i32 %v, 24
+  %s1 = lshr i32 %v, 16
+  %s2 = lshr i32 %v, 8
+  %b0 = trunc i32 %s0 to i8
+  %b1 = trunc i32 %s1 to i8
+  %b2 = trunc i32 %s2 to i8
+  %b3 = trunc i32 %v to i8
+  %p1 = getelementptr i8, ptr %p, i64 1
+  %p2 = getelementptr i8, ptr %p, i64 2
+  %p3 = getelementptr i8, ptr %p, i64 3
+  store i8 %b0, ptr %p, align 1
+  store i8 %b1, ptr %p1, align 1
+  store i8 %b2, ptr %p2, align 1
+  store i8 %b3, ptr %p3, align 1
+  ret void
+}
+
+define internal i64 @cksum_add(ptr %buf, i64 %len, i64 %init) {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i2, %word ]
+  %sum = phi i64 [ %init, %entry ], [ %sum2, %word ]
+  %ip1 = add i64 %i, 1
+  %has2 = icmp slt i64 %ip1, %len
+  br i1 %has2, label %word, label %chk_odd
+
+word:
+  %p = getelementptr i8, ptr %buf, i64 %i
+  %w16 = call i16 @get_be16(ptr %p)
+  %w64 = zext i16 %w16 to i64
+  %sum2 = add i64 %sum, %w64
+  %i2 = add i64 %i, 2
+  br label %loop
+
+chk_odd:
+  %has1 = icmp slt i64 %i, %len
+  br i1 %has1, label %odd, label %done
+
+odd:
+  %po = getelementptr i8, ptr %buf, i64 %i
+  %bo = load i8, ptr %po, align 1
+  %bo64 = zext i8 %bo to i64
+  %wo = shl i64 %bo64, 8
+  %sum_odd = add i64 %sum, %wo
+  ret i64 %sum_odd
+
+done:
+  ret i64 %sum
+}
+
+define internal i16 @cksum_fold(i64 %sum) {
+entry:
+  br label %fold
+
+fold:
+  %s = phi i64 [ %sum, %entry ], [ %s2, %fold_step ]
+  %hi = lshr i64 %s, 16
+  %more = icmp ne i64 %hi, 0
+  br i1 %more, label %fold_step, label %done
+
+fold_step:
+  %lo = and i64 %s, 65535
+  %s2 = add i64 %lo, %hi
+  br label %fold
+
+done:
+  %s16 = trunc i64 %s to i16
+  %inv = xor i16 %s16, -1
+  ret i16 %inv
+}
+
+; ----------------------------------------------------------------------------
+; VirtIO-PCI Legacy Initialization & Raw Frame TX/RX
+; ----------------------------------------------------------------------------
+
+define internal i16 @vnet_setup_pci_queue(i16 %iobase, i16 %qidx, ptr %out_desc, ptr %out_avail, ptr %out_used) {
+entry:
+  %p_qsel = add i16 %iobase, 14
+  %p_qsz  = add i16 %iobase, 12
+  %p_qadr = add i16 %iobase, 8
+  call void @pio_outw(i16 %p_qsel, i16 %qidx)
+  %qsz16 = call i16 @pio_inw(i16 %p_qsz)
+  %qsz = zext i16 %qsz16 to i64
+  %desc_sz = shl i64 %qsz, 4            ; qsz * 16
+  %avail_sz1 = shl i64 %qsz, 1          ; qsz * 2
+  %avail_sz = add i64 %avail_sz1, 6
+  %da_end = add i64 %desc_sz, %avail_sz
+  %used_off_a = add i64 %da_end, 4095
+  %used_off = and i64 %used_off_a, -4096
+  %used_sz1 = shl i64 %qsz, 3           ; qsz * 8
+  %used_sz = add i64 %used_sz1, 6
+  %tot_a = add i64 %used_off, %used_sz
+  %tot_p = add i64 %tot_a, 4095
+  %pages = lshr i64 %tot_p, 12
+
+  %mem = call ptr @hal_alloc_pages(i64 %pages, i64 0)
+  %addr = ptrtoint ptr %mem to i64
+  %avail_addr = add i64 %addr, %desc_sz
+  %used_addr = add i64 %addr, %used_off
+  %avail_p = inttoptr i64 %avail_addr to ptr
+  %used_p = inttoptr i64 %used_addr to ptr
+  store ptr %mem, ptr %out_desc, align 8
+  store ptr %avail_p, ptr %out_avail, align 8
+  store ptr %used_p, ptr %out_used, align 8
+
+  %pfn64 = lshr i64 %addr, 12
+  %pfn32 = trunc i64 %pfn64 to i32
+  call void @pio_outl(i16 %p_qadr, i32 %pfn32)
+  ret i16 %qsz16
+}
+
+define internal i1 @vnet_init_locked() {
+entry:
+  %probed = load i64, ptr @g_vnet_probed, align 8
+  %was_probed = icmp ne i64 %probed, 0
+  br i1 %was_probed, label %ret_cached, label %scan
+
+ret_cached:
+  %rdy = load i64, ptr @g_vnet_ready, align 8
+  %ok = icmp ne i64 %rdy, 0
+  ret i1 %ok
+
+scan:
+  store i64 1, ptr @g_vnet_probed, align 8
+  br label %dev_loop
+
+dev_loop:
+  %dev = phi i32 [ 0, %scan ], [ %dev_next, %dev_next_bb ]
+  %more = icmp slt i32 %dev, 32
+  br i1 %more, label %chk_dev, label %not_found
+
+chk_dev:
+  %vd = call i32 @pci_cfg_read32(i32 %dev, i32 0)
+  %vendor = and i32 %vd, 65535
+  %devid = lshr i32 %vd, 16
+  %is_virtio = icmp eq i32 %vendor, 6900 ; 0x1AF4
+  %is_net1 = icmp eq i32 %devid, 4096    ; 0x1000 legacy/transitional
+  %is_net2 = icmp eq i32 %devid, 4161    ; 0x1041 modern
+  %is_net = or i1 %is_net1, %is_net2
+  %match = and i1 %is_virtio, %is_net
+  br i1 %match, label %chk_bar0, label %dev_next_bb
+
+chk_bar0:
+  %bar0 = call i32 @pci_cfg_read32(i32 %dev, i32 16)
+  %is_io = and i32 %bar0, 1
+  %has_io = icmp ne i32 %is_io, 0
+  br i1 %has_io, label %found, label %dev_next_bb
+
+dev_next_bb:
+  %dev_next = add i32 %dev, 1
+  br label %dev_loop
+
+not_found:
+  ret i1 false
+
+found:
+  ; Enable PCI I/O Space (bit 0) + Bus Master (bit 2)
+  %cmd = call i32 @pci_cfg_read32(i32 %dev, i32 4)
+  %cmd_en = or i32 %cmd, 5
+  call void @pci_cfg_write32(i32 %dev, i32 4, i32 %cmd_en)
+
+  %iob32 = and i32 %bar0, 65532
+  %iob = trunc i32 %iob32 to i16
+  store i16 %iob, ptr @g_vnet_iobase, align 2
+
+  %p_stat = add i16 %iob, 18
+  %p_feat = add i16 %iob, 4
+  %p_noti = add i16 %iob, 16
+  call void @pio_outb(i16 %p_stat, i8 0)  ; Reset
+  call void @pio_outb(i16 %p_stat, i8 1)  ; ACKNOWLEDGE
+  call void @pio_outb(i16 %p_stat, i8 3)  ; ACKNOWLEDGE | DRIVER
+  call void @pio_outl(i16 %p_feat, i32 0) ; Guest features = 0
+
+  ; Read 6-byte MAC from iob+20..25
+  br label %mac_loop
+
+mac_loop:
+  %mi = phi i64 [ 0, %found ], [ %mi_next, %mac_body ]
+  %mmore = icmp slt i64 %mi, 6
+  br i1 %mmore, label %mac_body, label %setup_qs
+
+mac_body:
+  %mi16 = trunc i64 %mi to i16
+  %moff = add i16 20, %mi16
+  %mport = add i16 %iob, %moff
+  %mb = call i8 @pio_inb(i16 %mport)
+  %mp = getelementptr [6 x i8], ptr @g_our_mac, i64 0, i64 %mi
+  store i8 %mb, ptr %mp, align 1
+  %mi_next = add i64 %mi, 1
+  br label %mac_loop
+
+setup_qs:
+  %rqsz = call i16 @vnet_setup_pci_queue(i16 %iob, i16 0, ptr @g_rx_desc, ptr @g_rx_avail, ptr @g_rx_used)
+  %tqsz = call i16 @vnet_setup_pci_queue(i16 %iob, i16 1, ptr @g_tx_desc, ptr @g_tx_avail, ptr @g_tx_used)
+  store i16 %rqsz, ptr @g_rx_qsize, align 2
+  store i16 %tqsz, ptr @g_tx_qsize, align 2
+
+  %rxb = call ptr @hal_alloc_pages(i64 8, i64 0)
+  %txb = call ptr @hal_alloc_pages(i64 8, i64 0)
+  store ptr %rxb, ptr @g_rx_bufs, align 8
+  store ptr %txb, ptr @g_tx_bufs, align 8
+
+  %rdesc = load ptr, ptr @g_rx_desc, align 8
+  %ravail = load ptr, ptr @g_rx_avail, align 8
+  %rxb_addr = ptrtoint ptr %rxb to i64
+  br label %rx_init_loop
+
+rx_init_loop:
+  %ri = phi i64 [ 0, %setup_qs ], [ %ri_next, %rx_init_body ]
+  %rmore = icmp slt i64 %ri, 16
+  br i1 %rmore, label %rx_init_body, label %rx_init_done
+
+rx_init_body:
+  %doff = shl i64 %ri, 4
+  %boff = shl i64 %ri, 11
+  %baddr = add i64 %rxb_addr, %boff
+  %dp = getelementptr i8, ptr %rdesc, i64 %doff
+  store i64 %baddr, ptr %dp, align 8
+  %dlp = getelementptr i8, ptr %dp, i64 8
+  store i32 2048, ptr %dlp, align 4
+  %dfp = getelementptr i8, ptr %dp, i64 12
+  store i16 2, ptr %dfp, align 2 ; VIRTQ_DESC_F_WRITE
+  %dnp = getelementptr i8, ptr %dp, i64 14
+  store i16 0, ptr %dnp, align 2
+  %ring_off = shl i64 %ri, 1
+  %ring_off4 = add i64 4, %ring_off
+  %rp = getelementptr i8, ptr %ravail, i64 %ring_off4
+  %ri16 = trunc i64 %ri to i16
+  store i16 %ri16, ptr %rp, align 2
+  %ri_next = add i64 %ri, 1
+  br label %rx_init_loop
+
+rx_init_done:
+  call void asm sideeffect "mfence", ""()
+  %aidx_p = getelementptr i8, ptr %ravail, i64 2
+  store volatile i16 16, ptr %aidx_p, align 2
+  call void asm sideeffect "mfence", ""()
+  call void @pio_outb(i16 %p_stat, i8 7) ; ACKNOWLEDGE | DRIVER | DRIVER_OK
+  call void @pio_outw(i16 %p_noti, i16 0)
+  store i64 1, ptr @g_vnet_ready, align 8
+  ret i1 true
+}
+
+define internal void @vnet_send_eth(ptr %frame, i64 %frame_len) {
+entry:
+  ; Legacy VirtIO-PCI net header is 10 bytes
+  %tnext = load i16, ptr @g_tx_next, align 2
+  %slot16 = and i16 %tnext, 15
+  %slot = zext i16 %slot16 to i64
+  %tnext2 = add i16 %tnext, 1
+  store i16 %tnext2, ptr @g_tx_next, align 2
+
+  %txb = load ptr, ptr @g_tx_bufs, align 8
+  %boff = shl i64 %slot, 11
+  %dst = getelementptr i8, ptr %txb, i64 %boff
+  %z = call ptr @memset(ptr %dst, i32 0, i64 10)
+  %dst_f = getelementptr i8, ptr %dst, i64 10
+  %mc = call ptr @memcpy(ptr %dst_f, ptr %frame, i64 %frame_len)
+
+  %tdesc = load ptr, ptr @g_tx_desc, align 8
+  %doff = shl i64 %slot, 4
+  %dp = getelementptr i8, ptr %tdesc, i64 %doff
+  %daddr = ptrtoint ptr %dst to i64
+  %tot_len = add i64 10, %frame_len
+  %tot32 = trunc i64 %tot_len to i32
+  store i64 %daddr, ptr %dp, align 8
+  %dlp = getelementptr i8, ptr %dp, i64 8
+  store i32 %tot32, ptr %dlp, align 4
+  %dfp = getelementptr i8, ptr %dp, i64 12
+  store i16 0, ptr %dfp, align 2
+  %dnp = getelementptr i8, ptr %dp, i64 14
+  store i16 0, ptr %dnp, align 2
+
+  %tavail = load ptr, ptr @g_tx_avail, align 8
+  %tqsz = load i16, ptr @g_tx_qsize, align 2
+  %tmask = sub i16 %tqsz, 1
+  %aidx_p = getelementptr i8, ptr %tavail, i64 2
+  %aidx = load i16, ptr %aidx_p, align 2
+  %rslot = and i16 %aidx, %tmask
+  %rslot64 = zext i16 %rslot to i64
+  %roff = shl i64 %rslot64, 1
+  %roff4 = add i64 4, %roff
+  %rp = getelementptr i8, ptr %tavail, i64 %roff4
+  store i16 %slot16, ptr %rp, align 2
+  call void asm sideeffect "mfence", ""()
+  %aidx2 = add i16 %aidx, 1
+  store volatile i16 %aidx2, ptr %aidx_p, align 2
+  call void asm sideeffect "mfence", ""()
+  %iob = load i16, ptr @g_vnet_iobase, align 2
+  %p_noti = add i16 %iob, 16
+  call void @pio_outw(i16 %p_noti, i16 1) ; QueueNotify(1)
+  ret void
+}
+
+; ----------------------------------------------------------------------------
+; Minimal Ethernet / ARP / IPv4 / TCP Protocol Handlers
+; ----------------------------------------------------------------------------
+
+define internal void @net_handle_arp(ptr %frame, i64 %flen) {
+entry:
+  %ok_len = icmp sge i64 %flen, 42
+  br i1 %ok_len, label %chk_arp, label %done
+
+chk_arp:
+  %oper_p = getelementptr i8, ptr %frame, i64 20
+  %oper = call i16 @get_be16(ptr %oper_p)
+  %is_req = icmp eq i16 %oper, 1
+  %tip_p = getelementptr i8, ptr %frame, i64 38
+  %tip = call i32 @get_be32(ptr %tip_p)
+  %is_us = icmp eq i32 %tip, 167772687
+  %do_rep = and i1 %is_req, %is_us
+  br i1 %do_rep, label %send_reply, label %done
+
+send_reply:
+  %tx = getelementptr [1600 x i8], ptr @g_tx_frame, i64 0, i64 0
+  %req_mac = getelementptr i8, ptr %frame, i64 22
+  %req_ip = getelementptr i8, ptr %frame, i64 28
+  %c1 = call ptr @memcpy(ptr %tx, ptr %req_mac, i64 6)
+  %tx6 = getelementptr i8, ptr %tx, i64 6
+  %c2 = call ptr @memcpy(ptr %tx6, ptr @g_our_mac, i64 6)
+  %tx12 = getelementptr i8, ptr %tx, i64 12
+  call void @put_be16(ptr %tx12, i16 2054)
+  %tx14 = getelementptr i8, ptr %tx, i64 14
+  call void @put_be16(ptr %tx14, i16 1)
+  %tx16 = getelementptr i8, ptr %tx, i64 16
+  call void @put_be16(ptr %tx16, i16 2048)
+  %tx18 = getelementptr i8, ptr %tx, i64 18
+  store i8 6, ptr %tx18, align 1
+  %tx19 = getelementptr i8, ptr %tx, i64 19
+  store i8 4, ptr %tx19, align 1
+  %tx20 = getelementptr i8, ptr %tx, i64 20
+  call void @put_be16(ptr %tx20, i16 2)
+  %tx22 = getelementptr i8, ptr %tx, i64 22
+  %c3 = call ptr @memcpy(ptr %tx22, ptr @g_our_mac, i64 6)
+  %tx28 = getelementptr i8, ptr %tx, i64 28
+  call void @put_be32(ptr %tx28, i32 167772687)
+  %tx32 = getelementptr i8, ptr %tx, i64 32
+  %c4 = call ptr @memcpy(ptr %tx32, ptr %req_mac, i64 6)
+  %tx38 = getelementptr i8, ptr %tx, i64 38
+  %c5 = call ptr @memcpy(ptr %tx38, ptr %req_ip, i64 4)
+  call void @vnet_send_eth(ptr %tx, i64 42)
+  br label %done
+
+done:
+  ret void
+}
+
+define internal void @net_send_tcp(i64 %slot, i8 %flags, ptr %payload, i64 %plen) {
+entry:
+  %tx = getelementptr [1600 x i8], ptr @g_tx_frame, i64 0, i64 0
+  %rmac = getelementptr [8 x [6 x i8]], ptr @g_conn_rmac, i64 0, i64 %slot, i64 0
+  %c1 = call ptr @memcpy(ptr %tx, ptr %rmac, i64 6)
+  %tx6 = getelementptr i8, ptr %tx, i64 6
+  %c2 = call ptr @memcpy(ptr %tx6, ptr @g_our_mac, i64 6)
+  %tx12 = getelementptr i8, ptr %tx, i64 12
+  call void @put_be16(ptr %tx12, i16 2048)
+
+  %ip = getelementptr i8, ptr %tx, i64 14
+  store i8 69, ptr %ip, align 1
+  %ip1 = getelementptr i8, ptr %ip, i64 1
+  store i8 0, ptr %ip1, align 1
+  %tcp_len = add i64 20, %plen
+  %ip_tot = add i64 20, %tcp_len
+  %ip_tot16 = trunc i64 %ip_tot to i16
+  %ip2 = getelementptr i8, ptr %ip, i64 2
+  call void @put_be16(ptr %ip2, i16 %ip_tot16)
+  %id = load i16, ptr @g_ip_id, align 2
+  %id2 = add i16 %id, 1
+  store i16 %id2, ptr @g_ip_id, align 2
+  %ip4 = getelementptr i8, ptr %ip, i64 4
+  call void @put_be16(ptr %ip4, i16 %id)
+  %ip6 = getelementptr i8, ptr %ip, i64 6
+  call void @put_be16(ptr %ip6, i16 16384)
+  %ip8 = getelementptr i8, ptr %ip, i64 8
+  store i8 64, ptr %ip8, align 1
+  %ip9 = getelementptr i8, ptr %ip, i64 9
+  store i8 6, ptr %ip9, align 1
+  %ip10 = getelementptr i8, ptr %ip, i64 10
+  call void @put_be16(ptr %ip10, i16 0)
+  %ip12 = getelementptr i8, ptr %ip, i64 12
+  call void @put_be32(ptr %ip12, i32 167772687)
+  %rip_p = getelementptr [8 x i32], ptr @g_conn_rip, i64 0, i64 %slot
+  %rip = load i32, ptr %rip_p, align 4
+  %ip16 = getelementptr i8, ptr %ip, i64 16
+  call void @put_be32(ptr %ip16, i32 %rip)
+  %ip_sum = call i64 @cksum_add(ptr %ip, i64 20, i64 0)
+  %ip_ck = call i16 @cksum_fold(i64 %ip_sum)
+  call void @put_be16(ptr %ip10, i16 %ip_ck)
+
+  %tcp = getelementptr i8, ptr %tx, i64 34
+  %lp_p = getelementptr [8 x i16], ptr @g_conn_lport, i64 0, i64 %slot
+  %rp_p = getelementptr [8 x i16], ptr @g_conn_rport, i64 0, i64 %slot
+  %seq_p = getelementptr [8 x i32], ptr @g_conn_seq, i64 0, i64 %slot
+  %ack_p = getelementptr [8 x i32], ptr @g_conn_ack, i64 0, i64 %slot
+  %lport = load i16, ptr %lp_p, align 2
+  %rport = load i16, ptr %rp_p, align 2
+  %seq = load i32, ptr %seq_p, align 4
+  %ack = load i32, ptr %ack_p, align 4
+
+  call void @put_be16(ptr %tcp, i16 %lport)
+  %tcp2 = getelementptr i8, ptr %tcp, i64 2
+  call void @put_be16(ptr %tcp2, i16 %rport)
+  %tcp4 = getelementptr i8, ptr %tcp, i64 4
+  call void @put_be32(ptr %tcp4, i32 %seq)
+  %tcp8 = getelementptr i8, ptr %tcp, i64 8
+  call void @put_be32(ptr %tcp8, i32 %ack)
+  %tcp12 = getelementptr i8, ptr %tcp, i64 12
+  store i8 80, ptr %tcp12, align 1
+  %tcp13 = getelementptr i8, ptr %tcp, i64 13
+  store i8 %flags, ptr %tcp13, align 1
+  %tcp14 = getelementptr i8, ptr %tcp, i64 14
+  call void @put_be16(ptr %tcp14, i16 8192)
+  %tcp16 = getelementptr i8, ptr %tcp, i64 16
+  call void @put_be16(ptr %tcp16, i16 0)
+  %tcp18 = getelementptr i8, ptr %tcp, i64 18
+  call void @put_be16(ptr %tcp18, i16 0)
+
+  %has_p = icmp sgt i64 %plen, 0
+  br i1 %has_p, label %copy_pl, label %calc_tcp_ck
+
+copy_pl:
+  %tcp20 = getelementptr i8, ptr %tcp, i64 20
+  %cp = call ptr @memcpy(ptr %tcp20, ptr %payload, i64 %plen)
+  br label %calc_tcp_ck
+
+calc_tcp_ck:
+  %ps1 = call i64 @cksum_add(ptr %ip12, i64 8, i64 0)
+  %ps2 = add i64 %ps1, 6
+  %ps3 = add i64 %ps2, %tcp_len
+  %t_sum = call i64 @cksum_add(ptr %tcp, i64 %tcp_len, i64 %ps3)
+  %t_ck = call i16 @cksum_fold(i64 %t_sum)
+  call void @put_be16(ptr %tcp16, i16 %t_ck)
+
+  %frame_len = add i64 14, %ip_tot
+  call void @vnet_send_eth(ptr %tx, i64 %frame_len)
+  ret void
+}
+
+define internal i64 @net_find_conn(i32 %rip, i16 %rport, i16 %lport) {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %cont ]
+  %more = icmp slt i64 %i, 8
+  br i1 %more, label %body, label %not_found
+
+body:
+  %sp = getelementptr [8 x i64], ptr @g_conn_state, i64 0, i64 %i
+  %st = load i64, ptr %sp, align 8
+  %active = icmp ne i64 %st, 0
+  br i1 %active, label %chk, label %cont
+
+chk:
+  %ipp = getelementptr [8 x i32], ptr @g_conn_rip, i64 0, i64 %i
+  %rpp = getelementptr [8 x i16], ptr @g_conn_rport, i64 0, i64 %i
+  %lpp = getelementptr [8 x i16], ptr @g_conn_lport, i64 0, i64 %i
+  %c_ip = load i32, ptr %ipp, align 4
+  %c_rp = load i16, ptr %rpp, align 2
+  %c_lp = load i16, ptr %lpp, align 2
+  %m1 = icmp eq i32 %c_ip, %rip
+  %m2 = icmp eq i16 %c_rp, %rport
+  %m3 = icmp eq i16 %c_lp, %lport
+  %m12 = and i1 %m1, %m2
+  %all = and i1 %m12, %m3
+  br i1 %all, label %found, label %cont
+
+found:
+  ret i64 %i
+
+cont:
+  %next = add i64 %i, 1
+  br label %loop
+
+not_found:
+  ret i64 -1
+}
+
+define internal i64 @net_alloc_conn() {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %cont ]
+  %more = icmp slt i64 %i, 8
+  br i1 %more, label %body, label %full
+
+body:
+  %sp = getelementptr [8 x i64], ptr @g_conn_state, i64 0, i64 %i
+  %st = load i64, ptr %sp, align 8
+  %is_free = icmp eq i64 %st, 0
+  br i1 %is_free, label %found, label %cont
+
+found:
+  ret i64 %i
+
+cont:
+  %next = add i64 %i, 1
+  br label %loop
+
+full:
+  ret i64 -1
+}
+
+define internal void @net_handle_ipv4(ptr %frame, i64 %flen) {
+entry:
+  %ok_min = icmp sge i64 %flen, 54
+  br i1 %ok_min, label %chk_ip, label %done
+
+chk_ip:
+  %ip = getelementptr i8, ptr %frame, i64 14
+  %vihl = load i8, ptr %ip, align 1
+  %ver4 = lshr i8 %vihl, 4
+  %is_v4 = icmp eq i8 %ver4, 4
+  %ihl4 = and i8 %vihl, 15
+  %ihl64 = zext i8 %ihl4 to i64
+  %ihl = shl i64 %ihl64, 2
+  %ihl_ok = icmp sge i64 %ihl, 20
+  %proto_p = getelementptr i8, ptr %ip, i64 9
+  %proto = load i8, ptr %proto_p, align 1
+  %is_tcp = icmp eq i8 %proto, 6
+  %dip_p = getelementptr i8, ptr %ip, i64 16
+  %dip = call i32 @get_be32(ptr %dip_p)
+  %is_us = icmp eq i32 %dip, 167772687
+  %a1 = and i1 %is_v4, %ihl_ok
+  %a2 = and i1 %is_tcp, %is_us
+  %ok1 = and i1 %a1, %a2
+  br i1 %ok1, label %parse_tcp, label %done
+
+parse_tcp:
+  %ip_len_p = getelementptr i8, ptr %ip, i64 2
+  %ip_len16 = call i16 @get_be16(ptr %ip_len_p)
+  %ip_len = zext i16 %ip_len16 to i64
+  %tcp_off = add i64 14, %ihl
+  %tcp_end = add i64 14, %ip_len
+  %bounds_ok1 = icmp sle i64 %tcp_end, %flen
+  %tcp_min = add i64 %tcp_off, 20
+  %bounds_ok2 = icmp sle i64 %tcp_min, %tcp_end
+  %bounds_ok = and i1 %bounds_ok1, %bounds_ok2
+  br i1 %bounds_ok, label %read_tcp, label %done
+
+read_tcp:
+  %sip_p = getelementptr i8, ptr %ip, i64 12
+  %sip = call i32 @get_be32(ptr %sip_p)
+  %tcp = getelementptr i8, ptr %frame, i64 %tcp_off
+  %sport = call i16 @get_be16(ptr %tcp)
+  %dport_p = getelementptr i8, ptr %tcp, i64 2
+  %dport = call i16 @get_be16(ptr %dport_p)
+  %seq_p = getelementptr i8, ptr %tcp, i64 4
+  %seq = call i32 @get_be32(ptr %seq_p)
+  %doff_p = getelementptr i8, ptr %tcp, i64 12
+  %doff_b = load i8, ptr %doff_p, align 1
+  %doff_w = lshr i8 %doff_b, 4
+  %doff_w64 = zext i8 %doff_w to i64
+  %thl = shl i64 %doff_w64, 2
+  %thl_ok = icmp sge i64 %thl, 20
+  br i1 %thl_ok, label %check_flags, label %done
+
+check_flags:
+  %flags_p = getelementptr i8, ptr %tcp, i64 13
+  %flags = load i8, ptr %flags_p, align 1
+  %syn_b = and i8 %flags, 2
+  %ack_b = and i8 %flags, 16
+  %is_syn = icmp ne i8 %syn_b, 0
+  %no_ack = icmp eq i8 %ack_b, 0
+  %pure_syn = and i1 %is_syn, %no_ack
+  br i1 %pure_syn, label %handle_syn, label %handle_existing
+
+handle_syn:
+  %lport = load i16, ptr @g_listen_port, align 2
+  %match_lp = icmp eq i16 %dport, %lport
+  %lp_nz = icmp ne i16 %lport, 0
+  %accept_syn = and i1 %match_lp, %lp_nz
+  br i1 %accept_syn, label %do_syn, label %done
+
+do_syn:
+  %ex = call i64 @net_find_conn(i32 %sip, i16 %sport, i16 %dport)
+  %has_ex = icmp sge i64 %ex, 0
+  br i1 %has_ex, label %alloc_done, label %alloc_new
+
+alloc_new:
+  %ns = call i64 @net_alloc_conn()
+  %got_ns = icmp sge i64 %ns, 0
+  br i1 %got_ns, label %alloc_done, label %done
+
+alloc_done:
+  %slot = phi i64 [ %ex, %do_syn ], [ %ns, %alloc_new ]
+  %sp = getelementptr [8 x i64], ptr @g_conn_state, i64 0, i64 %slot
+  store i64 1, ptr %sp, align 8
+  %src_mac = getelementptr i8, ptr %frame, i64 6
+  %rmac_p = getelementptr [8 x [6 x i8]], ptr @g_conn_rmac, i64 0, i64 %slot, i64 0
+  %mc = call ptr @memcpy(ptr %rmac_p, ptr %src_mac, i64 6)
+  %rip_p = getelementptr [8 x i32], ptr @g_conn_rip, i64 0, i64 %slot
+  %rport_p = getelementptr [8 x i16], ptr @g_conn_rport, i64 0, i64 %slot
+  %lport_p = getelementptr [8 x i16], ptr @g_conn_lport, i64 0, i64 %slot
+  store i32 %sip, ptr %rip_p, align 4
+  store i16 %sport, ptr %rport_p, align 2
+  store i16 %dport, ptr %lport_p, align 2
+  %isn = load i32, ptr @g_tcp_isn, align 4
+  %isn2 = add i32 %isn, 4096
+  store i32 %isn2, ptr @g_tcp_isn, align 4
+  %cseq_p = getelementptr [8 x i32], ptr @g_conn_seq, i64 0, i64 %slot
+  %cack_p = getelementptr [8 x i32], ptr @g_conn_ack, i64 0, i64 %slot
+  %ack_v = add i32 %seq, 1
+  store i32 %isn, ptr %cseq_p, align 4
+  store i32 %ack_v, ptr %cack_p, align 4
+  %rh_p = getelementptr [8 x i64], ptr @g_conn_rx_head, i64 0, i64 %slot
+  %rt_p = getelementptr [8 x i64], ptr @g_conn_rx_tail, i64 0, i64 %slot
+  %rf_p = getelementptr [8 x i64], ptr @g_conn_fin, i64 0, i64 %slot
+  store i64 0, ptr %rh_p, align 8
+  store i64 0, ptr %rt_p, align 8
+  store i64 0, ptr %rf_p, align 8
+  call void @net_send_tcp(i64 %slot, i8 18, ptr null, i64 0)
+  %seq_after = add i32 %isn, 1
+  store i32 %seq_after, ptr %cseq_p, align 4
+  br label %done
+
+handle_existing:
+  %cslot = call i64 @net_find_conn(i32 %sip, i16 %sport, i16 %dport)
+  %found_c = icmp sge i64 %cslot, 0
+  br i1 %found_c, label %proc_pkt, label %done
+
+proc_pkt:
+  %rst_b = and i8 %flags, 4
+  %is_rst = icmp ne i8 %rst_b, 0
+  br i1 %is_rst, label %on_rst, label %chk_data
+
+on_rst:
+  %rfp_r = getelementptr [8 x i64], ptr @g_conn_fin, i64 0, i64 %cslot
+  store i64 1, ptr %rfp_r, align 8
+  br label %done
+
+chk_data:
+  %data_off = add i64 %tcp_off, %thl
+  %plen = sub i64 %tcp_end, %data_off
+  %has_data = icmp sgt i64 %plen, 0
+  %eack_p = getelementptr [8 x i32], ptr @g_conn_ack, i64 0, i64 %cslot
+  %eack = load i32, ptr %eack_p, align 4
+  %seq_match = icmp eq i32 %seq, %eack
+  %take_data = and i1 %has_data, %seq_match
+  br i1 %take_data, label %recv_data, label %chk_fin
+
+recv_data:
+  %rt_p2 = getelementptr [8 x i64], ptr @g_conn_rx_tail, i64 0, i64 %cslot
+  %rt = load i64, ptr %rt_p2, align 8
+  %room = sub i64 8192, %rt
+  %gt_room = icmp sgt i64 %plen, %room
+  %copy_n = select i1 %gt_room, i64 %room, i64 %plen
+  %pos_n = icmp sgt i64 %copy_n, 0
+  br i1 %pos_n, label %do_copy_data, label %chk_fin
+
+do_copy_data:
+  %rxb_p = getelementptr [8 x [8192 x i8]], ptr @g_conn_rx_buf, i64 0, i64 %cslot, i64 %rt
+  %src_d = getelementptr i8, ptr %frame, i64 %data_off
+  %mc2 = call ptr @memcpy(ptr %rxb_p, ptr %src_d, i64 %copy_n)
+  %rt_new = add i64 %rt, %copy_n
+  store i64 %rt_new, ptr %rt_p2, align 8
+  %copy32 = trunc i64 %copy_n to i32
+  %eack2 = add i32 %eack, %copy32
+  store i32 %eack2, ptr %eack_p, align 4
+  call void @net_send_tcp(i64 %cslot, i8 16, ptr null, i64 0)
+  br label %chk_fin
+
+chk_fin:
+  %fin_b = and i8 %flags, 1
+  %is_fin = icmp ne i8 %fin_b, 0
+  br i1 %is_fin, label %on_fin, label %done
+
+on_fin:
+  %eack_f = load i32, ptr %eack_p, align 4
+  %eack_f2 = add i32 %eack_f, 1
+  store i32 %eack_f2, ptr %eack_p, align 4
+  %rfp_f = getelementptr [8 x i64], ptr @g_conn_fin, i64 0, i64 %cslot
+  store i64 1, ptr %rfp_f, align 8
+  call void @net_send_tcp(i64 %cslot, i8 16, ptr null, i64 0)
+  br label %done
+
+done:
+  ret void
+}
+
+define internal void @net_poll_locked() {
+entry:
+  %rdy = load i64, ptr @g_vnet_ready, align 8
+  %ok = icmp ne i64 %rdy, 0
+  br i1 %ok, label %poll_start, label %done
+
+poll_start:
+  %rused = load ptr, ptr @g_rx_used, align 8
+  %ravail = load ptr, ptr @g_rx_avail, align 8
+  %rxb = load ptr, ptr @g_rx_bufs, align 8
+  %rqsz = load i16, ptr @g_rx_qsize, align 2
+  %rmask = sub i16 %rqsz, 1
+  %uidx_p = getelementptr i8, ptr %rused, i64 2
+  %aidx_p = getelementptr i8, ptr %ravail, i64 2
+  br label %loop
+
+loop:
+  call void asm sideeffect "mfence", ""()
+  %uidx = load volatile i16, ptr %uidx_p, align 2
+  %last = load i16, ptr @g_rx_last_used, align 2
+  %has_pkt = icmp ne i16 %uidx, %last
+  br i1 %has_pkt, label %process, label %done
+
+process:
+  %uslot16 = and i16 %last, %rmask
+  %uslot = zext i16 %uslot16 to i64
+  %last2 = add i16 %last, 1
+  store i16 %last2, ptr @g_rx_last_used, align 2
+
+  %uoff = shl i64 %uslot, 3
+  %uoff4 = add i64 4, %uoff
+  %uep = getelementptr i8, ptr %rused, i64 %uoff4
+  %did = load i32, ptr %uep, align 4
+  %ulen_p = getelementptr i8, ptr %uep, i64 4
+  %ulen32 = load i32, ptr %ulen_p, align 4
+  %ulen = zext i32 %ulen32 to i64
+  %did64 = zext i32 %did to i64
+  %did_ok = icmp ult i64 %did64, 16
+  %len_ok = icmp sgt i64 %ulen, 10
+  %valid = and i1 %did_ok, %len_ok
+  br i1 %valid, label %dispatch, label %repost
+
+dispatch:
+  %boff = shl i64 %did64, 11
+  %pkt = getelementptr i8, ptr %rxb, i64 %boff
+  %frame = getelementptr i8, ptr %pkt, i64 10
+  %flen = sub i64 %ulen, 10
+  %has_eth = icmp sge i64 %flen, 14
+  br i1 %has_eth, label %chk_eth, label %repost
+
+chk_eth:
+  %et_p = getelementptr i8, ptr %frame, i64 12
+  %etype = call i16 @get_be16(ptr %et_p)
+  %is_arp = icmp eq i16 %etype, 2054
+  br i1 %is_arp, label %do_arp, label %chk_ipv4
+
+do_arp:
+  call void @net_handle_arp(ptr %frame, i64 %flen)
+  br label %repost
+
+chk_ipv4:
+  %is_ip = icmp eq i16 %etype, 2048
+  br i1 %is_ip, label %do_ipv4, label %repost
+
+do_ipv4:
+  call void @net_handle_ipv4(ptr %frame, i64 %flen)
+  br label %repost
+
+repost:
+  %aidx = load i16, ptr %aidx_p, align 2
+  %aslot16 = and i16 %aidx, %rmask
+  %aslot = zext i16 %aslot16 to i64
+  %aoff = shl i64 %aslot, 1
+  %aoff4 = add i64 4, %aoff
+  %arp = getelementptr i8, ptr %ravail, i64 %aoff4
+  %did16 = trunc i32 %did to i16
+  store i16 %did16, ptr %arp, align 2
+  call void asm sideeffect "mfence", ""()
+  %aidx2 = add i16 %aidx, 1
+  store volatile i16 %aidx2, ptr %aidx_p, align 2
+  call void asm sideeffect "mfence", ""()
+  %iob = load i16, ptr @g_vnet_iobase, align 2
+  %p_noti = add i16 %iob, 16
+  call void @pio_outw(i16 %p_noti, i16 0)
+  br label %loop
+
+done:
+  ret void
+}
+
+; ----------------------------------------------------------------------------
+; Public HAL TCP Socket API (docs/ABI.md)
+; ----------------------------------------------------------------------------
+
+define i32 @hal_tcp_listen(i32 %port) {
+entry:
+  %b1 = icmp sle i32 %port, 0
+  %b2 = icmp sgt i32 %port, 65535
+  %bad = or i1 %b1, %b2
+  br i1 %bad, label %fail, label %do_init
+
+do_init:
+  call void @net_lock()
+  %ok = call i1 @vnet_init_locked()
+  br i1 %ok, label %set_port, label %unlock_fail
+
+set_port:
+  %p16 = trunc i32 %port to i16
+  store i16 %p16, ptr @g_listen_port, align 2
+  call void @net_unlock()
+  ret i32 0
+
+unlock_fail:
+  call void @net_unlock()
+  br label %fail
+
+fail:
+  ret i32 -1
+}
+
+define internal i64 @find_unaccepted_locked() {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %cont ]
+  %more = icmp slt i64 %i, 8
+  br i1 %more, label %body, label %none
+
+body:
+  %sp = getelementptr [8 x i64], ptr @g_conn_state, i64 0, i64 %i
+  %st = load i64, ptr %sp, align 8
+  %is1 = icmp eq i64 %st, 1
+  br i1 %is1, label %found, label %cont
+
+found:
+  ret i64 %i
+
+cont:
+  %next = add i64 %i, 1
+  br label %loop
+
+none:
+  ret i64 -1
+}
+
+define i32 @hal_tcp_poll_read(i32 %fd, i32 %timeout_ms) {
+entry:
+  %bad_fd = icmp slt i32 %fd, 0
+  %bad_hi = icmp sgt i32 %fd, 8
+  %bad_to = icmp slt i32 %timeout_ms, -1
+  %b1 = or i1 %bad_fd, %bad_hi
+  %bad = or i1 %b1, %bad_to
+  br i1 %bad, label %err, label %chk_ready
+
+chk_ready:
+  %rdy = load i64, ptr @g_vnet_ready, align 8
+  %is_rdy = icmp ne i64 %rdy, 0
+  br i1 %is_rdy, label %start, label %err
+
+start:
+  %t0 = call i64 @hal_time_ns()
+  %to64 = sext i32 %timeout_ms to i64
+  %to_ns = mul i64 %to64, 1000000
+  %deadline = add i64 %t0, %to_ns
+  br label %poll_loop
+
+poll_loop:
+  call void @net_lock()
+  call void @net_poll_locked()
+  %is_listen = icmp eq i32 %fd, 0
+  br i1 %is_listen, label %chk_listen, label %chk_client
+
+chk_listen:
+  %ua = call i64 @find_unaccepted_locked()
+  call void @net_unlock()
+  %has_ua = icmp sge i64 %ua, 0
+  br i1 %has_ua, label %ret_ready, label %chk_time
+
+chk_client:
+  %fd64 = zext i32 %fd to i64
+  %slot = sub i64 %fd64, 1
+  %sp = getelementptr [8 x i64], ptr @g_conn_state, i64 0, i64 %slot
+  %st = load i64, ptr %sp, align 8
+  %rh_p = getelementptr [8 x i64], ptr @g_conn_rx_head, i64 0, i64 %slot
+  %rt_p = getelementptr [8 x i64], ptr @g_conn_rx_tail, i64 0, i64 %slot
+  %rf_p = getelementptr [8 x i64], ptr @g_conn_fin, i64 0, i64 %slot
+  %rh = load i64, ptr %rh_p, align 8
+  %rt = load i64, ptr %rt_p, align 8
+  %rf = load i64, ptr %rf_p, align 8
+  call void @net_unlock()
+  %closed = icmp eq i64 %st, 0
+  br i1 %closed, label %err, label %chk_client_rdy
+
+chk_client_rdy:
+  %has_bytes = icmp sgt i64 %rt, %rh
+  %has_fin = icmp ne i64 %rf, 0
+  %is_readable = or i1 %has_bytes, %has_fin
+  br i1 %is_readable, label %ret_ready, label %chk_time
+
+chk_time:
+  %imm = icmp eq i32 %timeout_ms, 0
+  br i1 %imm, label %ret_timeout, label %chk_inf
+
+chk_inf:
+  %inf = icmp slt i32 %timeout_ms, 0
+  br i1 %inf, label %yield_loop, label %chk_dead
+
+chk_dead:
+  %now = call i64 @hal_time_ns()
+  %expired = icmp uge i64 %now, %deadline
+  br i1 %expired, label %ret_timeout, label %yield_loop
+
+yield_loop:
+  call void @hal_yield()
+  br label %poll_loop
+
+ret_ready:
+  ret i32 1
+
+ret_timeout:
+  ret i32 0
+
+err:
+  ret i32 -1
+}
+
+define i32 @hal_tcp_accept(i32 %listen_fd) {
+entry:
+  %bad = icmp ne i32 %listen_fd, 0
+  %rdy = load i64, ptr @g_vnet_ready, align 8
+  %not_rdy = icmp eq i64 %rdy, 0
+  %fail_c = or i1 %bad, %not_rdy
+  br i1 %fail_c, label %fail, label %loop
+
+loop:
+  call void @net_lock()
+  call void @net_poll_locked()
+  %slot = call i64 @find_unaccepted_locked()
+  %found = icmp sge i64 %slot, 0
+  br i1 %found, label %take, label %wait
+
+take:
+  %sp = getelementptr [8 x i64], ptr @g_conn_state, i64 0, i64 %slot
+  store i64 2, ptr %sp, align 8
+  call void @net_unlock()
+  %fd64 = add i64 %slot, 1
+  %fd32 = trunc i64 %fd64 to i32
+  ret i32 %fd32
+
+wait:
+  call void @net_unlock()
+  call void @hal_yield()
+  br label %loop
+
+fail:
+  ret i32 -1
+}
+
+define i64 @hal_tcp_recv(i32 %fd, ptr %buf, i64 %len) {
+entry:
+  %b1 = icmp slt i32 %fd, 1
+  %b2 = icmp sgt i32 %fd, 8
+  %b3 = icmp eq ptr %buf, null
+  %b4 = icmp sle i64 %len, 0
+  %ba = or i1 %b1, %b2
+  %bb = or i1 %b3, %b4
+  %bad = or i1 %ba, %bb
+  br i1 %bad, label %fail, label %loop
+
+loop:
+  %fd64 = zext i32 %fd to i64
+  %slot = sub i64 %fd64, 1
+  call void @net_lock()
+  call void @net_poll_locked()
+  %sp = getelementptr [8 x i64], ptr @g_conn_state, i64 0, i64 %slot
+  %st = load i64, ptr %sp, align 8
+  %dead = icmp eq i64 %st, 0
+  br i1 %dead, label %unlock_fail, label %chk_buf
+
+chk_buf:
+  %rh_p = getelementptr [8 x i64], ptr @g_conn_rx_head, i64 0, i64 %slot
+  %rt_p = getelementptr [8 x i64], ptr @g_conn_rx_tail, i64 0, i64 %slot
+  %rh = load i64, ptr %rh_p, align 8
+  %rt = load i64, ptr %rt_p, align 8
+  %avail = sub i64 %rt, %rh
+  %has = icmp sgt i64 %avail, 0
+  br i1 %has, label %copy_out, label %chk_fin
+
+copy_out:
+  %gt = icmp sgt i64 %len, %avail
+  %n = select i1 %gt, i64 %avail, i64 %len
+  %src = getelementptr [8 x [8192 x i8]], ptr @g_conn_rx_buf, i64 0, i64 %slot, i64 %rh
+  %mc = call ptr @memcpy(ptr %buf, ptr %src, i64 %n)
+  %rh2 = add i64 %rh, %n
+  %empty = icmp eq i64 %rh2, %rt
+  br i1 %empty, label %reset_ptrs, label %adv_head
+
+reset_ptrs:
+  store i64 0, ptr %rh_p, align 8
+  store i64 0, ptr %rt_p, align 8
+  call void @net_unlock()
+  ret i64 %n
+
+adv_head:
+  store i64 %rh2, ptr %rh_p, align 8
+  call void @net_unlock()
+  ret i64 %n
+
+chk_fin:
+  %rf_p = getelementptr [8 x i64], ptr @g_conn_fin, i64 0, i64 %slot
+  %rf = load i64, ptr %rf_p, align 8
+  %is_fin = icmp ne i64 %rf, 0
+  call void @net_unlock()
+  br i1 %is_fin, label %eof, label %wait
+
+eof:
+  ret i64 0
+
+wait:
+  call void @hal_yield()
+  br label %loop
+
+unlock_fail:
+  call void @net_unlock()
+  br label %fail
+
+fail:
+  ret i64 -1
+}
+
+define i64 @hal_tcp_send(i32 %fd, ptr %buf, i64 %len) {
+entry:
+  %b1 = icmp slt i32 %fd, 1
+  %b2 = icmp sgt i32 %fd, 8
+  %b3 = icmp slt i64 %len, 0
+  %ba = or i1 %b1, %b2
+  %bad = or i1 %ba, %b3
+  br i1 %bad, label %fail, label %chk_zero
+
+chk_zero:
+  %is0 = icmp eq i64 %len, 0
+  br i1 %is0, label %ret0, label %chk_buf
+
+chk_buf:
+  %is_null = icmp eq ptr %buf, null
+  br i1 %is_null, label %fail, label %send_start
+
+ret0:
+  ret i64 0
+
+send_start:
+  %fd64 = zext i32 %fd to i64
+  %slot = sub i64 %fd64, 1
+  call void @net_lock()
+  %sp = getelementptr [8 x i64], ptr @g_conn_state, i64 0, i64 %slot
+  %st = load i64, ptr %sp, align 8
+  %dead = icmp eq i64 %st, 0
+  br i1 %dead, label %unlock_fail, label %send_loop
+
+send_loop:
+  %sent = phi i64 [ 0, %send_start ], [ %sent2, %send_body ]
+  %more = icmp slt i64 %sent, %len
+  br i1 %more, label %send_body, label %send_done
+
+send_body:
+  %rem = sub i64 %len, %sent
+  %gt_mss = icmp sgt i64 %rem, 1400
+  %chunk = select i1 %gt_mss, i64 1400, i64 %rem
+  %src = getelementptr i8, ptr %buf, i64 %sent
+  call void @net_send_tcp(i64 %slot, i8 24, ptr %src, i64 %chunk)
+  %seq_p = getelementptr [8 x i32], ptr @g_conn_seq, i64 0, i64 %slot
+  %seq = load i32, ptr %seq_p, align 4
+  %c32 = trunc i64 %chunk to i32
+  %seq2 = add i32 %seq, %c32
+  store i32 %seq2, ptr %seq_p, align 4
+  %sent2 = add i64 %sent, %chunk
+  br label %send_loop
+
+send_done:
+  call void @net_poll_locked()
+  call void @net_unlock()
+  ret i64 %len
+
+unlock_fail:
+  call void @net_unlock()
+  br label %fail
+
+fail:
+  ret i64 -1
+}
+
+define void @hal_tcp_close(i32 %fd) {
+entry:
+  %b1 = icmp slt i32 %fd, 1
+  %b2 = icmp sgt i32 %fd, 8
+  %bad = or i1 %b1, %b2
+  br i1 %bad, label %done, label %do_close
+
+do_close:
+  %fd64 = zext i32 %fd to i64
+  %slot = sub i64 %fd64, 1
+  call void @net_lock()
+  %sp = getelementptr [8 x i64], ptr @g_conn_state, i64 0, i64 %slot
+  %st = load i64, ptr %sp, align 8
+  %active = icmp ne i64 %st, 0
+  br i1 %active, label %send_fin, label %unlock_done
+
+send_fin:
+  call void @net_send_tcp(i64 %slot, i8 17, ptr null, i64 0)
+  %seq_p = getelementptr [8 x i32], ptr @g_conn_seq, i64 0, i64 %slot
+  %seq = load i32, ptr %seq_p, align 4
+  %seq2 = add i32 %seq, 1
+  store i32 %seq2, ptr %seq_p, align 4
+  store i64 0, ptr %sp, align 8
+  br label %unlock_done
+
+unlock_done:
+  call void @net_unlock()
+  br label %done
+
+done:
+  ret void
+}
+
+define i32 @hal_tcp_connect(ptr %host, i64 %host_len, i32 %port) {
+entry:
+  ret i32 -1
+}

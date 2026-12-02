@@ -37,6 +37,7 @@ declare i64  @term_eq_exact(i64, i64)
 declare i64  @term_compare(i64, i64)
 declare void @xbeam_memcpy(ptr, ptr, i64)
 declare i64  @xbeam_memcmp(ptr, ptr, i64)
+declare i64  @beam_call_fun_sync(ptr, i64, i64, ptr)
 
 @g_ets_lock    = internal global i64 0, align 8
 @g_ets_tables  = internal global [64 x %struct.EtsTable] zeroinitializer, align 8
@@ -70,6 +71,21 @@ declare i64  @xbeam_memcmp(ptr, ptr, i64)
 @.e_size    = private unnamed_addr constant [4 x i8]  c"size"
 @.e_name    = private unnamed_addr constant [4 x i8]  c"name"
 @.e_eot     = private unnamed_addr constant [13 x i8] c"$end_of_table"
+@.e_match   = private unnamed_addr constant [5 x i8]  c"match"
+@.e_mobj    = private unnamed_addr constant [12 x i8] c"match_object"
+@.e_select  = private unnamed_addr constant [6 x i8]  c"select"
+@.e_foldl   = private unnamed_addr constant [5 x i8]  c"foldl"
+@.e_op_gt   = private unnamed_addr constant [1 x i8]  c">"
+@.e_op_lt   = private unnamed_addr constant [1 x i8]  c"<"
+@.e_op_ge   = private unnamed_addr constant [2 x i8]  c">="
+@.e_op_le   = private unnamed_addr constant [2 x i8]  c"=<"
+@.e_op_eeq  = private unnamed_addr constant [3 x i8]  c"=:="
+@.e_op_ene  = private unnamed_addr constant [3 x i8]  c"=/="
+@.e_op_eq   = private unnamed_addr constant [2 x i8]  c"=="
+@.e_op_ne   = private unnamed_addr constant [2 x i8]  c"/="
+@.e_op_and  = private unnamed_addr constant [7 x i8]  c"andalso"
+@.e_op_or   = private unnamed_addr constant [6 x i8]  c"orelse"
+@.e_op_con  = private unnamed_addr constant [5 x i8]  c"const"
 
 @.p_put     = private unnamed_addr constant [3 x i8]  c"put"
 @.p_get     = private unnamed_addr constant [3 x i8]  c"get"
@@ -929,7 +945,7 @@ b_fst_val:
 
 c_next:
   %is_nxt = call i1 @ets_streq(ptr %fname, i64 %flen, ptr @.e_next, i64 4)
-  br i1 %is_nxt, label %b_next, label %badarg
+  br i1 %is_nxt, label %b_next, label %c_match
 b_next:
   %nx_tab = call ptr @ets_find_table(i64 %a0)
   %nx_nn = icmp ne ptr %nx_tab, null
@@ -971,6 +987,190 @@ nx_ret:
 nx_cont:
   br label %nx_loop
 
+; --- ets:match(Tab, Pat) / ets:match_object(Tab, Pat) ---
+c_match:
+  %is_mch = call i1 @ets_streq(ptr %fname, i64 %flen, ptr @.e_match, i64 5)
+  %is_mobj = call i1 @ets_streq(ptr %fname, i64 %flen, ptr @.e_mobj, i64 12)
+  %is_any_m = or i1 %is_mch, %is_mobj
+  br i1 %is_any_m, label %b_match, label %c_select
+b_match:
+  %mt_tab = call ptr @ets_find_table(i64 %a0)
+  %mt_nn = icmp ne ptr %mt_tab, null
+  br i1 %mt_nn, label %b_match_go, label %badarg
+b_match_go:
+  %mt_lk = getelementptr %struct.EtsTable, ptr %mt_tab, i32 0, i32 5
+  call void @spin_lock(ptr %mt_lk)
+  %mt_cnp = getelementptr %struct.EtsTable, ptr %mt_tab, i32 0, i32 6
+  %mt_enp = getelementptr %struct.EtsTable, ptr %mt_tab, i32 0, i32 7
+  %mt_cnt = load i64, ptr %mt_cnp, align 8
+  %mt_ents = load ptr, ptr %mt_enp, align 8
+  %mt_binds = alloca [10 x i64], align 8
+  %mt_bound = alloca [10 x i8], align 1
+  br label %mt_loop
+mt_loop:
+  %mti = phi i64 [ %mt_cnt, %b_match_go ], [ %mti1, %mt_cont ]
+  %mt_acc = phi i64 [ 59, %b_match_go ], [ %mt_acc_n, %mt_cont ]
+  %mtc = icmp sgt i64 %mti, 0
+  br i1 %mtc, label %mt_step, label %mt_done
+mt_step:
+  %mti1 = sub i64 %mti, 1
+  %mt_ep = getelementptr i64, ptr %mt_ents, i64 %mti1
+  %mt_ev = load i64, ptr %mt_ep, align 8
+  ; Clear bound flags
+  br label %mt_clr
+mt_clr:
+  %mci = phi i64 [ 0, %mt_step ], [ %mci1, %mt_clr_b ]
+  %mcc = icmp slt i64 %mci, 10
+  br i1 %mcc, label %mt_clr_b, label %mt_try
+mt_clr_b:
+  %mcp = getelementptr [10 x i8], ptr %mt_bound, i64 0, i64 %mci
+  store i8 0, ptr %mcp, align 1
+  %mci1 = add i64 %mci, 1
+  br label %mt_clr
+mt_try:
+  %mt_ok = call i1 @ets_match_pat(i64 %a1, i64 %mt_ev, ptr %mt_binds, ptr %mt_bound)
+  br i1 %mt_ok, label %mt_hit, label %mt_cont
+mt_hit:
+  br i1 %is_mobj, label %mt_hit_obj, label %mt_hit_binds
+mt_hit_obj:
+  %mt_a1 = call i64 @term_make_cons(ptr %proc, i64 %mt_ev, i64 %mt_acc)
+  br label %mt_cont
+mt_hit_binds:
+  %mt_bl = call i64 @ets_collect_binds(ptr %proc, ptr %mt_binds, ptr %mt_bound)
+  %mt_a2 = call i64 @term_make_cons(ptr %proc, i64 %mt_bl, i64 %mt_acc)
+  br label %mt_cont
+mt_cont:
+  %mt_acc_n = phi i64 [ %mt_acc, %mt_try ], [ %mt_a1, %mt_hit_obj ], [ %mt_a2, %mt_hit_binds ]
+  br label %mt_loop
+mt_done:
+  call void @spin_unlock(ptr %mt_lk)
+  ret i64 %mt_acc
+
+; --- ets:select(Tab, MatchSpec) ---
+c_select:
+  %is_sel = call i1 @ets_streq(ptr %fname, i64 %flen, ptr @.e_select, i64 6)
+  br i1 %is_sel, label %b_select, label %c_foldl
+b_select:
+  %sl_tab = call ptr @ets_find_table(i64 %a0)
+  %sl_nn = icmp ne ptr %sl_tab, null
+  br i1 %sl_nn, label %b_sel_go, label %badarg
+b_sel_go:
+  %sl_lk = getelementptr %struct.EtsTable, ptr %sl_tab, i32 0, i32 5
+  call void @spin_lock(ptr %sl_lk)
+  %sl_cnp = getelementptr %struct.EtsTable, ptr %sl_tab, i32 0, i32 6
+  %sl_enp = getelementptr %struct.EtsTable, ptr %sl_tab, i32 0, i32 7
+  %sl_cnt = load i64, ptr %sl_cnp, align 8
+  %sl_ents = load ptr, ptr %sl_enp, align 8
+  %sl_binds = alloca [10 x i64], align 8
+  %sl_bound = alloca [10 x i8], align 1
+  br label %sl_loop
+sl_loop:
+  %sli = phi i64 [ %sl_cnt, %b_sel_go ], [ %sli1, %sl_next ]
+  %sl_acc = phi i64 [ 59, %b_sel_go ], [ %sl_acc_n, %sl_next ]
+  %slc = icmp sgt i64 %sli, 0
+  br i1 %slc, label %sl_entry, label %sl_done
+sl_entry:
+  %sli1 = sub i64 %sli, 1
+  %sl_ep = getelementptr i64, ptr %sl_ents, i64 %sli1
+  %sl_ev = load i64, ptr %sl_ep, align 8
+  br label %sl_cl_loop
+sl_cl_loop:
+  %sl_cl = phi i64 [ %a1, %sl_entry ], [ %sl_cl_tl, %sl_cl_miss ]
+  %sl_clpt = and i64 %sl_cl, 3
+  %sl_cl_ok = icmp eq i64 %sl_clpt, 1
+  br i1 %sl_cl_ok, label %sl_cl_step, label %sl_next
+sl_cl_step:
+  %sl_cla = and i64 %sl_cl, -4
+  %sl_clp = inttoptr i64 %sl_cla to ptr
+  %sl_clause = load i64, ptr %sl_clp, align 8
+  %sl_cltlp = getelementptr i64, ptr %sl_clp, i64 1
+  %sl_cl_tl = load i64, ptr %sl_cltlp, align 8
+  ; Clause is {HeadPat, Guards, [BodyExpr]}
+  %sl_ca = and i64 %sl_clause, -4
+  %sl_cp = inttoptr i64 %sl_ca to ptr
+  %sl_hpat_p = getelementptr i64, ptr %sl_cp, i64 1
+  %sl_grds_p = getelementptr i64, ptr %sl_cp, i64 2
+  %sl_body_p = getelementptr i64, ptr %sl_cp, i64 3
+  %sl_hpat = load i64, ptr %sl_hpat_p, align 8
+  %sl_grds = load i64, ptr %sl_grds_p, align 8
+  %sl_body = load i64, ptr %sl_body_p, align 8
+  br label %sl_clr
+sl_clr:
+  %sci = phi i64 [ 0, %sl_cl_step ], [ %sci1, %sl_clr_b ]
+  %scc = icmp slt i64 %sci, 10
+  br i1 %scc, label %sl_clr_b, label %sl_try
+sl_clr_b:
+  %scp = getelementptr [10 x i8], ptr %sl_bound, i64 0, i64 %sci
+  store i8 0, ptr %scp, align 1
+  %sci1 = add i64 %sci, 1
+  br label %sl_clr
+sl_try:
+  %sl_mok = call i1 @ets_match_pat(i64 %sl_hpat, i64 %sl_ev, ptr %sl_binds, ptr %sl_bound)
+  br i1 %sl_mok, label %sl_try_g, label %sl_cl_miss
+sl_try_g:
+  %sl_gok = call i1 @ets_eval_guards(ptr %proc, i64 %sl_grds, i64 %sl_ev, ptr %sl_binds, ptr %sl_bound)
+  br i1 %sl_gok, label %sl_hit, label %sl_cl_miss
+sl_cl_miss:
+  br label %sl_cl_loop
+sl_hit:
+  ; Body is [BodyExpr]; extract head
+  %sl_ba = and i64 %sl_body, -4
+  %sl_bp = inttoptr i64 %sl_ba to ptr
+  %sl_bexpr = load i64, ptr %sl_bp, align 8
+  %sl_bval = call i64 @ets_eval_ms(ptr %proc, i64 %sl_bexpr, i64 %sl_ev, ptr %sl_binds, ptr %sl_bound)
+  %sl_acc1 = call i64 @term_make_cons(ptr %proc, i64 %sl_bval, i64 %sl_acc)
+  br label %sl_next
+sl_next:
+  %sl_acc_n = phi i64 [ %sl_acc, %sl_cl_loop ], [ %sl_acc1, %sl_hit ]
+  br label %sl_loop
+sl_done:
+  call void @spin_unlock(ptr %sl_lk)
+  ret i64 %sl_acc
+
+; --- ets:foldl(Fun, Acc0, Tab) ---
+c_foldl:
+  %is_fld = call i1 @ets_streq(ptr %fname, i64 %flen, ptr @.e_foldl, i64 5)
+  br i1 %is_fld, label %b_foldl, label %badarg
+b_foldl:
+  %fl_tab = call ptr @ets_find_table(i64 %a2)
+  %fl_nn = icmp ne ptr %fl_tab, null
+  br i1 %fl_nn, label %b_fld_go, label %badarg
+b_fld_go:
+  %fl_lk = getelementptr %struct.EtsTable, ptr %fl_tab, i32 0, i32 5
+  call void @spin_lock(ptr %fl_lk)
+  %fl_cnp = getelementptr %struct.EtsTable, ptr %fl_tab, i32 0, i32 6
+  %fl_enp = getelementptr %struct.EtsTable, ptr %fl_tab, i32 0, i32 7
+  %fl_cnt = load i64, ptr %fl_cnp, align 8
+  %fl_ents = load ptr, ptr %fl_enp, align 8
+  %fl_snap = alloca [1024 x i64], align 8
+  %fl_nbytes = shl i64 %fl_cnt, 3
+  %fl_has = icmp sgt i64 %fl_cnt, 0
+  br i1 %fl_has, label %fl_cp, label %fl_unlk
+fl_cp:
+  call void @xbeam_memcpy(ptr %fl_snap, ptr %fl_ents, i64 %fl_nbytes)
+  br label %fl_unlk
+fl_unlk:
+  call void @spin_unlock(ptr %fl_lk)
+  %fl_args = alloca [2 x i64], align 8
+  br label %fl_loop
+fl_loop:
+  %fli = phi i64 [ 0, %fl_unlk ], [ %fli1, %fl_step ]
+  %fl_acc = phi i64 [ %a1, %fl_unlk ], [ %fl_acc1, %fl_step ]
+  %flc = icmp slt i64 %fli, %fl_cnt
+  br i1 %flc, label %fl_step, label %fl_done
+fl_step:
+  %fl_ep = getelementptr [1024 x i64], ptr %fl_snap, i64 0, i64 %fli
+  %fl_ev = load i64, ptr %fl_ep, align 8
+  %fl_a0 = getelementptr [2 x i64], ptr %fl_args, i64 0, i64 0
+  %fl_a1 = getelementptr [2 x i64], ptr %fl_args, i64 0, i64 1
+  store i64 %fl_ev, ptr %fl_a0, align 8
+  store i64 %fl_acc, ptr %fl_a1, align 8
+  %fl_acc1 = call i64 @beam_call_fun_sync(ptr %proc, i64 %a0, i64 2, ptr %fl_args)
+  %fli1 = add i64 %fli, 1
+  br label %fl_loop
+fl_done:
+  ret i64 %fl_acc
+
 ret_eot:
   %eot_a = call i64 @atom_intern(ptr @.e_eot, i64 13)
   ret i64 %eot_a
@@ -984,6 +1184,388 @@ badarg:
   store i64 203, ptr %cp, align 8
   store i64 331, ptr %rp, align 8
   ret i64 0
+}
+
+; =============================================================================
+; ETS Match-Spec Engine (match/2, match_object/2, select/2, foldl/3)
+; =============================================================================
+
+; Classify match variable atom:
+;   0 = not a match var, 1..9 = '$1'..'$9', 100 = '_', 101 = '$_', 102 = '$$'
+define internal i64 @ets_var_kind(i64 %term) {
+entry:
+  %im = and i64 %term, 63
+  %isa = icmp eq i64 %im, 11
+  br i1 %isa, label %chk, label %ret0
+chk:
+  %lp = alloca i64, align 8
+  %np = call ptr @atom_name(i64 %term, ptr %lp)
+  %len = load i64, ptr %lp, align 8
+  %is1 = icmp eq i64 %len, 1
+  br i1 %is1, label %chk1, label %chk2
+chk1:
+  %c0 = load i8, ptr %np, align 1
+  %is_us = icmp eq i8 %c0, 95 ; '_'
+  %r1 = select i1 %is_us, i64 100, i64 0
+  ret i64 %r1
+chk2:
+  %is2 = icmp eq i64 %len, 2
+  br i1 %is2, label %chk_dol, label %ret0
+chk_dol:
+  %d0 = load i8, ptr %np, align 1
+  %is_d = icmp eq i8 %d0, 36 ; '$'
+  br i1 %is_d, label %chk_d1, label %ret0
+chk_d1:
+  %p1 = getelementptr i8, ptr %np, i64 1
+  %d1 = load i8, ptr %p1, align 1
+  %is_du = icmp eq i8 %d1, 95 ; '$_'
+  br i1 %is_du, label %ret101, label %chk_dd
+ret101:
+  ret i64 101
+chk_dd:
+  %is_dd = icmp eq i8 %d1, 36 ; '$$'
+  br i1 %is_dd, label %ret102, label %chk_dig
+ret102:
+  ret i64 102
+chk_dig:
+  %ge1 = icmp uge i8 %d1, 49 ; '1'
+  %le9 = icmp ule i8 %d1, 57 ; '9'
+  %isd = and i1 %ge1, %le9
+  br i1 %isd, label %ret_dig, label %ret0
+ret_dig:
+  %d64 = zext i8 %d1 to i64
+  %idx = sub i64 %d64, 48
+  ret i64 %idx
+ret0:
+  ret i64 0
+}
+
+define internal i1 @ets_match_pat(i64 %pat, i64 %obj, ptr %binds, ptr %bound) {
+entry:
+  %vk = call i64 @ets_var_kind(i64 %pat)
+  %is_wc = icmp eq i64 %vk, 100
+  br i1 %is_wc, label %ret_true, label %chk_v
+chk_v:
+  %is_v1 = icmp sge i64 %vk, 1
+  %is_v9 = icmp sle i64 %vk, 9
+  %is_var = and i1 %is_v1, %is_v9
+  br i1 %is_var, label %do_var, label %chk_struct
+do_var:
+  %bp = getelementptr [10 x i8], ptr %bound, i64 0, i64 %vk
+  %bv = load i8, ptr %bp, align 1
+  %vp = getelementptr [10 x i64], ptr %binds, i64 0, i64 %vk
+  %already = icmp ne i8 %bv, 0
+  br i1 %already, label %var_cmp, label %var_bind
+var_bind:
+  store i8 1, ptr %bp, align 1
+  store i64 %obj, ptr %vp, align 8
+  ret i1 true
+var_cmp:
+  %old = load i64, ptr %vp, align 8
+  %eq = call i64 @term_eq_exact(i64 %old, i64 %obj)
+  %ok = icmp ne i64 %eq, 0
+  ret i1 %ok
+
+chk_struct:
+  %ppt = and i64 %pat, 3
+  %opt = and i64 %obj, 3
+  %same_pt = icmp eq i64 %ppt, %opt
+  br i1 %same_pt, label %chk_list, label %ret_false
+chk_list:
+  %is_l = icmp eq i64 %ppt, 1
+  br i1 %is_l, label %do_list, label %chk_box
+do_list:
+  %pa = and i64 %pat, -4
+  %oa = and i64 %obj, -4
+  %pp = inttoptr i64 %pa to ptr
+  %op = inttoptr i64 %oa to ptr
+  %phd = load i64, ptr %pp, align 8
+  %ohd = load i64, ptr %op, align 8
+  %hok = call i1 @ets_match_pat(i64 %phd, i64 %ohd, ptr %binds, ptr %bound)
+  br i1 %hok, label %do_tl, label %ret_false
+do_tl:
+  %ptlp = getelementptr i64, ptr %pp, i64 1
+  %otlp = getelementptr i64, ptr %op, i64 1
+  %ptl = load i64, ptr %ptlp, align 8
+  %otl = load i64, ptr %otlp, align 8
+  %tok = call i1 @ets_match_pat(i64 %ptl, i64 %otl, ptr %binds, ptr %bound)
+  ret i1 %tok
+
+chk_box:
+  %is_b = icmp eq i64 %ppt, 2
+  br i1 %is_b, label %do_box, label %do_eq
+do_box:
+  %ba = and i64 %pat, -4
+  %boa = and i64 %obj, -4
+  %bp2 = inttoptr i64 %ba to ptr
+  %bop = inttoptr i64 %boa to ptr
+  %phdr = load i64, ptr %bp2, align 8
+  %ohdr = load i64, ptr %bop, align 8
+  %pst = and i64 %phdr, 63
+  %ost = and i64 %ohdr, 63
+  %p_tup = icmp eq i64 %pst, 0
+  %o_tup = icmp eq i64 %ost, 0
+  %both_tup = and i1 %p_tup, %o_tup
+  br i1 %both_tup, label %do_tup, label %do_eq
+do_tup:
+  %same_h = icmp eq i64 %phdr, %ohdr
+  br i1 %same_h, label %tup_loop_init, label %ret_false
+tup_loop_init:
+  %ar = lshr i64 %phdr, 6
+  br label %tup_loop
+tup_loop:
+  %ti = phi i64 [ 1, %tup_loop_init ], [ %ti1, %tup_cont ]
+  %tc = icmp sle i64 %ti, %ar
+  br i1 %tc, label %tup_step, label %ret_true
+tup_step:
+  %pep = getelementptr i64, ptr %bp2, i64 %ti
+  %oep = getelementptr i64, ptr %bop, i64 %ti
+  %pev = load i64, ptr %pep, align 8
+  %oev = load i64, ptr %oep, align 8
+  %eok = call i1 @ets_match_pat(i64 %pev, i64 %oev, ptr %binds, ptr %bound)
+  br i1 %eok, label %tup_cont, label %ret_false
+tup_cont:
+  %ti1 = add i64 %ti, 1
+  br label %tup_loop
+
+do_eq:
+  %eq2 = call i64 @term_eq_exact(i64 %pat, i64 %obj)
+  %ok2 = icmp ne i64 %eq2, 0
+  ret i1 %ok2
+ret_true:
+  ret i1 true
+ret_false:
+  ret i1 false
+}
+
+define internal i64 @ets_collect_binds(ptr %proc, ptr %binds, ptr %bound) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 9, %entry ], [ %i1, %cont ]
+  %acc = phi i64 [ 59, %entry ], [ %acc_n, %cont ]
+  %c = icmp sge i64 %i, 1
+  br i1 %c, label %step, label %done
+step:
+  %bp = getelementptr [10 x i8], ptr %bound, i64 0, i64 %i
+  %bv = load i8, ptr %bp, align 1
+  %has = icmp ne i8 %bv, 0
+  br i1 %has, label %add_v, label %cont
+add_v:
+  %vp = getelementptr [10 x i64], ptr %binds, i64 0, i64 %i
+  %vv = load i64, ptr %vp, align 8
+  %acc1 = call i64 @term_make_cons(ptr %proc, i64 %vv, i64 %acc)
+  br label %cont
+cont:
+  %acc_n = phi i64 [ %acc, %step ], [ %acc1, %add_v ]
+  %i1 = sub i64 %i, 1
+  br label %loop
+done:
+  ret i64 %acc
+}
+
+define internal i64 @ets_eval_ms(ptr %proc, i64 %expr, i64 %obj, ptr %binds, ptr %bound) {
+entry:
+  %vk = call i64 @ets_var_kind(i64 %expr)
+  %is_v1 = icmp sge i64 %vk, 1
+  %is_v9 = icmp sle i64 %vk, 9
+  %is_var = and i1 %is_v1, %is_v9
+  br i1 %is_var, label %ret_var, label %chk_whole
+ret_var:
+  %vp = getelementptr [10 x i64], ptr %binds, i64 0, i64 %vk
+  %vv = load i64, ptr %vp, align 8
+  ret i64 %vv
+chk_whole:
+  %is_w = icmp eq i64 %vk, 101
+  br i1 %is_w, label %ret_obj, label %chk_all
+ret_obj:
+  ret i64 %obj
+chk_all:
+  %is_all = icmp eq i64 %vk, 102
+  br i1 %is_all, label %ret_all, label %chk_tup
+ret_all:
+  %al = call i64 @ets_collect_binds(ptr %proc, ptr %binds, ptr %bound)
+  ret i64 %al
+
+chk_tup:
+  %pt = and i64 %expr, 3
+  %is_b = icmp eq i64 %pt, 2
+  br i1 %is_b, label %do_box, label %ret_lit
+do_box:
+  %ba = and i64 %expr, -4
+  %bp = inttoptr i64 %ba to ptr
+  %hdr = load i64, ptr %bp, align 8
+  %st = and i64 %hdr, 63
+  %is_t = icmp eq i64 %st, 0
+  br i1 %is_t, label %do_tup, label %ret_lit
+do_tup:
+  %ar = lshr i64 %hdr, 6
+  %is_t1 = icmp eq i64 %ar, 1
+  br i1 %is_t1, label %tup_quote, label %chk_t2
+tup_quote:
+  ; 1-tuple {Inner}: construct tuple by evaluating each element of Inner
+  %q1p = getelementptr i64, ptr %bp, i64 1
+  %q1 = load i64, ptr %q1p, align 8
+  %qpt = and i64 %q1, 3
+  %qisb = icmp eq i64 %qpt, 2
+  br i1 %qisb, label %tq_chk, label %ret_q1
+ret_q1:
+  ret i64 %q1
+tq_chk:
+  %qa = and i64 %q1, -4
+  %qp = inttoptr i64 %qa to ptr
+  %qh = load i64, ptr %qp, align 8
+  %qst = and i64 %qh, 63
+  %qist = icmp eq i64 %qst, 0
+  br i1 %qist, label %tq_build, label %ret_q1
+tq_build:
+  %qar = lshr i64 %qh, 6
+  %qwords = add i64 %qar, 1
+  %qnew = call ptr @heap_alloc(ptr %proc, i64 %qwords)
+  store i64 %qh, ptr %qnew, align 8
+  br label %tq_loop
+tq_loop:
+  %qi = phi i64 [ 1, %tq_build ], [ %qi1, %tq_step ]
+  %qc = icmp sle i64 %qi, %qar
+  br i1 %qc, label %tq_step, label %tq_done
+tq_step:
+  %qep = getelementptr i64, ptr %qp, i64 %qi
+  %qev = load i64, ptr %qep, align 8
+  %qrv = call i64 @ets_eval_ms(ptr %proc, i64 %qev, i64 %obj, ptr %binds, ptr %bound)
+  %qdp = getelementptr i64, ptr %qnew, i64 %qi
+  store i64 %qrv, ptr %qdp, align 8
+  %qi1 = add i64 %qi, 1
+  br label %tq_loop
+tq_done:
+  %qni = ptrtoint ptr %qnew to i64
+  %qnt = or i64 %qni, 2
+  ret i64 %qnt
+
+chk_t2:
+  %is_t2 = icmp eq i64 %ar, 2
+  br i1 %is_t2, label %tup_const, label %chk_t3
+tup_const:
+  %c_op_p = getelementptr i64, ptr %bp, i64 1
+  %c_op = load i64, ptr %c_op_p, align 8
+  %c_om = and i64 %c_op, 63
+  %c_isa = icmp eq i64 %c_om, 11
+  br i1 %c_isa, label %tc_chk, label %ret_lit
+tc_chk:
+  %c_lp = alloca i64, align 8
+  %c_np = call ptr @atom_name(i64 %c_op, ptr %c_lp)
+  %c_len = load i64, ptr %c_lp, align 8
+  %is_con = call i1 @ets_streq(ptr %c_np, i64 %c_len, ptr @.e_op_con, i64 5)
+  br i1 %is_con, label %tc_ret, label %ret_lit
+tc_ret:
+  %c_vp = getelementptr i64, ptr %bp, i64 2
+  %c_vv = load i64, ptr %c_vp, align 8
+  ret i64 %c_vv
+
+chk_t3:
+  %is_t3 = icmp eq i64 %ar, 3
+  br i1 %is_t3, label %do_binop, label %ret_lit
+do_binop:
+  %op_p = getelementptr i64, ptr %bp, i64 1
+  %e1_p = getelementptr i64, ptr %bp, i64 2
+  %e2_p = getelementptr i64, ptr %bp, i64 3
+  %op_a = load i64, ptr %op_p, align 8
+  %e1 = load i64, ptr %e1_p, align 8
+  %e2 = load i64, ptr %e2_p, align 8
+  %om = and i64 %op_a, 63
+  %o_isa = icmp eq i64 %om, 11
+  br i1 %o_isa, label %bo_eval, label %ret_lit
+bo_eval:
+  %v1 = call i64 @ets_eval_ms(ptr %proc, i64 %e1, i64 %obj, ptr %binds, ptr %bound)
+  %v2 = call i64 @ets_eval_ms(ptr %proc, i64 %e2, i64 %obj, ptr %binds, ptr %bound)
+  %olp = alloca i64, align 8
+  %onp = call ptr @atom_name(i64 %op_a, ptr %olp)
+  %olen = load i64, ptr %olp, align 8
+  %is_and = call i1 @ets_streq(ptr %onp, i64 %olen, ptr @.e_op_and, i64 7)
+  br i1 %is_and, label %bo_and, label %bo_c_or
+bo_and:
+  %a_ok1 = icmp eq i64 %v1, 75
+  %a_ok2 = icmp eq i64 %v2, 75
+  %a_ok = and i1 %a_ok1, %a_ok2
+  %a_r = select i1 %a_ok, i64 75, i64 11
+  ret i64 %a_r
+bo_c_or:
+  %is_or = call i1 @ets_streq(ptr %onp, i64 %olen, ptr @.e_op_or, i64 6)
+  br i1 %is_or, label %bo_or, label %bo_c_eeq
+bo_or:
+  %o_ok1 = icmp eq i64 %v1, 75
+  %o_ok2 = icmp eq i64 %v2, 75
+  %o_ok = or i1 %o_ok1, %o_ok2
+  %o_r = select i1 %o_ok, i64 75, i64 11
+  ret i64 %o_r
+bo_c_eeq:
+  %is_eeq = call i1 @ets_streq(ptr %onp, i64 %olen, ptr @.e_op_eeq, i64 3)
+  br i1 %is_eeq, label %bo_eeq, label %bo_c_ene
+bo_eeq:
+  %eeq_v = call i64 @term_eq_exact(i64 %v1, i64 %v2)
+  %eeq_b = icmp ne i64 %eeq_v, 0
+  %eeq_r = select i1 %eeq_b, i64 75, i64 11
+  ret i64 %eeq_r
+bo_c_ene:
+  %is_ene = call i1 @ets_streq(ptr %onp, i64 %olen, ptr @.e_op_ene, i64 3)
+  br i1 %is_ene, label %bo_ene, label %bo_cmp
+bo_ene:
+  %ene_v = call i64 @term_eq_exact(i64 %v1, i64 %v2)
+  %ene_b = icmp eq i64 %ene_v, 0
+  %ene_r = select i1 %ene_b, i64 75, i64 11
+  ret i64 %ene_r
+bo_cmp:
+  %cv = call i64 @term_compare(i64 %v1, i64 %v2)
+  %is_gt = call i1 @ets_streq(ptr %onp, i64 %olen, ptr @.e_op_gt, i64 1)
+  %is_lt = call i1 @ets_streq(ptr %onp, i64 %olen, ptr @.e_op_lt, i64 1)
+  %is_ge = call i1 @ets_streq(ptr %onp, i64 %olen, ptr @.e_op_ge, i64 2)
+  %is_le = call i1 @ets_streq(ptr %onp, i64 %olen, ptr @.e_op_le, i64 2)
+  %is_eq = call i1 @ets_streq(ptr %onp, i64 %olen, ptr @.e_op_eq, i64 2)
+  %is_ne = call i1 @ets_streq(ptr %onp, i64 %olen, ptr @.e_op_ne, i64 2)
+  %r_gt = icmp sgt i64 %cv, 0
+  %r_lt = icmp slt i64 %cv, 0
+  %r_ge = icmp sge i64 %cv, 0
+  %r_le = icmp sle i64 %cv, 0
+  %r_eq = icmp eq i64 %cv, 0
+  %r_ne = icmp ne i64 %cv, 0
+  %b0 = and i1 %is_gt, %r_gt
+  %b1 = and i1 %is_lt, %r_lt
+  %b2 = and i1 %is_ge, %r_ge
+  %b3 = and i1 %is_le, %r_le
+  %b4 = and i1 %is_eq, %r_eq
+  %b5 = and i1 %is_ne, %r_ne
+  %b01 = or i1 %b0, %b1
+  %b23 = or i1 %b2, %b3
+  %b45 = or i1 %b4, %b5
+  %b03 = or i1 %b01, %b23
+  %b_any = or i1 %b03, %b45
+  %b_res = select i1 %b_any, i64 75, i64 11
+  ret i64 %b_res
+
+ret_lit:
+  ret i64 %expr
+}
+
+define internal i1 @ets_eval_guards(ptr %proc, i64 %glist, i64 %obj, ptr %binds, ptr %bound) {
+entry:
+  br label %loop
+loop:
+  %c = phi i64 [ %glist, %entry ], [ %tl, %step ]
+  %pt = and i64 %c, 3
+  %isl = icmp eq i64 %pt, 1
+  br i1 %isl, label %step, label %ok
+step:
+  %ca = and i64 %c, -4
+  %cp = inttoptr i64 %ca to ptr
+  %hd = load i64, ptr %cp, align 8
+  %tlp = getelementptr i64, ptr %cp, i64 1
+  %tl = load i64, ptr %tlp, align 8
+  %gv = call i64 @ets_eval_ms(ptr %proc, i64 %hd, i64 %obj, ptr %binds, ptr %bound)
+  %gok = icmp eq i64 %gv, 75
+  br i1 %gok, label %loop, label %fail
+ok:
+  ret i1 true
+fail:
+  ret i1 false
 }
 
 ; =============================================================================
