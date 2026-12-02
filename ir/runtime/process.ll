@@ -84,7 +84,8 @@
   i64             ; 2 (+16) val
 }
 
-; External declarations: NUMA allocator (ir/runtime/numa.ll)
+; External declarations: HAL & NUMA allocator (ir/runtime/numa.ll)
+declare ptr  @hal_alloc_pages(i64 %num_pages, i64 %numa_node)
 declare i64  @numa_node_count()
 declare ptr  @numa_get_node(i64 %node_id)
 declare ptr  @numa_alloc_pages(i64 %numa_node, i64 %num_pages)
@@ -107,11 +108,15 @@ declare i64  @term_compare(i64 %a, i64 %b)
 ; Global Process Table, Process Registry, Refs & Links Lock
 ; =============================================================================
 
-; Lock-free 65536-slot PID -> %struct.Process* table (512 KB in BSS)
-@g_proc_table  = global [65536 x ptr] zeroinitializer, align 8
-@g_next_pid    = global i64 1, align 8
-@g_next_ref    = global i64 1, align 8
-@g_alive_procs = global i64 0, align 8
+; Dynamic lock-free PID -> %struct.Process* table:
+; 2,097,152 slots (1 << 21, 16 MB via @hal_alloc_pages at boot; fallback 65536 -> 4096)
+@g_proc_table_ptr      = global ptr null, align 8
+@g_proc_table_cap      = global i64 4096, align 8
+@g_proc_table_mask     = global i64 4095, align 8
+@g_proc_table_fallback = global [4096 x ptr] zeroinitializer, align 8
+@g_next_pid            = global i64 1, align 8
+@g_next_ref            = global i64 1, align 8
+@g_alive_procs         = global i64 0, align 8
 
 ; Process name registry (1024 entries: atom -> pid)
 @g_reg_atoms   = global [1024 x i64] zeroinitializer, align 8
@@ -180,6 +185,41 @@ entry:
   store atomic i64 0, ptr @g_reg_lock release, align 8
   store atomic i64 0, ptr @g_links_lock release, align 8
   store atomic i64 0, ptr @g_atom_process release, align 8
+
+  ; Allocate 2,097,152-slot (16 MB = 4096 pages) lock-free PID table if not yet allocated
+  %existing = load ptr, ptr @g_proc_table_ptr, align 8
+  %already = icmp ne ptr %existing, null
+  br i1 %already, label %done, label %try_2m
+
+try_2m:
+  %t2m = call ptr @hal_alloc_pages(i64 4096, i64 0)
+  %ok_2m = icmp ne ptr %t2m, null
+  br i1 %ok_2m, label %set_2m, label %try_64k
+
+set_2m:
+  store ptr %t2m, ptr @g_proc_table_ptr, align 8
+  store i64 2097152, ptr @g_proc_table_cap, align 8
+  store i64 2097151, ptr @g_proc_table_mask, align 8
+  br label %done
+
+try_64k:
+  %t64k = call ptr @hal_alloc_pages(i64 128, i64 0)
+  %ok_64k = icmp ne ptr %t64k, null
+  br i1 %ok_64k, label %set_64k, label %use_fallback
+
+set_64k:
+  store ptr %t64k, ptr @g_proc_table_ptr, align 8
+  store i64 65536, ptr @g_proc_table_cap, align 8
+  store i64 65535, ptr @g_proc_table_mask, align 8
+  br label %done
+
+use_fallback:
+  store ptr @g_proc_table_fallback, ptr @g_proc_table_ptr, align 8
+  store i64 4096, ptr @g_proc_table_cap, align 8
+  store i64 4095, ptr @g_proc_table_mask, align 8
+  br label %done
+
+done:
   ret void
 }
 
@@ -460,9 +500,15 @@ entry:
   br i1 %is_pid, label %lookup, label %ret_null
 
 lookup:
+  %tbl = load ptr, ptr @g_proc_table_ptr, align 8
+  %no_tbl = icmp eq ptr %tbl, null
+  br i1 %no_tbl, label %ret_null, label %do_lookup
+
+do_lookup:
+  %mask = load i64, ptr @g_proc_table_mask, align 8
   %pid_num = lshr i64 %pid, 4
-  %slot = and i64 %pid_num, 65535
-  %slot_ptr = getelementptr inbounds [65536 x ptr], ptr @g_proc_table, i64 0, i64 %slot
+  %slot = and i64 %pid_num, %mask
+  %slot_ptr = getelementptr inbounds ptr, ptr %tbl, i64 %slot
   %proc = load atomic ptr, ptr %slot_ptr acquire, align 8
   %is_null = icmp eq ptr %proc, null
   br i1 %is_null, label %ret_null, label %verify
@@ -501,15 +547,28 @@ entry:
 define i64 @proc_list_all(ptr %proc) #0 {
 entry:
   %is_null = icmp eq ptr %proc, null
-  br i1 %is_null, label %ret_nil, label %loop
+  br i1 %is_null, label %ret_nil, label %prep
 
 ret_nil:
   ret i64 59
 
+prep:
+  %tbl = load ptr, ptr @g_proc_table_ptr, align 8
+  %no_tbl = icmp eq ptr %tbl, null
+  br i1 %no_tbl, label %ret_nil, label %calc_limit
+
+calc_limit:
+  %cap = load i64, ptr @g_proc_table_cap, align 8
+  %max_pid = load atomic i64, ptr @g_next_pid monotonic, align 8
+  %lt_cap = icmp ult i64 %max_pid, %cap
+  %limit = select i1 %lt_cap, i64 %max_pid, i64 %cap
+  %is_zero = icmp eq i64 %limit, 0
+  br i1 %is_zero, label %ret_nil, label %loop
+
 loop:
-  %i = phi i64 [ 0, %entry ], [ %i_next, %next ]
-  %acc = phi i64 [ 59, %entry ], [ %acc_next, %next ]
-  %slot_ptr = getelementptr inbounds [65536 x ptr], ptr @g_proc_table, i64 0, i64 %i
+  %i = phi i64 [ 0, %calc_limit ], [ %i_next, %next ]
+  %acc = phi i64 [ 59, %calc_limit ], [ %acc_next, %next ]
+  %slot_ptr = getelementptr inbounds ptr, ptr %tbl, i64 %i
   %p = load atomic ptr, ptr %slot_ptr acquire, align 8
   %has = icmp ne ptr %p, null
   br i1 %has, label %check_st, label %skip
@@ -537,7 +596,7 @@ skip:
 next:
   %acc_next = phi i64 [ %new_acc, %prepend ], [ %acc, %skip ]
   %i_next = add nuw i64 %i, 1
-  %more = icmp ult i64 %i_next, 65536
+  %more = icmp ult i64 %i_next, %limit
   br i1 %more, label %loop, label %done
 
 done:
@@ -615,22 +674,18 @@ entry:
 alloc_pcb:
   %target_node = call i64 @proc_pick_numa_node(ptr %parent)
 
-  ; Allocate 1 page (4096 bytes) for %struct.Process (2416 bytes, zero-initialized)
-  %proc = call ptr @numa_alloc_pages(i64 %target_node, i64 1)
+  ; Single NUMA-local slab allocation:
+  ;   [0..2431]    %struct.Process (2416 bytes, 16-byte padded)
+  ;   [2432..4479] Initial heap+stack (2048 bytes = 256 words; grows via @gc_collect)
+  ; Zero-initialized by OS/HAL 2 MB arena pages — no full xregs/heap memset!
+  %proc = call ptr @numa_alloc_bytes(i64 %target_node, i64 4480)
   %no_pcb = icmp eq ptr %proc, null
-  br i1 %no_pcb, label %ret_fail, label %alloc_heap
-
-alloc_heap:
-  ; Allocate 16 pages (65536 bytes = 8192 words) for initial heap+stack
-  %heap = call ptr @numa_alloc_pages(i64 %target_node, i64 16)
-  %no_heap = icmp eq ptr %heap, null
-  br i1 %no_heap, label %fail_free_pcb, label %init_proc
-
-fail_free_pcb:
-  call void @numa_free_pages(i64 %target_node, ptr %proc, i64 1)
-  br label %ret_fail
+  br i1 %no_pcb, label %ret_fail, label %init_proc
 
 init_proc:
+  %heap = getelementptr inbounds i8, ptr %proc, i64 2432
+  %hend = getelementptr inbounds i8, ptr %heap, i64 2048
+
   %pid_num = atomicrmw add ptr @g_next_pid, i64 1 monotonic, align 8
   %pid_shifted = shl i64 %pid_num, 4
   %pid = or i64 %pid_shifted, 3
@@ -644,7 +699,6 @@ init_proc:
   %f_fcalls = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 2
   store i64 4000, ptr %f_fcalls, align 8
 
-  %hend = getelementptr inbounds i8, ptr %heap, i64 65536
   %f_heap = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 4
   store ptr %heap, ptr %f_heap, align 8
   %f_htop = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 5
@@ -654,7 +708,7 @@ init_proc:
   %f_hend = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 7
   store ptr %hend, ptr %f_hend, align 8
   %f_heap_sz = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 8
-  store i64 8192, ptr %f_heap_sz, align 8
+  store i64 256, ptr %f_heap_sz, align 8
 
   %exp_mod_ptr = getelementptr inbounds %struct.Export, ptr %exp, i64 0, i32 4
   %exp_mod = load ptr, ptr %exp_mod_ptr, align 8
@@ -697,8 +751,10 @@ copy_args_loop:
   br i1 %more_args, label %copy_args_loop, label %register_proc
 
 register_proc:
-  %slot = and i64 %pid_num, 65535
-  %slot_ptr = getelementptr inbounds [65536 x ptr], ptr @g_proc_table, i64 0, i64 %slot
+  %tbl = load ptr, ptr @g_proc_table_ptr, align 8
+  %mask = load i64, ptr @g_proc_table_mask, align 8
+  %slot = and i64 %pid_num, %mask
+  %slot_ptr = getelementptr inbounds ptr, ptr %tbl, i64 %slot
   store atomic ptr %proc, ptr %slot_ptr release, align 8
 
   %old_alive = atomicrmw add ptr @g_alive_procs, i64 1 seq_cst, align 8
@@ -1766,8 +1822,10 @@ cleanup_tables:
   %pid_ptr = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 0
   %pid = load i64, ptr %pid_ptr, align 8
   %pid_num = lshr i64 %pid, 4
-  %slot = and i64 %pid_num, 65535
-  %slot_ptr = getelementptr inbounds [65536 x ptr], ptr @g_proc_table, i64 0, i64 %slot
+  %tbl = load ptr, ptr @g_proc_table_ptr, align 8
+  %mask = load i64, ptr @g_proc_table_mask, align 8
+  %slot = and i64 %pid_num, %mask
+  %slot_ptr = getelementptr inbounds ptr, ptr %tbl, i64 %slot
   %cmpx = cmpxchg ptr %slot_ptr, ptr %proc, ptr null acq_rel acquire, align 8
 
   ; Unregister any registered name for this PID
@@ -1884,7 +1942,11 @@ free_heaps:
   %heap_ptr = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 4
   %heap = load ptr, ptr %heap_ptr, align 8
   %has_heap = icmp ne ptr %heap, null
-  br i1 %has_heap, label %do_free_heap, label %check_old_heap
+  ; Never call numa_free_pages on the embedded 2 KB initial slab heap (proc + 2432)!
+  %embedded_heap = getelementptr inbounds i8, ptr %proc, i64 2432
+  %not_embedded = icmp ne ptr %heap, %embedded_heap
+  %can_free_heap = and i1 %has_heap, %not_embedded
+  br i1 %can_free_heap, label %do_free_heap, label %check_old_heap
 
 do_free_heap:
   %hsz_ptr = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 8

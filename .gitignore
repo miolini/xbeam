@@ -3,6 +3,7 @@ build/
 examples/phoenix_hello/ebin/
 examples/openriak/ebin/
 examples/rabbitmq/ebin/
+benchmarks/*.beam
 *.o
 *.bc
 *.s

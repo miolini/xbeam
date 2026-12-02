@@ -233,6 +233,9 @@ declare i64  @beam_call_mfa_sync(ptr, i64, i64, i64)
 @.f_mkref = private unnamed_addr constant [8 x i8] c"make_ref"
 @.f_sysin = private unnamed_addr constant [11 x i8] c"system_info"
 @.f_mtime = private unnamed_addr constant [14 x i8] c"monotonic_time"
+@.u_msec  = private unnamed_addr constant [11 x i8] c"millisecond"
+@.u_usec  = private unnamed_addr constant [11 x i8] c"microsecond"
+@.u_sec   = private unnamed_addr constant [6 x i8]  c"second"
 @.f_disp  = private unnamed_addr constant [7 x i8] c"display"
 @.f_halt  = private unnamed_addr constant [4 x i8] c"halt"
 @.f_isint = private unnamed_addr constant [10 x i8] c"is_integer"
@@ -1939,7 +1942,36 @@ c_mtime:
   br i1 %is_mtime, label %b_mtime, label %c_disp
 b_mtime:
   %ns_t = call i64 @hal_time_ns()
-  %ns_sh = shl i64 %ns_t, 4
+  %mt_has_u = icmp sge i64 %arity, 1
+  br i1 %mt_has_u, label %b_mtime_unit, label %b_mtime_ret
+b_mtime_unit:
+  %mt_ut = and i64 %a0, 63
+  %mt_isa = icmp eq i64 %mt_ut, 11
+  br i1 %mt_isa, label %b_mtime_aname, label %b_mtime_ret
+b_mtime_aname:
+  %mt_ul = alloca i64, align 8
+  %mt_un = call ptr @atom_name(i64 %a0, ptr %mt_ul)
+  %mt_ulen = load i64, ptr %mt_ul, align 8
+  %mt_is_ms = call i1 @streq(ptr %mt_un, i64 %mt_ulen, ptr @.u_msec, i64 11)
+  br i1 %mt_is_ms, label %b_mtime_ms, label %b_mtime_chk_us
+b_mtime_ms:
+  %ns_ms = sdiv i64 %ns_t, 1000000
+  br label %b_mtime_ret
+b_mtime_chk_us:
+  %mt_is_us = call i1 @streq(ptr %mt_un, i64 %mt_ulen, ptr @.u_usec, i64 11)
+  br i1 %mt_is_us, label %b_mtime_us, label %b_mtime_chk_s
+b_mtime_us:
+  %ns_us = sdiv i64 %ns_t, 1000
+  br label %b_mtime_ret
+b_mtime_chk_s:
+  %mt_is_s = call i1 @streq(ptr %mt_un, i64 %mt_ulen, ptr @.u_sec, i64 6)
+  br i1 %mt_is_s, label %b_mtime_s, label %b_mtime_ret
+b_mtime_s:
+  %ns_s = sdiv i64 %ns_t, 1000000000
+  br label %b_mtime_ret
+b_mtime_ret:
+  %mt_val = phi i64 [ %ns_t, %b_mtime ], [ %ns_t, %b_mtime_unit ], [ %ns_ms, %b_mtime_ms ], [ %ns_us, %b_mtime_us ], [ %ns_s, %b_mtime_s ], [ %ns_t, %b_mtime_chk_s ]
+  %ns_sh = shl i64 %mt_val, 4
   %ns_r = or i64 %ns_sh, 15
   ret i64 %ns_r
 

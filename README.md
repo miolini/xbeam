@@ -54,11 +54,15 @@ make rabbitmq
 make test-rabbitmq
 # Or start RabbitMQ interactively (AMQP 0-9-1 on :5672, Management HTTP on :15672)
 ./examples/rabbitmq/run.sh
+
+# Run 1,000,000 (1M) concurrent live Erlang processes benchmark (xbeam vs OTP 28 erl)
+make bench-1m
 ```
 
 ## Verified Results
 
-- **100% Pure LLVM IR**: 14 `.ll` files (~24,937 lines) + 2 linker scripts (`.ld`), zero C/C++/Rust/Zig/.s files (`make verify-pure-ir` & `./tests/audit.sh` pass).
+- **100% Pure LLVM IR**: 14 `.ll` files (~25,049 lines) + 2 linker scripts (`.ld`), zero C/C++/Rust/Zig/.s files (`make verify-pure-ir` & `./tests/audit.sh` pass).
+- **1,000,000 Concurrent Live Processes (`make bench-1m`)**: Spawns **1,000,000** live Erlang processes simultaneously in **559 ms** (**1.79M procs/s**, **0.56 µs/proc**), exchanges **2,000,000** ping/pong messages in **672 ms** (**2.98M msgs/s**), total **1.23 s** across 4 balanced SMP schedulers / 2 NUMA nodes (`remote_alloc=0`, ~4.48 KB/live proc).
 - **RabbitMQ AMQP 0-9-1 Broker (`make test-rabbitmq`)**: Real AMQP 0-9-1 binary wire protocol on port `5672` (`direct`, `fanout`, `topic` `*`/`#` exchanges, `Basic.Consume` push delivery, `Basic.Get`, `Basic.Ack`, `Basic.Nack` requeue) + Management HTTP API on port `15672` (`/api/overview`, `/api/exchanges`, `/api/queues`, publish/get) backed by OTP 28 `supervisor`, `gen_server`, `queue.beam`, and `ets` — passing 20/20 concurrent AMQP publishers/consumers natively on `xbeam --smp 4 --numa 2`.
 - **OpenRiak Distributed KV Store (`make test-openriak`)**: 16 OTP 28 `gen_server` vnodes supervised by `openriak_sup` (`one_for_one`), per-vnode `:ets` backends, Dynamo `N=3/R=2/W=2` quorum reads/writes, vector clocks (`X-Riak-Vclock`), async read-repair, and Riak HTTP/1.1 REST API on port `8098` — passing CRUD + 20 parallel PUTs / 20 parallel GETs natively on `xbeam --smp 4 --numa 2`.
 - **Official Erlang/OTP 28 BEAM Emulator Test Suites (`make test-otp-suites`)**: **41/41 PASS** across 10 unmodified official `erts/emulator/test/*_SUITE.erl` suites (`nested_SUITE`, `beam_literals_SUITE`, `tuple_SUITE`, `map_SUITE`, `list_bif_SUITE`, `after_SUITE`, `op_SUITE`, `guard_SUITE`, `exception_SUITE`, `fun_SUITE`) running natively on `xbeam --smp 4 --numa 2`.

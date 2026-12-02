@@ -428,11 +428,11 @@ entry:
   %stack_bytes = sub i64 %hend_i, %stop_i
   %stack_words = lshr i64 %stack_bytes, 3
 
-  ; Compute new heap size: max(old_sz * 2, old_sz + need_words + stack_words + 512)
+  ; Compute new heap size: max(old_sz * 2, old_sz + need_words + stack_words + 2048)
   %dbl_sz = shl i64 %old_sz, 1
   %min_need1 = add i64 %old_sz, %need_words
   %min_need2 = add i64 %min_need1, %stack_words
-  %min_need = add i64 %min_need2, 512
+  %min_need = add i64 %min_need2, 2048
   %use_dbl = icmp ugt i64 %dbl_sz, %min_need
   %target_words = select i1 %use_dbl, i64 %dbl_sz, i64 %min_need
   ; Convert words -> 4096-byte pages (512 words per page)

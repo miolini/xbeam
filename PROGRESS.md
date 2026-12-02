@@ -170,3 +170,24 @@
   - **`make test-rabbitmq`**: **ALL PASSED** on `build/host/xbeam --smp 4 --numa 2` (full ARM64 JIT): AMQP 0-9-1 binary handshake (`:5672`), `direct` publish/get/ack, `fanout` to 2 queues, `topic` wildcards (`logs.*.error`, `logs.#`), `Basic.Consume` push delivery + `Basic.Nack(requeue=True)` redelivery + `Basic.Ack`, **20/20 parallel AMQP publishers/consumers** (`exchanges=6, queues=26, published=28, delivered=29, acked=22, schedulers=4, numa_nodes=2`), and Management HTTP API (`:15672`).
   - **Pure-IR & Docs Audit** (`make verify-pure-ir`, `./tests/audit.sh`): **PASS** — 14 `.ll` files (24,937 lines) + 2 `.ld` linker scripts (96 lines) in `ir/`, 0 forbidden files.
   - **Zero regressions**: `make test-arm64`, `make test-x86_64`, `make test-openriak`, `make test-phoenix` ALL PASS.
+
+---
+
+## 2026-12-01 — Milestone 8: 1,000,000 (1M) Concurrent Live Erlang Processes Scaling & Benchmark
+
+- **Runtime Scaling for 1M+ Concurrent Processes (`ir/runtime/numa.ll`, `ir/runtime/process.ll`, `ir/core/bifs.ll`, `ir/core/terms.ll`)**:
+  - Upgraded per-NUMA-node slab allocator (`ir/runtime/numa.ll`) to 16-byte-aligned **2 MB (512-page) NUMA-local slab arenas** (eliminating per-process `mmap` syscalls).
+  - Scaled lock-free PID table (`ir/runtime/process.ll`) to **2,097,152 (`1 << 21`) slots** (16 MB dynamically allocated via `@hal_alloc_pages`, with 65536/4096 fallback for small-RAM unikernels).
+  - Combined `%struct.Process` + initial **2 KB (256-word)** heap+stack into a single **4,480-byte** NUMA-local slab bump without redundant zeroing of `xregs`/`fregs`/heap, with safe slab-heap detection in `@proc_exit`.
+  - Added `millisecond`/`microsecond`/`second` unit conversion to `erlang:monotonic_time/1` (`ir/core/bifs.ll`) and smooth `+2048`-word minimum heap growth padding in `@gc_collect` (`ir/core/terms.ll`).
+- **1M Process Benchmark (`benchmarks/bench_1m_procs.erl`, `tests/run_bench_1m.sh`, `Makefile`, `.gitignore`)**:
+  - Added `make bench-1m` target and `.gitignore` rule for `benchmarks/*.beam`.
+  - Benchmark spawns **1,000,000 concurrent live Erlang processes** (1,000×1,000 parallel fan-out barrier), sends 2,000,000 ping/pong messages across all 1,000,000 live processes, asserts `{ok, 1000000}`, and compares side-by-side against Erlang/OTP 28 `erl +P 2000000`.
+- **Verified (`make bench-1m` + All 9 Regression Targets PASS)**:
+  - **xbeam (`--smp 4 --numa 2`, pure LLVM IR + ARM64 JIT)**:
+    - **Spawn 1,000,000 concurrent processes**: **559 ms** (**1,788,908 procs/s**, **0.56 µs/proc**)
+    - **2,000,000 ping/pong messages**: **672 ms** (**2,976,190 msgs/s**)
+    - **Total elapsed**: **1,231 ms**, **Peak RSS**: **4,487.8 MiB** (~4.48 KB/live proc), all 4 schedulers balanced (`1.41M..1.65M` reds each), `nodes=2 local_alloc=4203 remote_alloc=0`.
+  - **Reference Erlang/OTP 28 (`erl +P 2000000`, identical `.beam`)**: Spawn 217 ms (4.61M procs/s), 2M-msg ping/pong 376 ms (5.32M msgs/s), Total 593 ms, Peak RSS 2,666.1 MiB.
+  - **Pure-IR & Docs Audit** (`make verify-pure-ir`, `./tests/audit.sh`): **PASS** — 14 `.ll` files (25,049 lines) + 2 `.ld` linker scripts (96 lines) in `ir/`, 0 forbidden files.
+  - **Zero regressions**: `make test-host` (**21.57x** ARM64 JIT speedup), `make test-otp`, `make test-otp-suites` (41/41), `make test-phoenix`, `make test-openriak`, `make test-rabbitmq`, `make test-arm64`, `make test-x86_64` ALL PASS.

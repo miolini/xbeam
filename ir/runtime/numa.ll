@@ -17,14 +17,14 @@
 
 ; Per-NUMA-node bump/slab allocator state (64 bytes)
 %struct.NumaSlab = type {
-  ptr,            ; 0 (+0)  cur_page          - current bump page ptr
-  i64,            ; 1 (+8)  cur_offset        - current byte offset (0..4096)
+  ptr,            ; 0 (+0)  cur_page          - current bump arena chunk ptr
+  i64,            ; 1 (+8)  cur_offset        - current byte offset (0..cur_cap)
   i64,            ; 2 (+16) lock              - atomic spinlock
-  ptr,            ; 3 (+24) msg_free_head     - lock-free/locked %struct.Message* freelist
+  ptr,            ; 3 (+24) msg_free_head     - %struct.Message* freelist
   i64,            ; 4 (+32) msg_free_lock     - spinlock for msg freelist
   i64,            ; 5 (+40) msg_free_count    - number of cached free messages
   i64,            ; 6 (+48) alloc_bytes_total - total slab bytes allocated
-  i64             ; 7 (+56) reserved
+  i64             ; 7 (+56) cur_cap           - current arena chunk capacity in bytes
 }
 
 ; HAL declarations (docs/ABI.md section 4.1)
@@ -443,19 +443,21 @@ done:
 }
 
 ; =============================================================================
-; Per-NUMA-Node Bump/Slab Allocator (for Processes, Messages, Links, Off-heap)
+; Per-NUMA-Node Large-Arena Bump/Slab Allocator (2 MB chunks, 16-byte aligned)
 ; =============================================================================
+; Handles Processes + 2 KB heaps, Messages, Links, DictNodes, and off-heap
+; message fragments with zero per-object mmap syscalls (supports 1M+ procs).
 
 define ptr @numa_alloc_bytes(i64 %numa_node, i64 %bytes) #0 {
 entry:
-  ; Round up to 8-byte alignment
-  %b_plus = add i64 %bytes, 7
-  %aligned = and i64 %b_plus, -8
+  ; Round up to 16-byte alignment
+  %b_plus = add i64 %bytes, 15
+  %aligned = and i64 %b_plus, -16
   %is_zero = icmp ule i64 %aligned, 0
-  %sz = select i1 %is_zero, i64 8, i64 %aligned
+  %sz = select i1 %is_zero, i64 16, i64 %aligned
 
-  ; Large allocations (> 2048 bytes) go straight to page allocator
-  %is_large = icmp ugt i64 %sz, 2048
+  ; Very large allocations (> 64 KB) go straight to page allocator
+  %is_large = icmp ugt i64 %sz, 65536
   br i1 %is_large, label %alloc_large, label %alloc_slab
 
 alloc_large:
@@ -474,23 +476,39 @@ alloc_slab:
 
   %page_ptr_slot = getelementptr inbounds %struct.NumaSlab, ptr %slab, i64 0, i32 0
   %off_slot = getelementptr inbounds %struct.NumaSlab, ptr %slab, i64 0, i32 1
+  %cap_slot = getelementptr inbounds %struct.NumaSlab, ptr %slab, i64 0, i32 7
   %cur_page = load ptr, ptr %page_ptr_slot, align 8
   %cur_off = load i64, ptr %off_slot, align 8
+  %cur_cap = load i64, ptr %cap_slot, align 8
 
   %no_page = icmp eq ptr %cur_page, null
   %end_off = add i64 %cur_off, %sz
-  %overflow = icmp ugt i64 %end_off, 4096
+  %overflow = icmp ugt i64 %end_off, %cur_cap
   %need_new = or i1 %no_page, %overflow
   br i1 %need_new, label %refill_slab, label %bump
 
 refill_slab:
-  %new_page = call ptr @numa_alloc_pages(i64 %safe_node, i64 1)
-  %alloc_fail = icmp eq ptr %new_page, null
-  br i1 %alloc_fail, label %fail_unlock, label %set_new_page
+  ; Try 2 MB (512 pages) arena chunk first; fall back to 256 KB (64 pages) -> 64 KB (16 pages)
+  %chunk_2m = call ptr @numa_alloc_pages(i64 %safe_node, i64 512)
+  %ok_2m = icmp ne ptr %chunk_2m, null
+  br i1 %ok_2m, label %set_new_page, label %try_256k
+
+try_256k:
+  %chunk_256k = call ptr @numa_alloc_pages(i64 %safe_node, i64 64)
+  %ok_256k = icmp ne ptr %chunk_256k, null
+  br i1 %ok_256k, label %set_new_page, label %try_64k
+
+try_64k:
+  %chunk_64k = call ptr @numa_alloc_pages(i64 %safe_node, i64 16)
+  %ok_64k = icmp ne ptr %chunk_64k, null
+  br i1 %ok_64k, label %set_new_page, label %fail_unlock
 
 set_new_page:
+  %new_page = phi ptr [ %chunk_2m, %refill_slab ], [ %chunk_256k, %try_256k ], [ %chunk_64k, %try_64k ]
+  %new_cap  = phi i64 [ 2097152, %refill_slab ], [ 262144, %try_256k ], [ 65536, %try_64k ]
   store ptr %new_page, ptr %page_ptr_slot, align 8
   store i64 %sz, ptr %off_slot, align 8
+  store i64 %new_cap, ptr %cap_slot, align 8
   %tot_slot1 = getelementptr inbounds %struct.NumaSlab, ptr %slab, i64 0, i32 6
   %old_b1 = load i64, ptr %tot_slot1, align 8
   %new_b1 = add i64 %old_b1, %sz
