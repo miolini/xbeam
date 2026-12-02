@@ -52,6 +52,8 @@ declare i64  @xbeam_boot(ptr, i64, i64, i64, i64)
 @g_bundle_len   = internal global i64 0, align 8
 @g_pa_pool      = internal global [65536 x i8] zeroinitializer, align 1
 @g_pa_pool_off  = internal global i64 0, align 8
+@g_pa_dirs      = internal global [32 x ptr] zeroinitializer, align 8
+@g_pa_dir_count = internal global i64 0, align 8
 
 ; CLI option strings
 @.str_smp       = private unnamed_addr constant [6 x i8] c"--smp\00", align 1
@@ -567,6 +569,123 @@ no:
 }
 
 ; Scan directory for *.beam files and append full paths to %files[0..63]
+; Returns count of *.beam files in %dir
+define internal i64 @host_count_pa_beams(ptr %dir) {
+entry:
+  %dp = call ptr @opendir(ptr %dir)
+  %is_null = icmp eq ptr %dp, null
+  br i1 %is_null, label %ret0, label %loop
+
+ret0:
+  ret i64 0
+
+loop:
+  %cnt = phi i64 [ 0, %entry ], [ %cnt_next, %next_ent ]
+  %ent = call ptr @readdir(ptr %dp)
+  %eof = icmp eq ptr %ent, null
+  br i1 %eof, label %close_dir, label %chk
+
+chk:
+  %nlen_p = getelementptr i8, ptr %ent, i64 18
+  %nlen16 = load i16, ptr %nlen_p, align 1
+  %nlen = zext i16 %nlen16 to i64
+  %dname = getelementptr i8, ptr %ent, i64 21
+  %is_beam = call i1 @host_ends_with_beam(ptr %dname, i64 %nlen)
+  %inc = zext i1 %is_beam to i64
+  %cnt_next = add i64 %cnt, %inc
+  br label %next_ent
+
+next_ent:
+  br label %loop
+
+close_dir:
+  %crc = call i32 @closedir(ptr %dp)
+  ret i64 %cnt
+}
+
+; On-demand .beam loader searching registered -pa directories
+define ptr @hal_find_and_load_beam(ptr %mod_name, i64 %mod_len, ptr %out_len) {
+entry:
+  %has_out = icmp ne ptr %out_len, null
+  br i1 %has_out, label %init_out, label %chk_args
+
+init_out:
+  store i64 0, ptr %out_len, align 8
+  br label %chk_args
+
+chk_args:
+  %bad_name = icmp eq ptr %mod_name, null
+  %bad_len = icmp sle i64 %mod_len, 0
+  %bad = or i1 %bad_name, %bad_len
+  br i1 %bad, label %not_found, label %start_search
+
+start_search:
+  %path_buf = alloca [1024 x i8], align 1
+  %tmp_len = alloca i64, align 8
+  %ndirs = load i64, ptr @g_pa_dir_count, align 8
+  br label %dir_loop
+
+dir_loop:
+  %di = phi i64 [ 0, %start_search ], [ %di_next, %dir_next ]
+  %more = icmp slt i64 %di, %ndirs
+  br i1 %more, label %try_dir, label %not_found
+
+try_dir:
+  %dirp = getelementptr [32 x ptr], ptr @g_pa_dirs, i64 0, i64 %di
+  %dir = load ptr, ptr %dirp, align 8
+  %dlen = call i64 @host_strlen(ptr %dir)
+  ; Need dlen + 1 ('/') + mod_len + 5 (".beam") + 1 ('\0') <= 1024
+  %s1 = add i64 %dlen, %mod_len
+  %need = add i64 %s1, 7
+  %fits = icmp ule i64 %need, 1024
+  br i1 %fits, label %build_and_open, label %dir_next
+
+build_and_open:
+  call void @host_memcpy(ptr %path_buf, ptr %dir, i64 %dlen)
+  %p_slash = getelementptr i8, ptr %path_buf, i64 %dlen
+  store i8 47, ptr %p_slash, align 1 ; '/'
+  %off_mod = add i64 %dlen, 1
+  %p_mod = getelementptr i8, ptr %path_buf, i64 %off_mod
+  call void @host_memcpy(ptr %p_mod, ptr %mod_name, i64 %mod_len)
+  %off_ext = add i64 %off_mod, %mod_len
+  %pe0 = getelementptr i8, ptr %path_buf, i64 %off_ext
+  %pe1 = getelementptr i8, ptr %pe0, i64 1
+  %pe2 = getelementptr i8, ptr %pe0, i64 2
+  %pe3 = getelementptr i8, ptr %pe0, i64 3
+  %pe4 = getelementptr i8, ptr %pe0, i64 4
+  %pe5 = getelementptr i8, ptr %pe0, i64 5
+  store i8 46, ptr %pe0, align 1  ; '.'
+  store i8 98, ptr %pe1, align 1  ; 'b'
+  store i8 101, ptr %pe2, align 1 ; 'e'
+  store i8 97, ptr %pe3, align 1  ; 'a'
+  store i8 109, ptr %pe4, align 1 ; 'm'
+  store i8 0, ptr %pe5, align 1   ; '\0'
+
+  store i64 0, ptr %tmp_len, align 8
+  %buf = call ptr @host_read_file(ptr %path_buf, ptr %tmp_len)
+  %found = icmp ne ptr %buf, null
+  br i1 %found, label %got_it, label %dir_next
+
+got_it:
+  %flen = load i64, ptr %tmp_len, align 8
+  br i1 %has_out, label %store_len, label %ret_buf
+
+store_len:
+  store i64 %flen, ptr %out_len, align 8
+  br label %ret_buf
+
+ret_buf:
+  ret ptr %buf
+
+dir_next:
+  %di_next = add i64 %di, 1
+  br label %dir_loop
+
+not_found:
+  ret ptr null
+}
+
+; Scan directory for *.beam files and append full paths to %files[0..63]
 define internal void @host_scan_pa_dir(ptr %dir, ptr %files, ptr %num_files_ptr) {
 entry:
   %dp = call ptr @opendir(ptr %dir)
@@ -742,6 +861,27 @@ handle_pa:
 do_pa:
   %pa_vp = getelementptr ptr, ptr %argv, i64 %pa_p1
   %pa_dir = load ptr, ptr %pa_vp, align 8
+  ; Always register dir in @g_pa_dirs for on-demand @hal_find_and_load_beam
+  %dc = load i64, ptr @g_pa_dir_count, align 8
+  %has_dslot = icmp slt i64 %dc, 32
+  br i1 %has_dslot, label %reg_pa_dir, label %chk_eager_pa
+
+reg_pa_dir:
+  %dslot = getelementptr [32 x ptr], ptr @g_pa_dirs, i64 0, i64 %dc
+  store ptr %pa_dir, ptr %dslot, align 8
+  %dc2 = add i64 %dc, 1
+  store i64 %dc2, ptr @g_pa_dir_count, align 8
+  br label %chk_eager_pa
+
+chk_eager_pa:
+  ; Only eagerly preload small -pa dirs (<= 32 .beam files); large OTP/Elixir dirs load lazily
+  %nbeams = call i64 @host_count_pa_beams(ptr %pa_dir)
+  %is_small = icmp sle i64 %nbeams, 32
+  %has_any = icmp sgt i64 %nbeams, 0
+  %do_eager = and i1 %is_small, %has_any
+  br i1 %do_eager, label %eager_pa, label %arg_next_2
+
+eager_pa:
   call void @host_scan_pa_dir(ptr %pa_dir, ptr %files, ptr %num_files_ptr)
   br label %arg_next_2
 
@@ -793,7 +933,28 @@ disable_jit:
 check_files:
   %nfiles = load i64, ptr %num_files_ptr, align 8
   %no_files = icmp eq i64 %nfiles, 0
-  br i1 %no_files, label %print_usage, label %load_files
+  br i1 %no_files, label %try_lazy_entry, label %load_files
+
+try_lazy_entry:
+  %lazy_mod = load ptr, ptr %entry_mod_str, align 8
+  %has_lazy_mod = icmp ne ptr %lazy_mod, null
+  %lazy_ndirs = load i64, ptr @g_pa_dir_count, align 8
+  %has_lazy_dirs = icmp sgt i64 %lazy_ndirs, 0
+  %can_lazy = and i1 %has_lazy_mod, %has_lazy_dirs
+  br i1 %can_lazy, label %load_lazy_entry, label %print_usage
+
+load_lazy_entry:
+  %lmlen = call i64 @host_strlen(ptr %lazy_mod)
+  %lbuf_len = alloca i64, align 8
+  %lbuf = call ptr @hal_find_and_load_beam(ptr %lazy_mod, i64 %lmlen, ptr %lbuf_len)
+  %lok = icmp ne ptr %lbuf, null
+  br i1 %lok, label %lazy_ok, label %open_err
+
+lazy_ok:
+  %llen = load i64, ptr %lbuf_len, align 8
+  store ptr %lbuf, ptr @g_bundle_buf, align 8
+  store i64 %llen, ptr @g_bundle_len, align 8
+  br label %boot_vm
 
 print_usage:
   %uw = call i64 @write(i32 2, ptr @.str_usage, i64 78)

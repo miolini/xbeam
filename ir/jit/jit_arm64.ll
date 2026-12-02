@@ -57,7 +57,7 @@ declare i64  @jit_classify_bif2(ptr, i64)
 declare i64  @jit_helper_call_bif(ptr, ptr, i64, i64)
 declare i64  @jit_helper_bif1_args(ptr, ptr, i64, i64)
 declare i64  @jit_helper_bif2_args(ptr, ptr, i64, i64, i64)
-declare i64  @jit_helper_call_ext(ptr, ptr, i64, i64)
+declare i64  @jit_helper_call_ext(ptr, ptr, i64, i64, ptr)
 declare i64  @jit_helper_gc_check(ptr, i64, i64)
 declare i64  @jit_helper_alloc_cons(ptr, i64, i64)
 declare ptr  @jit_helper_alloc_tuple_raw(ptr, i64)
@@ -587,10 +587,11 @@ entry:
 ; =============================================================================
 ; Fixed offsets at start of JitBuffer:
 ;   0  : trampoline (x0 = proc, x1 = target_body)
-;   40 : epilogue_yield (returns 0)
-;   48 : epilogue_wait  (returns 1)
-;   56 : epilogue_exit  (returns 2)
-;   60 : epilogue_common (syncs htop/stop/fcalls, restores regs, returns x0)
+;   40 : epilogue_yield      (returns 0)
+;   48 : epilogue_wait       (returns 1)
+;   56 : epilogue_exit       (returns 2)
+;   64 : epilogue_ret_interp (returns 3, leaving bytecode CP in proc->cp)
+;   68 : epilogue_common     (syncs htop/stop/fcalls, restores regs, returns x0)
 
 define internal void @arm64_emit_trampoline_and_epilogues(ptr %jb) {
 entry:
@@ -608,16 +609,20 @@ entry:
 
   ; Offset 40: epilogue_yield (returns 0)
   call void @arm64_emit_movz(ptr %jb, i32 0, i32 0, i32 0)
-  call void @arm64_emit_b(ptr %jb, i32 16)                    ; -> 60
+  call void @arm64_emit_b(ptr %jb, i32 24)                    ; -> 68
 
   ; Offset 48: epilogue_wait (returns 1)
   call void @arm64_emit_movz(ptr %jb, i32 0, i32 1, i32 0)
-  call void @arm64_emit_b(ptr %jb, i32 8)                     ; -> 60
+  call void @arm64_emit_b(ptr %jb, i32 16)                    ; -> 68
 
   ; Offset 56: epilogue_exit (returns 2)
   call void @arm64_emit_movz(ptr %jb, i32 0, i32 2, i32 0)
+  call void @arm64_emit_b(ptr %jb, i32 8)                     ; -> 68
 
-  ; Offset 60: epilogue_common
+  ; Offset 64: epilogue_ret_interp (returns 3)
+  call void @arm64_emit_movz(ptr %jb, i32 0, i32 3, i32 0)
+
+  ; Offset 68: epilogue_common
   call void @arm64_emit_str(ptr %jb, i32 20, i32 19, i32 40)
   call void @arm64_emit_str(ptr %jb, i32 21, i32 19, i32 48)
   call void @arm64_emit_str(ptr %jb, i32 22, i32 19, i32 16)
@@ -783,16 +788,35 @@ entry:
   ret void
 }
 
-; Emit native return: cp = proc->cp; proc->cp = 0; if cp==0 goto epilogue_exit; br cp
+; Emit native return:
+;   cp = proc->cp
+;   if cp == 0 -> epilogue_exit (2)
+;   if (cp - jb->base) >= jb->capacity (unsigned) -> epilogue_ret_interp (3, leaves bytecode CP in proc->cp)
+;   else -> proc->cp = 0; br cp
 define internal void @arm64_emit_beam_return(ptr %jb) {
 entry:
+  %base_f = getelementptr %struct.JitBuffer, ptr %jb, i64 0, i32 0
+  %base = load ptr, ptr %base_f, align 8
+  %base_i = ptrtoint ptr %base to i64
+  %cap_f = getelementptr %struct.JitBuffer, ptr %jb, i64 0, i32 1
+  %cap = load i64, ptr %cap_f, align 8
+
   call void @arm64_emit_ldr(ptr %jb, i32 9, i32 19, i32 96)
+  ; cbz x9, .is_zero
+  call void @arm64_emit_cbnz(ptr %jb, i32 9, i32 8)
+  call void @arm64_emit_b_fixed(ptr %jb, i64 56) ; epilogue_exit (2)
+  ; Check if x9 is inside [jb->base, jb->base + jb->capacity)
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 10, i64 %base_i)
+  call void @arm64_emit_sub_reg(ptr %jb, i32 11, i32 9, i32 10)
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 10, i64 %cap)
+  call void @arm64_emit_cmp_reg(ptr %jb, i32 11, i32 10)
+  ; b.lo +8 (cond 3 = unsigned < -> native JIT return!)
+  call void @arm64_emit_b_cond(ptr %jb, i32 3, i32 8)
+  call void @arm64_emit_b_fixed(ptr %jb, i64 64) ; epilogue_ret_interp (3)
+  ; Native JIT return: clear proc->cp and br x9
   call void @arm64_emit_movz(ptr %jb, i32 10, i32 0, i32 0)
   call void @arm64_emit_str(ptr %jb, i32 10, i32 19, i32 96)
-  ; cbz x9, +8 (if cp == 0 skip br x9 -> b epilogue_exit)
-  call void @arm64_emit_cbz(ptr %jb, i32 9, i32 8)
   call void @arm64_emit_br(ptr %jb, i32 9)
-  call void @arm64_emit_b_fixed(ptr %jb, i64 56)
   ret void
 }
 
@@ -810,7 +834,7 @@ entry:
   call void @arm64_emit_blr(ptr %jb, i32 9)
   ; beam_interp_fallback already updated proc->htop/stop/fcalls; reload then exit via common
   call void @arm64_emit_sync_in(ptr %jb)
-  call void @arm64_emit_b_fixed(ptr %jb, i64 60)
+  call void @arm64_emit_b_fixed(ptr %jb, i64 68)
   ret void
 }
 
@@ -1008,6 +1032,9 @@ op_call_only:
 op_call_ext:
   %r_ce0 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op0)
   %r_ce1 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op1)
+  %ce_after_pos = load i64, ptr %pos, align 8
+  %ce_ret_bc = getelementptr i8, ptr %code, i64 %ce_after_pos
+  %ce_ret_bc_i = ptrtoint ptr %ce_ret_bc to i64
   %ce_ar_p = getelementptr %struct.BeamOp, ptr %op0, i64 0, i32 1
   %ce_arity = load i64, ptr %ce_ar_p, align 8
   %ce_imp_p = getelementptr %struct.BeamOp, ptr %op1, i64 0, i32 1
@@ -1019,6 +1046,7 @@ op_call_ext:
   call void @arm64_emit_mov_imm64(ptr %jb, i32 1, i64 %ce_mod_i)
   call void @arm64_emit_mov_imm64(ptr %jb, i32 2, i64 %ce_imp)
   call void @arm64_emit_mov_imm64(ptr %jb, i32 3, i64 %ce_arity)
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 4, i64 %ce_ret_bc_i)
   %ce_fn_i = ptrtoint ptr @jit_helper_call_ext to i64
   call void @arm64_emit_mov_imm64(ptr %jb, i32 9, i64 %ce_fn_i)
   call void @arm64_emit_blr(ptr %jb, i32 9)
@@ -1026,7 +1054,7 @@ op_call_ext:
   ; If rc == 0 -> continue; else return (rc-1) via epilogue_common
   call void @arm64_emit_cbz(ptr %jb, i32 0, i32 12)
   call void @arm64_emit_sub_imm(ptr %jb, i32 0, i32 0, i32 1)
-  call void @arm64_emit_b_fixed(ptr %jb, i64 60)
+  call void @arm64_emit_b_fixed(ptr %jb, i64 68)
   br label %decode_loop
 
 ; --- 8: call_ext_last Arity Import Deallocate ---
@@ -1048,13 +1076,14 @@ op_call_ext_last:
   call void @arm64_emit_mov_imm64(ptr %jb, i32 1, i64 %cel_mod_i)
   call void @arm64_emit_mov_imm64(ptr %jb, i32 2, i64 %cel_imp)
   call void @arm64_emit_mov_imm64(ptr %jb, i32 3, i64 %cel_arity)
+  call void @arm64_emit_movz(ptr %jb, i32 4, i32 0, i32 0)
   %cel_fn_i = ptrtoint ptr @jit_helper_call_ext to i64
   call void @arm64_emit_mov_imm64(ptr %jb, i32 9, i64 %cel_fn_i)
   call void @arm64_emit_blr(ptr %jb, i32 9)
   call void @arm64_emit_sync_in(ptr %jb)
   call void @arm64_emit_cbz(ptr %jb, i32 0, i32 12)
   call void @arm64_emit_sub_imm(ptr %jb, i32 0, i32 0, i32 1)
-  call void @arm64_emit_b_fixed(ptr %jb, i64 60)
+  call void @arm64_emit_b_fixed(ptr %jb, i64 68)
   call void @arm64_emit_beam_return(ptr %jb)
   br label %decode_loop
 
@@ -1073,13 +1102,14 @@ op_call_ext_only:
   call void @arm64_emit_mov_imm64(ptr %jb, i32 1, i64 %ceo_mod_i)
   call void @arm64_emit_mov_imm64(ptr %jb, i32 2, i64 %ceo_imp)
   call void @arm64_emit_mov_imm64(ptr %jb, i32 3, i64 %ceo_arity)
+  call void @arm64_emit_movz(ptr %jb, i32 4, i32 0, i32 0)
   %ceo_fn_i = ptrtoint ptr @jit_helper_call_ext to i64
   call void @arm64_emit_mov_imm64(ptr %jb, i32 9, i64 %ceo_fn_i)
   call void @arm64_emit_blr(ptr %jb, i32 9)
   call void @arm64_emit_sync_in(ptr %jb)
   call void @arm64_emit_cbz(ptr %jb, i32 0, i32 12)
   call void @arm64_emit_sub_imm(ptr %jb, i32 0, i32 0, i32 1)
-  call void @arm64_emit_b_fixed(ptr %jb, i64 60)
+  call void @arm64_emit_b_fixed(ptr %jb, i64 68)
   call void @arm64_emit_beam_return(ptr %jb)
   br label %decode_loop
 

@@ -125,6 +125,7 @@ declare void @hal_icache_invalidate(ptr, i64)
 
 declare ptr  @atom_name(i64, ptr)
 declare ptr  @beam_find_export(i64, i64, i64)
+declare ptr  @beam_module_for_ip(ptr)
 declare ptr  @heap_alloc(ptr, i64)
 declare i64  @gc_collect(ptr, i64, i64)
 declare i64  @beam_exec_slice(ptr)
@@ -314,11 +315,50 @@ err:
 define i64 @jit_enter(ptr %proc, ptr %native_entry) {
 entry:
   %is_null = icmp eq ptr %native_entry, null
-  br i1 %is_null, label %fallback, label %run_jit
+  br i1 %is_null, label %fallback, label %verify_jit_ptr
+
+verify_jit_ptr:
+  %cm_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 14
+  %cm = load ptr, ptr %cm_p, align 8
+  %is_jp = call i64 @jit_is_jit_ptr(ptr %cm, ptr %native_entry)
+  %ok_jp = icmp ne i64 %is_jp, 0
+  br i1 %ok_jp, label %run_jit, label %fallback_interp
+
+fallback_interp:
+  %ip_fb_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 13
+  store ptr %native_entry, ptr %ip_fb_p, align 8
+  %rc_fbi = call i64 @beam_interp_fallback(ptr %proc)
+  ret i64 %rc_fbi
 
 run_jit:
+  ; Ensure current SMP thread has MAP_JIT pages in execute mode (Apple Silicon W^X)
+  call void @hal_jit_write_protect(i64 1)
   %prev = atomicrmw add ptr @jit_entries_count, i64 1 monotonic, align 8
   %rc = call i64 %native_entry(ptr %proc)
+  ; rc == 3 means JIT function returned to an interpreted caller's bytecode CP in proc->cp
+  %is_ret_interp = icmp eq i64 %rc, 3
+  br i1 %is_ret_interp, label %ret_to_interp, label %ret_rc
+
+ret_to_interp:
+  %cp_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 12
+  %ret_ip = load ptr, ptr %cp_p, align 8
+  store ptr null, ptr %cp_p, align 8
+  %ip_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 13
+  store ptr %ret_ip, ptr %ip_p, align 8
+  %rmod = call ptr @beam_module_for_ip(ptr %ret_ip)
+  %has_rmod = icmp ne ptr %rmod, null
+  br i1 %has_rmod, label %set_rmod, label %call_interp
+
+set_rmod:
+  %cmod_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 14
+  store ptr %rmod, ptr %cmod_p, align 8
+  br label %call_interp
+
+call_interp:
+  %rc_i = call i64 @beam_interp_fallback(ptr %proc)
+  ret i64 %rc_i
+
+ret_rc:
   ret i64 %rc
 
 fallback:
@@ -945,9 +985,10 @@ entry:
 }
 
 ; Call an external MFA (call_ext / call_ext_only / call_ext_last).
-; Returns: 0 = returned normally (result in xregs[0]),
-;          1 = YIELD, 2 = WAIT, 3 = EXIT/exception.
-define i64 @jit_helper_call_ext(ptr %proc, ptr %mod, i64 %import_idx, i64 %arity) {
+; %ret_bc_ip is the bytecode pointer right after call_ext in caller's module (or null for tail calls).
+; Returns: 0 = returned normally (result in xregs[0], continue in JIT),
+;          1 = YIELD, 2 = WAIT, 3 = EXIT/exception (caller exits JIT immediately with rc-1).
+define i64 @jit_helper_call_ext(ptr %proc, ptr %mod, i64 %import_idx, i64 %arity, ptr %ret_bc_ip) {
 entry:
   %imps_ptr = getelementptr %struct.Module, ptr %mod, i64 0, i32 6
   %imps = load ptr, ptr %imps_ptr, align 8
@@ -979,12 +1020,10 @@ check_exp:
   br i1 %has_bif, label %try_bif, label %check_jit
 
 check_jit:
-  ; Save caller's current_mod and cp across sub-call
   %cmod_ptr = getelementptr %struct.Process, ptr %proc, i64 0, i32 14
   %saved_mod = load ptr, ptr %cmod_ptr, align 8
   %cp_ptr = getelementptr %struct.Process, ptr %proc, i64 0, i32 12
   %saved_cp = load ptr, ptr %cp_ptr, align 8
-  store ptr null, ptr %cp_ptr, align 8
 
   %emod_ptr = getelementptr %struct.Export, ptr %exp, i64 0, i32 4
   %emod = load ptr, ptr %emod_ptr, align 8
@@ -999,38 +1038,41 @@ check_jit:
   br i1 %use_jit, label %run_ext_jit, label %run_ext_interp
 
 run_ext_jit:
+  store ptr null, ptr %cp_ptr, align 8
   %rc_j = call i64 @jit_enter(ptr %proc, ptr %jp)
-  br label %after_subcall
+  ; Only restore caller's current_mod & cp on normal return (rc_j == 2).
+  ; On YIELD (0) or WAIT (1), preserve callee's live state so scheduler resumes it!
+  %is_norm_ret = icmp eq i64 %rc_j, 2
+  br i1 %is_norm_ret, label %jit_norm_ret, label %propagate_status
 
-run_ext_interp:
-  %code_ptr_field = getelementptr %struct.Export, ptr %exp, i64 0, i32 5
-  %code_ip = load ptr, ptr %code_ptr_field, align 8
-  %ip_ptr = getelementptr %struct.Process, ptr %proc, i64 0, i32 13
-  store ptr %code_ip, ptr %ip_ptr, align 8
-  %rc_i = call i64 @beam_exec_slice(ptr %proc)
-  br label %after_subcall
-
-after_subcall:
-  %rc = phi i64 [ %rc_j, %run_ext_jit ], [ %rc_i, %run_ext_interp ]
-  ; Restore caller's current_mod and cp
+jit_norm_ret:
   store ptr %saved_mod, ptr %cmod_ptr, align 8
   store ptr %saved_cp, ptr %cp_ptr, align 8
-  ; Sub-call returning 2 (EXIT) with no exc_class means normal return from callee!
-  %is_norm_ret = icmp eq i64 %rc, 2
-  br i1 %is_norm_ret, label %check_exc, label %propagate_status
-
-check_exc:
   %exc_ptr = getelementptr %struct.Process, ptr %proc, i64 0, i32 16
   %exc = load i64, ptr %exc_ptr, align 8
   %has_exc = icmp ne i64 %exc, 0
   br i1 %has_exc, label %ret_exit, label %ret_ok
+
+run_ext_interp:
+  ; Hand off to interpreter with proc->cp = ret_bc_ip so that if the interpreted
+  ; callee yields/waits (e.g. supervisor:start_link / gen_server:call), waking up
+  ; seamlessly returns to caller's bytecode continuation (%ret_bc_ip) in the interpreter!
+  store ptr %ret_bc_ip, ptr %cp_ptr, align 8
+  %code_ptr_field = getelementptr %struct.Export, ptr %exp, i64 0, i32 5
+  %code_ip = load ptr, ptr %code_ptr_field, align 8
+  %ip_ptr = getelementptr %struct.Process, ptr %proc, i64 0, i32 13
+  store ptr %code_ip, ptr %ip_ptr, align 8
+  %rc_i = call i64 @beam_interp_fallback(ptr %proc)
+  ; Return rc_i + 1 (0->1 YIELD, 1->2 WAIT, 2->3 EXIT) without clobbering proc state
+  %ret_code_i = add i64 %rc_i, 1
+  ret i64 %ret_code_i
 
 ret_ok:
   ret i64 0
 
 propagate_status:
   ; 0=YIELD -> 1, 1=WAIT -> 2
-  %is_yield = icmp eq i64 %rc, 0
+  %is_yield = icmp eq i64 %rc_j, 0
   %mapped = select i1 %is_yield, i64 1, i64 2
   ret i64 %mapped
 

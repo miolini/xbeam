@@ -87,3 +87,28 @@
   - `make test-phoenix`: **PASS** — live HTTP server on `build/host/xbeam --smp 4 --numa 2`: `GET /` (200 HTML), `GET /hello/world` (200 HTML), `GET /api/status` (200 JSON `{"status":"ok","vm":"xbeam","framework":"phoenix","schedulers":4,"numa_nodes":2}`), `GET /health` (200 `ok`), `GET /nonexistent` (404), and **20/20 concurrent HTTP requests** (`200 OK`).
   - `make verify-pure-ir` & `./tests/audit.sh`: **PASS** — 13 `.ll` files (20,544 lines) + 2 `.ld` linker scripts (96 lines) in `ir/`, 0 forbidden files.
   - `make test-host`: **14/14 PASS** (18.41x ARM64 JIT speedup); `make test-arm64`: **PASS**; `make test-x86_64`: **PASS**.
+
+---
+
+## 2026-12-01 — Milestone 4: Full OTP 28 Support (`gen_server`, `supervisor`, `ets`, `persistent_term`, Monitors/Links/Timers) & OTP-Supervised Elixir/Phoenix
+
+- **ABI & Build (`docs/ABI.md`, `Makefile`)**:
+  - Added immediate reference tag `TAG_IMMED2_REF = 0x2B`, HAL lazy `.beam` loader (`@hal_find_and_load_beam`), ETS/persistent_term (`@ets_init`, `@ets_dispatch`, `@pterm_dispatch`), and runtime OTP primitives (`@proc_make_ref`, `@proc_dict_*`, `@proc_monitor`/`@proc_demonitor`, `@proc_link`/`@proc_unlink`, `@proc_set_trap_exit`, `@proc_send_exit`, `@proc_is_alive`, `@proc_send_after`/`@proc_cancel_timer`, `@proc_list_all`, `@proc_registered_all`).
+  - Added `OTP_KERNEL_EBIN`, `OTP_STDLIB_EBIN`, `ELIXIR_EBIN`, and `test-otp` target to `Makefile`.
+- **Lazy Multi-`-pa` Loader (`ir/platform/`)**:
+  - `ir/platform/host_darwin_arm64/hal.ll`: Up to 32 `-pa` directories with fast eager preloading for small app `ebin/` dirs and on-demand lazy `.beam` loading via `@hal_find_and_load_beam` for OTP 28 `stdlib`/`kernel` and Elixir `ebin`.
+  - Unikernel ARM64 & x86_64 HAL stubs for `@hal_find_and_load_beam`.
+- **OTP Runtime Primitives (`ir/runtime/process.ll`, `ir/runtime/scheduler.ll`)**:
+  - Implemented `make_ref`, per-process dictionary, bidirectional links, monitors with `{'DOWN', Ref, process, Pid, Reason}` delivery (including immediate `noproc` and `flush`), `trap_exit` with `{'EXIT', Pid, Reason}` propagation, `exit/2`, `send_after`/`cancel_timer` timer wheel, `processes/0`, and `registered/0`.
+- **BEAM Core OTP 28 & ETS (`ir/core/`)**:
+  - `ir/core/ets.ll` (1,061 lines): Thread-safe ETS tables (`set`, `ordered_set`, `bag`, `duplicate_bag`, `named_table`, `{keypos, N}`, `update_counter/3,4`, `tab2list/1`, `first/1`, `next/2`) and `persistent_term`.
+  - `ir/core/loader.ll`, `ir/core/interp.ll`, `ir/core/bifs.ll`, `ir/core/terms.ll`: Mutex-guarded lazy `.beam` loading with atomic `release`/`acquire` publication, OTP 28 selective receive markers (`recv_marker_reserve`/`bind`/`clear`/`use`), full `try`/`catch`/`raw_raise`/`build_stacktrace`, `wait_timeout` real nanosecond deadlines, `erts_internal:*` & OTP BIFs, and SMP mailbox scan-cursor race fix.
+- **JIT↔Interpreter Cross-Call Support (`ir/jit/`)**:
+  - `ir/jit/jit_core.ll`, `ir/jit/jit_arm64.ll`, `ir/jit/jit_x86_64.ll`: Range-checked `proc->cp` in `return` (`epilogue_ret_interp`) and `ret_bc_ip` handoff on `call_ext` so JIT-compiled modules seamlessly call into and return to interpreted OTP 28 modules under full JIT.
+- **OTP-Supervised Elixir/Phoenix App (`examples/phoenix_hello/`)**:
+  - Added real OTP `:gen_server` (`HelloWeb.StatsServer`, backed by `:ets` table `:phoenix_stats`) and `:supervisor` (`HelloWeb.Supervisor`, `one_for_one`), reporting live request count and `"otp": true` in `GET /api/status` and `GET /`.
+- **Verified (All 6 Targets Passing)**:
+  - **Pure-IR & Docs Audit** (`make verify-pure-ir`, `./tests/audit.sh`): **PASS** — 14 `.ll` files (24,235 lines) + 2 `.ld` linker scripts (96 lines) in `ir/`, 0 forbidden files.
+  - **`make test-otp`**: **PASS** under full JIT (`--smp 4 --numa 2`, 4/4 schedulers, 2 NUMA nodes) — matched OTP 28 `erl` oracle `{ok,60,8,normal_bye,crash_test,16,101}` across real OTP 28 `lists.beam`, `maps.beam`, `proplists.beam`, `queue.beam`, `ets`, `persistent_term`, process dict, monitors/links/`trap_exit`, real OTP 28 `gen_server.beam`, and real OTP 28 `supervisor.beam` (`one_for_one` auto-restart after `exit(ChildPid, kill)`).
+  - **`make test-phoenix`**: **PASS** under full JIT (`--smp 4 --numa 2`) — live OTP-supervised Elixir/Phoenix HTTP server (`"otp":true`, 20/20 parallel HTTP requests, ETS/GenServer request counter `4 -> 27`).
+  - **`make test-host`**: **14/14 PASS** (**19.91x** ARM64 JIT speedup); **`make test-arm64`**: **PASS** (4/4 schedulers, 2 NUMA, ARM64 JIT); **`make test-x86_64`**: **PASS** (2 NUMA nodes, x86_64 JIT).

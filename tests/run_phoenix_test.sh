@@ -6,6 +6,8 @@ cd "$ROOT_DIR"
 
 XBEAM="${XBEAM:-build/host/xbeam}"
 ELIXIRC="${ELIXIRC:-/Users/mio/.asdf/shims/elixirc}"
+OTP_STDLIB_EBIN="${OTP_STDLIB_EBIN:-/Users/mio/.asdf/installs/erlang/28.0/lib/stdlib-7.0/ebin}"
+OTP_KERNEL_EBIN="${OTP_KERNEL_EBIN:-/Users/mio/.asdf/installs/erlang/28.0/lib/kernel-10.3/ebin}"
 APP_DIR="${APP_DIR:-examples/phoenix_hello}"
 EBIN_DIR="${EBIN_DIR:-$APP_DIR/ebin}"
 PORT="${PORT:-4000}"
@@ -19,12 +21,19 @@ if [ ! -d "$EBIN_DIR" ] || [ -z "$(ls -A "$EBIN_DIR"/*.beam 2>/dev/null || true)
     "$ELIXIRC" -o "$EBIN_DIR" \
         "$APP_DIR"/lib/plug/*.ex \
         "$APP_DIR"/lib/phoenix/*.ex \
+        "$APP_DIR"/lib/hello_web/stats_server.ex \
+        "$APP_DIR"/lib/hello_web/supervisor.ex \
         "$APP_DIR"/lib/hello_web/controllers/*.ex \
-        "$APP_DIR"/lib/hello_web/*.ex
+        "$APP_DIR"/lib/hello_web/router.ex \
+        "$APP_DIR"/lib/hello_web/endpoint.ex
 fi
 
-echo "=== Starting Phoenix Hello App on xbeam (port $PORT, --smp 4 --numa 2) ==="
-"$XBEAM" --smp 4 --numa 2 -pa "$EBIN_DIR" -s Elixir.HelloWeb.Endpoint start >"$LOG_FILE" 2>&1 &
+echo "=== Starting OTP-Supervised Phoenix Hello App on xbeam (port $PORT, --smp 4 --numa 2) ==="
+"$XBEAM" --smp 4 --numa 2 \
+    -pa "$OTP_STDLIB_EBIN" \
+    -pa "$OTP_KERNEL_EBIN" \
+    -pa "$EBIN_DIR" \
+    -s Elixir.HelloWeb.Endpoint start >"$LOG_FILE" 2>&1 &
 SERVER_PID=$!
 
 cleanup() {
@@ -95,7 +104,7 @@ assert "text/html" in ct.lower(), f"GET /hello/world: expected text/html, got {c
 assert "world" in body.lower() and "xbeam" in body.lower(), f"GET /hello/world: unexpected body: {body!r}"
 print(f"PASS [GET /hello/world] {st} ({ct}) -> {body.strip()!r}")
 
-# 3. GET /api/status
+# 3. GET /api/status (verify OTP gen_server + ETS request counter)
 st, ct, body = fetch("/api/status")
 assert st == 200, f"GET /api/status: expected 200, got {st}"
 assert "application/json" in ct.lower(), f"GET /api/status: expected application/json, got {ct}"
@@ -103,6 +112,9 @@ data = json.loads(body)
 assert data.get("status") == "ok", f"GET /api/status: bad status: {data}"
 assert data.get("vm") == "xbeam", f"GET /api/status: bad vm: {data}"
 assert data.get("framework") == "phoenix", f"GET /api/status: bad framework: {data}"
+assert data.get("otp") is True, f"GET /api/status: expected otp=true: {data}"
+req_count_1 = data.get("requests", 0)
+assert isinstance(req_count_1, int) and req_count_1 >= 3, f"GET /api/status: bad requests count: {data}"
 print(f"PASS [GET /api/status] {st} ({ct}) -> {data}")
 
 # 4. GET /health
@@ -126,7 +138,14 @@ def hit_concurrent(i):
 with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
     results = list(ex.map(hit_concurrent, range(20)))
 assert len(results) == 20 and all(r == 200 for r in results)
-print("PASS [Concurrency] 20/20 parallel HTTP requests succeeded (200 OK)")
+
+# 7. Verify ETS + GenServer request counter incremented across all concurrent requests
+st, _, body = fetch("/api/status")
+assert st == 200
+data2 = json.loads(body)
+req_count_2 = data2.get("requests", 0)
+assert req_count_2 >= req_count_1 + 22, f"Expected requests >= {req_count_1 + 22}, got {req_count_2}"
+print(f"PASS [Concurrency + OTP ETS/GenServer] 20/20 parallel HTTP requests succeeded (requests: {req_count_1} -> {req_count_2})")
 PY
 
 echo "=== Phoenix Hello Web App Test Summary: ALL PASSED ==="

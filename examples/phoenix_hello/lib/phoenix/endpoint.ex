@@ -8,14 +8,26 @@ defmodule Phoenix.Endpoint do
   defmacro __using__(opts) do
     router = Keyword.fetch!(opts, :router)
     port = Keyword.get(opts, :port, 4000)
+    supervisor = Keyword.get(opts, :supervisor, nil)
+    on_request = Keyword.get(opts, :on_request, nil)
 
     quote do
       def start do
-        Phoenix.Endpoint.start_server(unquote(router), unquote(port))
+        Phoenix.Endpoint.start_server(
+          unquote(router),
+          unquote(port),
+          unquote(supervisor),
+          unquote(on_request)
+        )
       end
 
       def start(custom_port) when is_integer(custom_port) do
-        Phoenix.Endpoint.start_server(unquote(router), custom_port)
+        Phoenix.Endpoint.start_server(
+          unquote(router),
+          custom_port,
+          unquote(supervisor),
+          unquote(on_request)
+        )
       end
 
       def router, do: unquote(router)
@@ -24,17 +36,24 @@ defmodule Phoenix.Endpoint do
   end
 
   def start_server(router, port) when is_atom(router) and is_integer(port) do
+    start_server(router, port, nil, nil)
+  end
+
+  def start_server(router, port, supervisor, on_request)
+      when is_atom(router) and is_integer(port) do
+    start_supervisor(supervisor)
+
     case :gen_tcp.listen(port, [:binary, {:active, false}, {:reuseaddr, true}]) do
       {:ok, listen_sock} ->
         scheds = :erlang.system_info(:schedulers)
         numa = :erlang.system_info(:numa_nodes)
 
         :io.format(
-          ~c"Phoenix.Endpoint listening on http://0.0.0.0:~p (schedulers=~p, numa_nodes=~p)~n",
+          ~c"Phoenix.Endpoint listening on http://0.0.0.0:~p (schedulers=~p, numa_nodes=~p, otp=true)~n",
           [port, scheds, numa]
         )
 
-        accept_loop(listen_sock, router)
+        accept_loop(listen_sock, router, on_request)
 
       {:error, reason} ->
         :io.format(~c"Phoenix.Endpoint failed to listen on port ~p: ~p~n", [port, reason])
@@ -42,11 +61,25 @@ defmodule Phoenix.Endpoint do
     end
   end
 
-  defp accept_loop(listen_sock, router) do
+  defp start_supervisor(nil), do: :ok
+
+  defp start_supervisor(supervisor) when is_atom(supervisor) do
+    case :erlang.apply(supervisor, :start_link, []) do
+      {:ok, sup_pid} ->
+        :io.format(~c"OTP Supervisor ~p started (pid=~p)~n", [supervisor, sup_pid])
+        {:ok, sup_pid}
+
+      other ->
+        :io.format(~c"OTP Supervisor ~p start returned: ~p~n", [supervisor, other])
+        other
+    end
+  end
+
+  defp accept_loop(listen_sock, router, on_request) do
     case :gen_tcp.accept(listen_sock) do
       {:ok, client_sock} ->
-        :erlang.spawn(Phoenix.Endpoint, :handle_connection, [client_sock, router])
-        accept_loop(listen_sock, router)
+        :erlang.spawn(Phoenix.Endpoint, :handle_connection, [client_sock, router, on_request])
+        accept_loop(listen_sock, router, on_request)
 
       {:error, _reason} ->
         :ok
@@ -54,8 +87,13 @@ defmodule Phoenix.Endpoint do
   end
 
   def handle_connection(socket, router) do
+    handle_connection(socket, router, nil)
+  end
+
+  def handle_connection(socket, router, on_request) do
     case :gen_tcp.recv(socket, 0) do
       {:ok, raw_request} ->
+        run_hook(on_request)
         conn = parse_request(raw_request)
         resp_conn = :erlang.apply(router, :call, [conn])
         response = format_response(resp_conn)
@@ -65,6 +103,12 @@ defmodule Phoenix.Endpoint do
       {:error, _reason} ->
         :gen_tcp.close(socket)
     end
+  end
+
+  defp run_hook(nil), do: :ok
+
+  defp run_hook({mod, fun, args}) do
+    :erlang.apply(mod, fun, args)
   end
 
   def parse_request(raw) when is_binary(raw) do

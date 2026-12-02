@@ -777,6 +777,19 @@ entry:
   ret void
 }
 
+define ptr @hal_find_and_load_beam(ptr %mod_name, i64 %mod_len, ptr %out_len) {
+entry:
+  %nz = icmp ne ptr %out_len, null
+  br i1 %nz, label %zero_len, label %done
+
+zero_len:
+  store i64 0, ptr %out_len, align 8
+  br label %done
+
+done:
+  ret ptr null
+}
+
 ; ============================================================================
 ; 6. ACPI Parser (PVH RSDP -> RSDT/XSDT -> MADT & SRAT for SMP + NUMA)
 ; ============================================================================

@@ -51,11 +51,39 @@ declare void @hal_tcp_close(i32)
 declare i64  @jit_is_enabled()
 
 declare ptr  @beam_find_export(i64, i64, i64)
+declare ptr  @beam_find_module(i64)
+declare ptr  @beam_find_loaded_module(i64)
+declare i64  @ets_dispatch(ptr, i64, i64)
+declare i64  @pterm_dispatch(ptr, i64, i64)
 declare i64  @proc_spawn(ptr, i64, i64, i64, ptr)
 declare i64  @proc_send(i64, i64)
 declare ptr  @proc_lookup(i64)
+declare i64  @proc_register(i64, i64)
+declare i64  @proc_whereis(i64)
+declare i64  @proc_unregister(i64)
+declare i64  @proc_make_ref()
+declare i64  @proc_dict_get(ptr, i64)
+declare i64  @proc_dict_put(ptr, i64, i64)
+declare i64  @proc_dict_erase(ptr, i64)
+declare i64  @proc_dict_get_all(ptr)
+declare i64  @proc_monitor(ptr, i64, i64)
+declare i64  @proc_demonitor(ptr, i64, i64)
+declare i64  @proc_link(ptr, i64)
+declare i64  @proc_unlink(ptr, i64)
+declare i64  @proc_set_trap_exit(ptr, i64)
+declare i64  @proc_send_exit(ptr, i64, i64)
+declare i64  @proc_is_alive(i64)
+declare i64  @proc_send_after(i64, i64, i64, i64)
+declare i64  @proc_cancel_timer(i64)
+declare i64  @proc_list_all(ptr)
+declare i64  @proc_registered_all(ptr)
 declare i64  @beam_call_fun_sync(ptr, i64, i64, ptr)
 declare i64  @beam_call_mfa_sync(ptr, i64, i64, i64)
+
+; Alias Ref -> Owner PID table (for OTP 28 monitor/3 {alias, ...} & gen_server:call)
+@g_alias_lock = internal global i64 0, align 8
+@g_alias_refs = internal global [512 x i64] zeroinitializer, align 8
+@g_alias_pids = internal global [512 x i64] zeroinitializer, align 8
 
 ; Registered process name table (up to 256 entries, spinlock protected)
 @g_reg_lock  = internal global i64 0, align 8
@@ -69,6 +97,57 @@ declare i64  @beam_call_mfa_sync(ptr, i64, i64, i64)
 @.m_maps    = private unnamed_addr constant [4 x i8] c"maps"
 @.m_gentcp  = private unnamed_addr constant [7 x i8] c"gen_tcp"
 @.m_binary  = private unnamed_addr constant [6 x i8] c"binary"
+@.m_ets     = private unnamed_addr constant [3 x i8] c"ets"
+@.m_pterm   = private unnamed_addr constant [15 x i8] c"persistent_term"
+@.m_ertsi   = private unnamed_addr constant [13 x i8] c"erts_internal"
+@.m_code    = private unnamed_addr constant [4 x i8] c"code"
+@.m_logger  = private unnamed_addr constant [6 x i8] c"logger"
+@.f_allow   = private unnamed_addr constant [5 x i8] c"allow"
+
+@.f_mon     = private unnamed_addr constant [7 x i8]  c"monitor"
+@.f_demon   = private unnamed_addr constant [9 x i8]  c"demonitor"
+@.f_link    = private unnamed_addr constant [4 x i8]  c"link"
+@.f_unlink  = private unnamed_addr constant [6 x i8]  c"unlink"
+@.f_splink  = private unnamed_addr constant [10 x i8] c"spawn_link"
+@.f_spmon   = private unnamed_addr constant [13 x i8] c"spawn_monitor"
+@.f_spopt   = private unnamed_addr constant [9 x i8]  c"spawn_opt"
+@.f_alias   = private unnamed_addr constant [5 x i8]  c"alias"
+@.f_unalias = private unnamed_addr constant [7 x i8]  c"unalias"
+@.f_erase   = private unnamed_addr constant [5 x i8]  c"erase"
+@.f_procs   = private unnamed_addr constant [9 x i8]  c"processes"
+@.f_regd    = private unnamed_addr constant [10 x i8] c"registered"
+@.f_pinfo   = private unnamed_addr constant [12 x i8] c"process_info"
+@.f_glead   = private unnamed_addr constant [12 x i8] c"group_leader"
+@.f_saft    = private unnamed_addr constant [10 x i8] c"send_after"
+@.f_stmr    = private unnamed_addr constant [11 x i8] c"start_timer"
+@.f_ctmr    = private unnamed_addr constant [12 x i8] c"cancel_timer"
+@.f_node    = private unnamed_addr constant [4 x i8]  c"node"
+@.f_nodes   = private unnamed_addr constant [5 x i8]  c"nodes"
+@.f_isref   = private unnamed_addr constant [12 x i8] c"is_reference"
+@.f_ismkey  = private unnamed_addr constant [10 x i8] c"is_map_key"
+@.f_mget    = private unnamed_addr constant [7 x i8]  c"map_get"
+@.f_l2ea    = private unnamed_addr constant [21 x i8] c"list_to_existing_atom"
+@.f_modld   = private unnamed_addr constant [13 x i8] c"module_loaded"
+@.f_mkfun   = private unnamed_addr constant [8 x i8]  c"make_fun"
+@.f_gc      = private unnamed_addr constant [15 x i8] c"garbage_collect"
+@.f_sublst  = private unnamed_addr constant [2 x i8]  c"--"
+@.f_cmpterm = private unnamed_addr constant [8 x i8]  c"cmp_term"
+@.f_mapnxt  = private unnamed_addr constant [8 x i8]  c"map_next"
+@.f_isload  = private unnamed_addr constant [9 x i8]  c"is_loaded"
+@.f_ensload = private unnamed_addr constant [13 x i8] c"ensure_loaded"
+@.f_kmem    = private unnamed_addr constant [9 x i8]  c"keymember"
+@.f_ksrch   = private unnamed_addr constant [9 x i8]  c"keysearch"
+@.f_take    = private unnamed_addr constant [4 x i8]  c"take"
+@.s_nonode  = private unnamed_addr constant [13 x i8] c"nonode@nohost"
+@.s_none    = private unnamed_addr constant [4 x i8]  c"none"
+@.s_flush   = private unnamed_addr constant [5 x i8]  c"flush"
+@.s_file    = private unnamed_addr constant [4 x i8]  c"file"
+@.s_preld   = private unnamed_addr constant [9 x i8]  c"preloaded"
+@.s_module  = private unnamed_addr constant [6 x i8]  c"module"
+@.s_nofile  = private unnamed_addr constant [6 x i8]  c"nofile"
+@.s_dict    = private unnamed_addr constant [10 x i8] c"dictionary"
+@.s_regnm   = private unnamed_addr constant [15 x i8] c"registered_name"
+@.s_value   = private unnamed_addr constant [5 x i8]  c"value"
 
 @.f_listen  = private unnamed_addr constant [6 x i8] c"listen"
 @.f_accept  = private unnamed_addr constant [6 x i8] c"accept"
@@ -371,6 +450,249 @@ done:
   ret i64 139 ; 'ok'
 }
 
+; Helper: make 3-tuple {A, B, C}
+define internal i64 @make_tuple3(ptr %proc, i64 %a, i64 %b, i64 %c) {
+entry:
+  %p = call ptr @heap_alloc(ptr %proc, i64 4)
+  store i64 192, ptr %p, align 8 ; arity 3 -> 3<<6 = 192
+  %p1 = getelementptr i64, ptr %p, i64 1
+  %p2 = getelementptr i64, ptr %p, i64 2
+  %p3 = getelementptr i64, ptr %p, i64 3
+  store i64 %a, ptr %p1, align 8
+  store i64 %b, ptr %p2, align 8
+  store i64 %c, ptr %p3, align 8
+  %pi = ptrtoint ptr %p to i64
+  %t = or i64 %pi, 2
+  ret i64 %t
+}
+
+; Alias table helpers (Ref -> Owner PID)
+define internal void @alias_register(i64 %ref, i64 %pid) {
+entry:
+  br label %spin
+spin:
+  %lk = cmpxchg ptr @g_alias_lock, i64 0, i64 1 acquire monotonic
+  %ok = extractvalue { i64, i1 } %lk, 1
+  br i1 %ok, label %loop, label %spin
+loop:
+  %i = phi i64 [ 0, %spin ], [ %i1, %cont ]
+  %c = icmp slt i64 %i, 512
+  br i1 %c, label %body, label %done
+body:
+  %rp = getelementptr [512 x i64], ptr @g_alias_refs, i64 0, i64 %i
+  %rv = load i64, ptr %rp, align 8
+  %empty = icmp eq i64 %rv, 0
+  br i1 %empty, label %put, label %cont
+put:
+  store i64 %ref, ptr %rp, align 8
+  %pp = getelementptr [512 x i64], ptr @g_alias_pids, i64 0, i64 %i
+  store i64 %pid, ptr %pp, align 8
+  br label %done
+cont:
+  %i1 = add i64 %i, 1
+  br label %loop
+done:
+  store atomic i64 0, ptr @g_alias_lock release, align 8
+  ret void
+}
+
+define internal i64 @alias_lookup(i64 %ref) {
+entry:
+  br label %spin
+spin:
+  %lk = cmpxchg ptr @g_alias_lock, i64 0, i64 1 acquire monotonic
+  %ok = extractvalue { i64, i1 } %lk, 1
+  br i1 %ok, label %loop, label %spin
+loop:
+  %i = phi i64 [ 0, %spin ], [ %i1, %cont ]
+  %c = icmp slt i64 %i, 512
+  br i1 %c, label %body, label %miss
+body:
+  %rp = getelementptr [512 x i64], ptr @g_alias_refs, i64 0, i64 %i
+  %rv = load i64, ptr %rp, align 8
+  %eq = icmp eq i64 %rv, %ref
+  br i1 %eq, label %hit, label %cont
+hit:
+  %pp = getelementptr [512 x i64], ptr @g_alias_pids, i64 0, i64 %i
+  %pid = load i64, ptr %pp, align 8
+  store atomic i64 0, ptr @g_alias_lock release, align 8
+  ret i64 %pid
+cont:
+  %i1 = add i64 %i, 1
+  br label %loop
+miss:
+  store atomic i64 0, ptr @g_alias_lock release, align 8
+  ret i64 0
+}
+
+define internal void @alias_remove(i64 %ref) {
+entry:
+  br label %spin
+spin:
+  %lk = cmpxchg ptr @g_alias_lock, i64 0, i64 1 acquire monotonic
+  %ok = extractvalue { i64, i1 } %lk, 1
+  br i1 %ok, label %loop, label %spin
+loop:
+  %i = phi i64 [ 0, %spin ], [ %i1, %cont ]
+  %c = icmp slt i64 %i, 512
+  br i1 %c, label %body, label %done
+body:
+  %rp = getelementptr [512 x i64], ptr @g_alias_refs, i64 0, i64 %i
+  %rv = load i64, ptr %rp, align 8
+  %eq = icmp eq i64 %rv, %ref
+  br i1 %eq, label %clr, label %cont
+clr:
+  store i64 0, ptr %rp, align 8
+  br label %done
+cont:
+  %i1 = add i64 %i, 1
+  br label %loop
+done:
+  store atomic i64 0, ptr @g_alias_lock release, align 8
+  ret void
+}
+
+; Exported send implementation supporting PID, registered atom, alias Ref, and {Name, Node}
+define i64 @bif_send_impl(ptr %proc, i64 %dest, i64 %msg) {
+entry:
+  %im1 = and i64 %dest, 15
+  %is_pid = icmp eq i64 %im1, 3
+  br i1 %is_pid, label %send_pid, label %chk_atom
+send_pid:
+  %r1 = call i64 @proc_send(i64 %dest, i64 %msg)
+  ret i64 %msg
+chk_atom:
+  %im2 = and i64 %dest, 63
+  %is_atom = icmp eq i64 %im2, 11
+  br i1 %is_atom, label %send_atom, label %chk_ref
+send_atom:
+  %apid = call i64 @proc_whereis(i64 %dest)
+  %aok = icmp ne i64 %apid, 267
+  br i1 %aok, label %send_apid, label %ret_msg
+send_apid:
+  %r2 = call i64 @proc_send(i64 %apid, i64 %msg)
+  ret i64 %msg
+chk_ref:
+  %is_ref = icmp eq i64 %im2, 43
+  br i1 %is_ref, label %send_ref, label %chk_tup
+send_ref:
+  %rpid = call i64 @alias_lookup(i64 %dest)
+  %rok = icmp ne i64 %rpid, 0
+  br i1 %rok, label %send_rpid, label %ret_msg
+send_rpid:
+  %r3 = call i64 @proc_send(i64 %rpid, i64 %msg)
+  ret i64 %msg
+chk_tup:
+  %pt = and i64 %dest, 3
+  %is_b = icmp eq i64 %pt, 2
+  br i1 %is_b, label %send_tup, label %ret_msg
+send_tup:
+  %ta = and i64 %dest, -4
+  %tp = inttoptr i64 %ta to ptr
+  %t1p = getelementptr i64, ptr %tp, i64 1
+  %t1 = load i64, ptr %t1p, align 8
+  %tpid = call i64 @proc_whereis(i64 %t1)
+  %tok = icmp ne i64 %tpid, 267
+  br i1 %tok, label %send_tpid, label %ret_msg
+send_tpid:
+  %r4 = call i64 @proc_send(i64 %tpid, i64 %msg)
+  ret i64 %msg
+ret_msg:
+  ret i64 %msg
+}
+
+; Returns 1 if (Mod, Fun, Arity) MUST dispatch to native BIF (bypassing OTP nif_error stubs)
+define i64 @bif_is_native_override(i64 %mod_atom, i64 %fun_atom, i64 %arity) {
+entry:
+  %is_erl = icmp eq i64 %mod_atom, 1291
+  br i1 %is_erl, label %ret1, label %chk_mod
+chk_mod:
+  %ml_s = alloca i64, align 8
+  %mn = call ptr @atom_name(i64 %mod_atom, ptr %ml_s)
+  %has_m = icmp ne ptr %mn, null
+  br i1 %has_m, label %chk_m2, label %ret0
+chk_m2:
+  %ml = load i64, ptr %ml_s, align 8
+  %m0 = call i1 @streq(ptr %mn, i64 %ml, ptr @.m_io, i64 2)
+  %m1 = call i1 @streq(ptr %mn, i64 %ml, ptr @.m_ets, i64 3)
+  %m2 = call i1 @streq(ptr %mn, i64 %ml, ptr @.m_pterm, i64 15)
+  %m3 = call i1 @streq(ptr %mn, i64 %ml, ptr @.m_gentcp, i64 7)
+  %m4 = call i1 @streq(ptr %mn, i64 %ml, ptr @.m_binary, i64 6)
+  %m5 = call i1 @streq(ptr %mn, i64 %ml, ptr @.m_code, i64 4)
+  %m6 = call i1 @streq(ptr %mn, i64 %ml, ptr @.m_ertsi, i64 13)
+  %m7 = call i1 @streq(ptr %mn, i64 %ml, ptr @.m_logger, i64 6)
+  %o01 = or i1 %m0, %m1
+  %o23 = or i1 %m2, %m3
+  %o45 = or i1 %m4, %m5
+  %o67 = or i1 %m6, %m7
+  %o03 = or i1 %o01, %o23
+  %o47 = or i1 %o45, %o67
+  %is_full_nat = or i1 %o03, %o47
+  br i1 %is_full_nat, label %ret1, label %chk_lists_maps
+
+chk_lists_maps:
+  %fl_s = alloca i64, align 8
+  %fn = call ptr @atom_name(i64 %fun_atom, ptr %fl_s)
+  %fl = load i64, ptr %fl_s, align 8
+  %is_lst = call i1 @streq(ptr %mn, i64 %ml, ptr @.m_lists, i64 5)
+  br i1 %is_lst, label %chk_list_bifs, label %chk_maps_mod
+
+chk_list_bifs:
+  ; OTP lists C-BIFs: member/2, reverse/2, keyfind/3, keymember/3, keysearch/3
+  %l0 = call i1 @streq(ptr %fn, i64 %fl, ptr @.f_mem, i64 6)
+  %l1 = call i1 @streq(ptr %fn, i64 %fl, ptr @.f_rev, i64 7)
+  %l1_ar2 = icmp eq i64 %arity, 2
+  %l1a = and i1 %l1, %l1_ar2
+  %l2 = call i1 @streq(ptr %fn, i64 %fl, ptr @.f_kfind, i64 7)
+  %l3 = call i1 @streq(ptr %fn, i64 %fl, ptr @.f_kmem, i64 9)
+  %l4 = call i1 @streq(ptr %fn, i64 %fl, ptr @.f_ksrch, i64 9)
+  %lo1 = or i1 %l0, %l1a
+  %lo2 = or i1 %l2, %l3
+  %lo3 = or i1 %lo1, %lo2
+  %lo4 = or i1 %lo3, %l4
+  %lr = zext i1 %lo4 to i64
+  ret i64 %lr
+
+chk_maps_mod:
+  %is_mp = call i1 @streq(ptr %mn, i64 %ml, ptr @.m_maps, i64 4)
+  br i1 %is_mp, label %chk_map_bifs, label %ret0
+
+chk_map_bifs:
+  ; OTP maps C-BIFs: find/2, from_list/1, is_key/2, keys/1, merge/2, put/3, remove/2, take/2, update/3, values/1, get/2,3, new/0, size/1
+  %p0 = call i1 @streq(ptr %fn, i64 %fl, ptr @.f_find, i64 4)
+  %p1 = call i1 @streq(ptr %fn, i64 %fl, ptr @.f_flist, i64 9)
+  %p2 = call i1 @streq(ptr %fn, i64 %fl, ptr @.f_iskey, i64 6)
+  %p3 = call i1 @streq(ptr %fn, i64 %fl, ptr @.f_keys, i64 4)
+  %p4 = call i1 @streq(ptr %fn, i64 %fl, ptr @.f_merge, i64 5)
+  %p5 = call i1 @streq(ptr %fn, i64 %fl, ptr @.f_put, i64 3)
+  %p6 = call i1 @streq(ptr %fn, i64 %fl, ptr @.f_remv, i64 6)
+  %p7 = call i1 @streq(ptr %fn, i64 %fl, ptr @.f_take, i64 4)
+  %p8 = call i1 @streq(ptr %fn, i64 %fl, ptr @.f_upd, i64 6)
+  %p9 = call i1 @streq(ptr %fn, i64 %fl, ptr @.f_vals, i64 6)
+  %pa = call i1 @streq(ptr %fn, i64 %fl, ptr @.f_get, i64 3)
+  %pb = call i1 @streq(ptr %fn, i64 %fl, ptr @.f_new, i64 3)
+  %pc = call i1 @streq(ptr %fn, i64 %fl, ptr @.f_size, i64 4)
+  %po1 = or i1 %p0, %p1
+  %po2 = or i1 %p2, %p3
+  %po3 = or i1 %p4, %p5
+  %po4 = or i1 %p6, %p7
+  %po5 = or i1 %p8, %p9
+  %po6 = or i1 %pa, %pb
+  %po7 = or i1 %po1, %po2
+  %po8 = or i1 %po3, %po4
+  %po9 = or i1 %po5, %po6
+  %poa = or i1 %po7, %po8
+  %pob = or i1 %po9, %pc
+  %poc = or i1 %poa, %pob
+  %pr = zext i1 %poc to i64
+  ret i64 %pr
+
+ret1:
+  ret i64 1
+ret0:
+  ret i64 0
+}
+
 ; Helper: make 2-tuple {A, B}
 define internal i64 @make_tuple2(ptr %proc, i64 %a, i64 %b) {
 entry:
@@ -608,7 +930,32 @@ chk_gentcp:
   br i1 %is_gtcp, label %mod_gentcp, label %chk_binary
 chk_binary:
   %is_binm = call i1 @streq(ptr %mname, i64 %mlen, ptr @.m_binary, i64 6)
-  br i1 %is_binm, label %mod_binary, label %undef_err
+  br i1 %is_binm, label %mod_binary, label %chk_ets
+chk_ets:
+  %is_ets = call i1 @streq(ptr %mname, i64 %mlen, ptr @.m_ets, i64 3)
+  br i1 %is_ets, label %mod_ets, label %chk_pterm
+mod_ets:
+  %ets_r = call i64 @ets_dispatch(ptr %proc, i64 %fun_atom, i64 %arity)
+  ret i64 %ets_r
+chk_pterm:
+  %is_pterm = call i1 @streq(ptr %mname, i64 %mlen, ptr @.m_pterm, i64 15)
+  br i1 %is_pterm, label %mod_pterm, label %chk_ertsi
+mod_pterm:
+  %pt_r = call i64 @pterm_dispatch(ptr %proc, i64 %fun_atom, i64 %arity)
+  ret i64 %pt_r
+chk_ertsi:
+  %is_ertsi = call i1 @streq(ptr %mname, i64 %mlen, ptr @.m_ertsi, i64 13)
+  br i1 %is_ertsi, label %mod_ertsi, label %chk_code
+chk_code:
+  %is_code = call i1 @streq(ptr %mname, i64 %mlen, ptr @.m_code, i64 4)
+  br i1 %is_code, label %mod_code, label %chk_logger
+chk_logger:
+  %is_log = call i1 @streq(ptr %mname, i64 %mlen, ptr @.m_logger, i64 6)
+  br i1 %is_log, label %mod_logger, label %undef_err
+mod_logger:
+  %is_alw = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_allow, i64 5)
+  %log_r = select i1 %is_alw, i64 11, i64 139 ; allow/2 -> false, others -> ok
+  ret i64 %log_r
 
 undef_err:
   %ur = call i64 @bif_raise(ptr %proc, i64 203, i64 715) ; error:undef
@@ -1239,48 +1586,41 @@ c_send:
   %is_snd = or i1 %is_send, %is_bang
   br i1 %is_snd, label %b_send, label %c_reg
 b_send:
-  ; Resolve atom name via whereis if dest is atom
-  %sd_im2 = and i64 %a0, 63
-  %sd_is_atom = icmp eq i64 %sd_im2, 11
-  br i1 %sd_is_atom, label %b_send_atom, label %b_send_pid
-b_send_atom:
-  %sd_pid = call i64 @bif_whereis_impl(i64 %a0)
-  %sd_ok = icmp ne i64 %sd_pid, 267
-  br i1 %sd_ok, label %b_send_go, label %badarg
-b_send_pid:
-  br label %b_send_go
-b_send_go:
-  %dest_p = phi i64 [ %sd_pid, %b_send_atom ], [ %a0, %b_send_pid ]
-  %sr = call i64 @proc_send(i64 %dest_p, i64 %a1)
-  ret i64 %sr
+  %sr = call i64 @bif_send_impl(ptr %proc, i64 %a0, i64 %a1)
+  %snd_is3 = icmp eq i64 %arity, 3
+  %snd_ret = select i1 %snd_is3, i64 139, i64 %sr
+  ret i64 %snd_ret
 
 c_reg:
   %is_reg = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_reg, i64 8)
   br i1 %is_reg, label %b_reg, label %c_whr
 b_reg:
-  %rr_ok = call i64 @bif_register_impl(i64 %a0, i64 %a1)
-  ret i64 %rr_ok
+  %rr_ok = call i64 @proc_register(i64 %a0, i64 %a1)
+  %rr_nz = icmp ne i64 %rr_ok, 0
+  br i1 %rr_nz, label %ret_true, label %badarg
 
 c_whr:
   %is_whr = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_whr, i64 7)
   br i1 %is_whr, label %b_whr, label %c_unreg
 b_whr:
-  %wr_v = call i64 @bif_whereis_impl(i64 %a0)
+  %wr_v = call i64 @proc_whereis(i64 %a0)
   ret i64 %wr_v
 
 c_unreg:
   %is_unreg = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_unreg, i64 10)
   br i1 %is_unreg, label %b_unreg, label %c_alive
 b_unreg:
-  ret i64 75 ; true
+  %ur_v = call i64 @proc_unregister(i64 %a0)
+  %ur_nz = icmp ne i64 %ur_v, 0
+  br i1 %ur_nz, label %ret_true, label %badarg
 
 c_alive:
   %is_alive = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_alive, i64 16)
   br i1 %is_alive, label %b_alive, label %c_throw
 b_alive:
-  %al_p = call ptr @proc_lookup(i64 %a0)
-  %al_nn = icmp ne ptr %al_p, null
-  %al_r = select i1 %al_nn, i64 75, i64 11
+  %al_v = call i64 @proc_is_alive(i64 %a0)
+  %al_nz = icmp ne i64 %al_v, 0
+  %al_r = select i1 %al_nz, i64 75, i64 11
   ret i64 %al_r
 
 c_throw:
@@ -1301,8 +1641,14 @@ c_exit:
   %is_exit = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_exit, i64 4)
   br i1 %is_exit, label %b_exit, label %c_raise
 b_exit:
+  %ex_is2 = icmp eq i64 %arity, 2
+  br i1 %ex_is2, label %b_exit2, label %b_exit1
+b_exit1:
   %ex_r = call i64 @bif_raise(ptr %proc, i64 971, i64 %a0) ; exit
   ret i64 %ex_r
+b_exit2:
+  %ex2_r = call i64 @proc_send_exit(ptr %proc, i64 %a0, i64 %a1)
+  ret i64 %ex2_r
 
 c_raise:
   %is_raise = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_raise, i64 5)
@@ -1315,14 +1661,7 @@ c_mkref:
   %is_mkref = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_mkref, i64 8)
   br i1 %is_mkref, label %b_mkref, label %c_sysin
 b_mkref:
-  %ref_id = atomicrmw add ptr @g_ref_seq, i64 1 monotonic, align 8
-  %ref_p = call ptr @heap_alloc(ptr %proc, i64 2)
-  ; header: arity=1, subtag=0x10 (16) -> (1<<6)|16 = 80
-  store i64 80, ptr %ref_p, align 8
-  %ref_vp = getelementptr i64, ptr %ref_p, i64 1
-  store i64 %ref_id, ptr %ref_vp, align 8
-  %ref_i = ptrtoint ptr %ref_p to i64
-  %ref_t = or i64 %ref_i, 2
+  %ref_t = call i64 @proc_make_ref()
   ret i64 %ref_t
 
 ; --- System & I/O ---
@@ -1533,7 +1872,14 @@ c_conv:
   %is_pflag = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_pflag, i64 12)
   br i1 %is_pflag, label %b_pflag, label %c_l2b
 b_pflag:
-  ret i64 11 ; previous value false
+  ; process_flag(trap_exit, true|false) -> old value
+  %pf_is_te = icmp eq i64 %a0, 1483 ; ATOM_TRAP_EXIT = 23 -> 1483
+  br i1 %pf_is_te, label %b_pf_te, label %ret_false
+b_pf_te:
+  %pf_v = icmp eq i64 %a1, 75
+  %pf_i = zext i1 %pf_v to i64
+  %pf_old = call i64 @proc_set_trap_exit(ptr %proc, i64 %pf_i)
+  ret i64 %pf_old
 
 c_l2b:
   %is_l2b = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_l2b, i64 14)
@@ -1749,13 +2095,462 @@ b_apply3:
 
 c_fexp:
   %is_fexp = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_fexp, i64 17)
-  br i1 %is_fexp, label %b_fexp, label %undef_err
+  br i1 %is_fexp, label %b_fexp, label %c_otp_mon
 b_fexp:
   %fe_ar = ashr i64 %a2, 4
   %fe_exp = call ptr @beam_find_export(i64 %a0, i64 %a1, i64 %fe_ar)
   %fe_ok = icmp ne ptr %fe_exp, null
   %fe_res = select i1 %fe_ok, i64 75, i64 11
   ret i64 %fe_res
+
+; --- OTP 28 Process Primitives ---
+c_otp_mon:
+  %is_mon = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_mon, i64 7)
+  br i1 %is_mon, label %b_mon, label %c_otp_demon
+b_mon:
+  ; monitor(process, Target [, Opts])
+  %mon_ref = call i64 @proc_make_ref()
+  ; Resolve atom Target via proc_whereis
+  %mon_im2 = and i64 %a1, 63
+  %mon_isa = icmp eq i64 %mon_im2, 11
+  br i1 %mon_isa, label %b_mon_atom, label %b_mon_chk_tup
+b_mon_atom:
+  %mon_ap = call i64 @proc_whereis(i64 %a1)
+  br label %b_mon_go
+b_mon_chk_tup:
+  %mon_pt = and i64 %a1, 3
+  %mon_isb = icmp eq i64 %mon_pt, 2
+  br i1 %mon_isb, label %b_mon_tup, label %b_mon_pid
+b_mon_tup:
+  %mon_ta = and i64 %a1, -4
+  %mon_tp = inttoptr i64 %mon_ta to ptr
+  %mon_t1p = getelementptr i64, ptr %mon_tp, i64 1
+  %mon_t1 = load i64, ptr %mon_t1p, align 8
+  %mon_tp2 = call i64 @proc_whereis(i64 %mon_t1)
+  br label %b_mon_go
+b_mon_pid:
+  br label %b_mon_go
+b_mon_go:
+  %mon_tgt = phi i64 [ %mon_ap, %b_mon_atom ], [ %mon_tp2, %b_mon_tup ], [ %a1, %b_mon_pid ]
+  ; If arity == 3 (e.g. [{alias, ...}]), register ref as alias for caller!
+  %mon_is3 = icmp eq i64 %arity, 3
+  br i1 %mon_is3, label %b_mon_alias, label %b_mon_call
+b_mon_alias:
+  %mon_selfp = getelementptr %struct.Process, ptr %proc, i32 0, i32 0
+  %mon_self = load i64, ptr %mon_selfp, align 8
+  call void @alias_register(i64 %mon_ref, i64 %mon_self)
+  br label %b_mon_call
+b_mon_call:
+  %mon_r = call i64 @proc_monitor(ptr %proc, i64 %mon_tgt, i64 %mon_ref)
+  ret i64 %mon_r
+
+c_otp_demon:
+  %is_dmon = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_demon, i64 9)
+  br i1 %is_dmon, label %b_dmon, label %c_otp_link
+b_dmon:
+  call void @alias_remove(i64 %a0)
+  %dm_has2 = icmp eq i64 %arity, 2
+  %dm_fl_a = call i64 @atom_intern(ptr @.s_flush, i64 5)
+  br i1 %dm_has2, label %b_dmon_scan, label %b_dmon_call
+b_dmon_scan:
+  br label %dm_loop
+dm_loop:
+  %dmc = phi i64 [ %a1, %b_dmon_scan ], [ %dmtl, %dm_cont ]
+  %dmpt = and i64 %dmc, 3
+  %dmisl = icmp eq i64 %dmpt, 1
+  br i1 %dmisl, label %dm_body, label %b_dmon_call
+dm_body:
+  %dma = and i64 %dmc, -4
+  %dmp = inttoptr i64 %dma to ptr
+  %dmhd = load i64, ptr %dmp, align 8
+  %dmtlp = getelementptr i64, ptr %dmp, i64 1
+  %dmtl = load i64, ptr %dmtlp, align 8
+  %dmhit = icmp eq i64 %dmhd, %dm_fl_a
+  br i1 %dmhit, label %b_dmon_call, label %dm_cont
+dm_cont:
+  br label %dm_loop
+b_dmon_call:
+  %dm_flush = phi i64 [ 0, %b_dmon ], [ 0, %dm_loop ], [ 1, %dm_body ]
+  %dm_r = call i64 @proc_demonitor(ptr %proc, i64 %a0, i64 %dm_flush)
+  ret i64 %dm_r
+
+c_otp_link:
+  %is_lnk = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_link, i64 4)
+  br i1 %is_lnk, label %b_link, label %c_otp_unlink
+b_link:
+  %lk_r = call i64 @proc_link(ptr %proc, i64 %a0)
+  ret i64 %lk_r
+
+c_otp_unlink:
+  %is_ulnk = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_unlink, i64 6)
+  br i1 %is_ulnk, label %b_unlink, label %c_otp_splink
+b_unlink:
+  %ulk_r = call i64 @proc_unlink(ptr %proc, i64 %a0)
+  ret i64 %ulk_r
+
+c_otp_splink:
+  %is_spl = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_splink, i64 10)
+  br i1 %is_spl, label %b_splink, label %c_otp_spmon
+b_splink:
+  %spl_args = alloca [16 x i64], align 8
+  br label %spl_loop
+spl_loop:
+  %splc = phi i64 [ %a2, %b_splink ], [ %spltl, %spl_step ]
+  %spli = phi i64 [ 0, %b_splink ], [ %spli1, %spl_step ]
+  %splpt = and i64 %splc, 3
+  %splisl = icmp eq i64 %splpt, 1
+  br i1 %splisl, label %spl_step, label %spl_go
+spl_step:
+  %spla = and i64 %splc, -4
+  %splp = inttoptr i64 %spla to ptr
+  %splhd = load i64, ptr %splp, align 8
+  %spltlp = getelementptr i64, ptr %splp, i64 1
+  %spltl = load i64, ptr %spltlp, align 8
+  %spldst = getelementptr [16 x i64], ptr %spl_args, i64 0, i64 %spli
+  store i64 %splhd, ptr %spldst, align 8
+  %spli1 = add i64 %spli, 1
+  br label %spl_loop
+spl_go:
+  %spl_pid = call i64 @proc_spawn(ptr %proc, i64 %a0, i64 %a1, i64 %spli, ptr %spl_args)
+  %spl_lr = call i64 @proc_link(ptr %proc, i64 %spl_pid)
+  ret i64 %spl_pid
+
+c_otp_spmon:
+  %is_spm = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_spmon, i64 13)
+  br i1 %is_spm, label %b_spmon, label %c_otp_spopt
+b_spmon:
+  %spm_args = alloca [16 x i64], align 8
+  br label %spm_loop
+spm_loop:
+  %spmc = phi i64 [ %a2, %b_spmon ], [ %spmtl, %spm_step ]
+  %spmi = phi i64 [ 0, %b_spmon ], [ %spmi1, %spm_step ]
+  %spmpt = and i64 %spmc, 3
+  %spmisl = icmp eq i64 %spmpt, 1
+  br i1 %spmisl, label %spm_step, label %spm_go
+spm_step:
+  %spma = and i64 %spmc, -4
+  %spmp = inttoptr i64 %spma to ptr
+  %spmhd = load i64, ptr %spmp, align 8
+  %spmtlp = getelementptr i64, ptr %spmp, i64 1
+  %spmtl = load i64, ptr %spmtlp, align 8
+  %spmdst = getelementptr [16 x i64], ptr %spm_args, i64 0, i64 %spmi
+  store i64 %spmhd, ptr %spmdst, align 8
+  %spmi1 = add i64 %spmi, 1
+  br label %spm_loop
+spm_go:
+  %spm_pid = call i64 @proc_spawn(ptr %proc, i64 %a0, i64 %a1, i64 %spmi, ptr %spm_args)
+  %spm_ref = call i64 @proc_make_ref()
+  %spm_mr = call i64 @proc_monitor(ptr %proc, i64 %spm_pid, i64 %spm_ref)
+  %spm_tup = call i64 @make_tuple2(ptr %proc, i64 %spm_pid, i64 %spm_ref)
+  ret i64 %spm_tup
+
+c_otp_spopt:
+  %is_spo = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_spopt, i64 9)
+  br i1 %is_spo, label %b_spopt, label %c_otp_alias
+b_spopt:
+  ; spawn_opt(Mod, Fun, Args, Opts)
+  %x3p_so = getelementptr %struct.Process, ptr %proc, i32 0, i32 30, i64 3
+  %a3_so = load i64, ptr %x3p_so, align 8
+  %spo_args = alloca [16 x i64], align 8
+  br label %spo_aloop
+spo_aloop:
+  %spoc = phi i64 [ %a2, %b_spopt ], [ %spotl, %spo_astep ]
+  %spoi = phi i64 [ 0, %b_spopt ], [ %spoi1, %spo_astep ]
+  %spopt = and i64 %spoc, 3
+  %spoisl = icmp eq i64 %spopt, 1
+  br i1 %spoisl, label %spo_astep, label %spo_chk_opts
+spo_astep:
+  %spoa = and i64 %spoc, -4
+  %spop = inttoptr i64 %spoa to ptr
+  %spohd = load i64, ptr %spop, align 8
+  %spotlp = getelementptr i64, ptr %spop, i64 1
+  %spotl = load i64, ptr %spotlp, align 8
+  %spodst = getelementptr [16 x i64], ptr %spo_args, i64 0, i64 %spoi
+  store i64 %spohd, ptr %spodst, align 8
+  %spoi1 = add i64 %spoi, 1
+  br label %spo_aloop
+spo_chk_opts:
+  %spo_link = alloca i64, align 8
+  %spo_mon  = alloca i64, align 8
+  store i64 0, ptr %spo_link, align 8
+  store i64 0, ptr %spo_mon, align 8
+  %spo_lk_a = call i64 @atom_intern(ptr @.f_link, i64 4)
+  %spo_mn_a = call i64 @atom_intern(ptr @.f_mon, i64 7)
+  br label %spo_oloop
+spo_oloop:
+  %sooc = phi i64 [ %a3_so, %spo_chk_opts ], [ %sootl, %spo_onext ]
+  %soopt = and i64 %sooc, 3
+  %sooisl = icmp eq i64 %soopt, 1
+  br i1 %sooisl, label %spo_obody, label %spo_exec
+spo_obody:
+  %sooa = and i64 %sooc, -4
+  %soop = inttoptr i64 %sooa to ptr
+  %soohd = load i64, ptr %soop, align 8
+  %sootlp = getelementptr i64, ptr %soop, i64 1
+  %sootl = load i64, ptr %sootlp, align 8
+  %so_isl = icmp eq i64 %soohd, %spo_lk_a
+  br i1 %so_isl, label %spo_setl, label %spo_chkm
+spo_setl:
+  store i64 1, ptr %spo_link, align 8
+  br label %spo_onext
+spo_chkm:
+  %so_ism = icmp eq i64 %soohd, %spo_mn_a
+  br i1 %so_ism, label %spo_setm, label %spo_onext
+spo_setm:
+  store i64 1, ptr %spo_mon, align 8
+  br label %spo_onext
+spo_onext:
+  br label %spo_oloop
+spo_exec:
+  %spo_pid = call i64 @proc_spawn(ptr %proc, i64 %a0, i64 %a1, i64 %spoi, ptr %spo_args)
+  %do_slk = load i64, ptr %spo_link, align 8
+  %slk_nz = icmp ne i64 %do_slk, 0
+  br i1 %slk_nz, label %spo_do_link, label %spo_after_link
+spo_do_link:
+  %slk_r = call i64 @proc_link(ptr %proc, i64 %spo_pid)
+  br label %spo_after_link
+spo_after_link:
+  %do_smn = load i64, ptr %spo_mon, align 8
+  %smn_nz = icmp ne i64 %do_smn, 0
+  br i1 %smn_nz, label %spo_do_mon, label %spo_ret_pid
+spo_do_mon:
+  %smn_ref = call i64 @proc_make_ref()
+  %smn_r = call i64 @proc_monitor(ptr %proc, i64 %spo_pid, i64 %smn_ref)
+  %smn_tup = call i64 @make_tuple2(ptr %proc, i64 %spo_pid, i64 %smn_ref)
+  ret i64 %smn_tup
+spo_ret_pid:
+  ret i64 %spo_pid
+
+c_otp_alias:
+  %is_al = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_alias, i64 5)
+  br i1 %is_al, label %b_alias, label %c_otp_unalias
+b_alias:
+  %al_ref = call i64 @proc_make_ref()
+  %al_sp = getelementptr %struct.Process, ptr %proc, i32 0, i32 0
+  %al_self = load i64, ptr %al_sp, align 8
+  call void @alias_register(i64 %al_ref, i64 %al_self)
+  ret i64 %al_ref
+
+c_otp_unalias:
+  %is_ual = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_unalias, i64 7)
+  br i1 %is_ual, label %b_unalias, label %c_otp_get
+b_unalias:
+  call void @alias_remove(i64 %a0)
+  ret i64 75 ; true
+
+c_otp_get:
+  %is_pget = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_get, i64 3)
+  br i1 %is_pget, label %b_pget, label %c_otp_put
+b_pget:
+  %pg_is0 = icmp eq i64 %arity, 0
+  br i1 %pg_is0, label %b_pget0, label %b_pget1
+b_pget0:
+  %pg0_r = call i64 @proc_dict_get_all(ptr %proc)
+  ret i64 %pg0_r
+b_pget1:
+  %pg1_r = call i64 @proc_dict_get(ptr %proc, i64 %a0)
+  ret i64 %pg1_r
+
+c_otp_put:
+  %is_pput = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_put, i64 3)
+  br i1 %is_pput, label %b_pput, label %c_otp_erase
+b_pput:
+  %pp_r = call i64 @proc_dict_put(ptr %proc, i64 %a0, i64 %a1)
+  ret i64 %pp_r
+
+c_otp_erase:
+  %is_per = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_erase, i64 5)
+  br i1 %is_per, label %b_perase, label %c_otp_procs
+b_perase:
+  %pe_is0 = icmp eq i64 %arity, 0
+  br i1 %pe_is0, label %b_pget0, label %b_per1
+b_per1:
+  %pe1_r = call i64 @proc_dict_erase(ptr %proc, i64 %a0)
+  ret i64 %pe1_r
+
+c_otp_procs:
+  %is_prs = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_procs, i64 9)
+  br i1 %is_prs, label %b_procs, label %c_otp_regd
+b_procs:
+  %prs_r = call i64 @proc_list_all(ptr %proc)
+  ret i64 %prs_r
+
+c_otp_regd:
+  %is_rgd = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_regd, i64 10)
+  br i1 %is_rgd, label %b_regd, label %c_otp_pinfo
+b_regd:
+  %rgd_r = call i64 @proc_registered_all(ptr %proc)
+  ret i64 %rgd_r
+
+c_otp_pinfo:
+  %is_pinf = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_pinfo, i64 12)
+  br i1 %is_pinf, label %b_pinfo, label %c_otp_glead
+b_pinfo:
+  %pi_target = call ptr @proc_lookup(i64 %a0)
+  %pi_alive = icmp ne ptr %pi_target, null
+  br i1 %pi_alive, label %b_pinfo_go, label %b_pinfo_undef
+b_pinfo_undef:
+  ret i64 267 ; undefined
+b_pinfo_go:
+  %pi_kl = alloca i64, align 8
+  %pi_kn = call ptr @atom_name(i64 %a1, ptr %pi_kl)
+  %pi_klen = load i64, ptr %pi_kl, align 8
+  %pi_is_d = call i1 @streq(ptr %pi_kn, i64 %pi_klen, ptr @.s_dict, i64 10)
+  br i1 %pi_is_d, label %b_pinfo_dict, label %b_pinfo_other
+b_pinfo_dict:
+  %pi_dv = call i64 @proc_dict_get_all(ptr %pi_target)
+  %pi_dt = call i64 @make_tuple2(ptr %proc, i64 %a1, i64 %pi_dv)
+  ret i64 %pi_dt
+b_pinfo_other:
+  %pi_ot = call i64 @make_tuple2(ptr %proc, i64 %a1, i64 59)
+  ret i64 %pi_ot
+
+c_otp_glead:
+  %is_gl = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_glead, i64 12)
+  br i1 %is_gl, label %b_glead, label %c_otp_saft
+b_glead:
+  %gl_is0 = icmp eq i64 %arity, 0
+  br i1 %gl_is0, label %b_self, label %ret_true
+
+c_otp_saft:
+  %is_sa = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_saft, i64 10)
+  %is_st = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_stmr, i64 11)
+  %is_tmr = or i1 %is_sa, %is_st
+  br i1 %is_tmr, label %b_tmr, label %c_otp_ctmr
+b_tmr:
+  %tm_ms = ashr i64 %a0, 4
+  %tm_ref = call i64 @proc_make_ref()
+  %tm_r = call i64 @proc_send_after(i64 %tm_ms, i64 %a1, i64 %a2, i64 %tm_ref)
+  ret i64 %tm_r
+
+c_otp_ctmr:
+  %is_ct = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_ctmr, i64 12)
+  br i1 %is_ct, label %b_ctmr, label %c_otp_node
+b_ctmr:
+  %ct_r = call i64 @proc_cancel_timer(i64 %a0)
+  %ct_is2 = icmp eq i64 %arity, 2
+  %ct_ret = select i1 %ct_is2, i64 139, i64 %ct_r
+  ret i64 %ct_ret
+
+c_otp_node:
+  %is_nd = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_node, i64 4)
+  br i1 %is_nd, label %b_node, label %c_otp_nodes
+b_node:
+  %nd_a = call i64 @atom_intern(ptr @.s_nonode, i64 13)
+  ret i64 %nd_a
+
+c_otp_nodes:
+  %is_nds = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_nodes, i64 5)
+  br i1 %is_nds, label %b_nodes, label %c_otp_isref
+b_nodes:
+  ret i64 59 ; []
+
+c_otp_isref:
+  %is_ir = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_isref, i64 12)
+  br i1 %is_ir, label %b_isref, label %c_otp_ismk
+b_isref:
+  %ir_m = and i64 %a0, 63
+  %ir_ok = icmp eq i64 %ir_m, 43
+  %ir_r = select i1 %ir_ok, i64 75, i64 11
+  ret i64 %ir_r
+
+c_otp_ismk:
+  %is_imk = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_ismkey, i64 10)
+  br i1 %is_imk, label %b_miskey, label %c_otp_mget
+
+c_otp_mget:
+  %is_mg2 = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_mget, i64 7)
+  br i1 %is_mg2, label %b_mget, label %c_otp_l2ea
+
+c_otp_l2ea:
+  %is_l2ea = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_l2ea, i64 21)
+  br i1 %is_l2ea, label %b_l2a, label %c_otp_modld
+
+c_otp_modld:
+  %is_mld = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_modld, i64 13)
+  br i1 %is_mld, label %b_modld, label %c_otp_mkfun
+b_modld:
+  %mld_p = call ptr @beam_find_loaded_module(i64 %a0)
+  %mld_ok = icmp ne ptr %mld_p, null
+  %mld_r = select i1 %mld_ok, i64 75, i64 11
+  ret i64 %mld_r
+
+c_otp_mkfun:
+  %is_mkf = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_mkfun, i64 8)
+  br i1 %is_mkf, label %b_mkfun, label %c_otp_gc
+b_mkfun:
+  %mkf_ar = ashr i64 %a2, 4
+  %mkf_exp = call ptr @beam_find_export(i64 %a0, i64 %a1, i64 %mkf_ar)
+  %mkf_ok = icmp ne ptr %mkf_exp, null
+  br i1 %mkf_ok, label %b_mkfun_load, label %b_mkfun_build
+b_mkfun_load:
+  %mkf_cp_p = getelementptr i64, ptr %mkf_exp, i64 5 ; Export.code_ptr (+40)
+  %mkf_cp_v = load i64, ptr %mkf_cp_p, align 8
+  br label %b_mkfun_build
+b_mkfun_build:
+  %mkf_cp = phi i64 [ %mkf_cp_v, %b_mkfun_load ], [ 0, %b_mkfun ]
+  %mkf_obj = call ptr @heap_alloc(ptr %proc, i64 3)
+  store i64 148, ptr %mkf_obj, align 8 ; (2<<6)|20 = 148
+  %mkf_p1 = getelementptr i64, ptr %mkf_obj, i64 1
+  %mkf_p2 = getelementptr i64, ptr %mkf_obj, i64 2
+  store i64 %mkf_ar, ptr %mkf_p1, align 8 ; num_free=0, fun_arity=mkf_ar
+  store i64 %mkf_cp, ptr %mkf_p2, align 8
+  %mkf_i = ptrtoint ptr %mkf_obj to i64
+  %mkf_t = or i64 %mkf_i, 2
+  ret i64 %mkf_t
+
+c_otp_gc:
+  %is_gc = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_gc, i64 15)
+  br i1 %is_gc, label %ret_true, label %c_otp_sublst
+
+c_otp_sublst:
+  %is_sl = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_sublst, i64 2)
+  br i1 %is_sl, label %b_sublst, label %undef_err
+b_sublst:
+  ; Simple A -- B: filter elements of A not in B
+  br label %sl_loop
+sl_loop:
+  %slc = phi i64 [ %a0, %b_sublst ], [ %sltl, %sl_cont ]
+  %slacc = phi i64 [ 59, %b_sublst ], [ %slacc_n, %sl_cont ]
+  %slpt = and i64 %slc, 3
+  %slisl = icmp eq i64 %slpt, 1
+  br i1 %slisl, label %sl_body, label %sl_done
+sl_body:
+  %slba = and i64 %slc, -4
+  %slbp = inttoptr i64 %slba to ptr
+  %slhd = load i64, ptr %slbp, align 8
+  %sltlp = getelementptr i64, ptr %slbp, i64 1
+  %sltl = load i64, ptr %sltlp, align 8
+  ; Check if slhd is in a1
+  br label %sl_in_loop
+sl_in_loop:
+  %sic = phi i64 [ %a1, %sl_body ], [ %sitl, %sl_in_next ]
+  %sipt = and i64 %sic, 3
+  %siisl = icmp eq i64 %sipt, 1
+  br i1 %siisl, label %sl_in_body, label %sl_keep
+sl_in_body:
+  %sia = and i64 %sic, -4
+  %sip = inttoptr i64 %sia to ptr
+  %sihd = load i64, ptr %sip, align 8
+  %sitlp = getelementptr i64, ptr %sip, i64 1
+  %sitl = load i64, ptr %sitlp, align 8
+  %sieq = call i64 @term_eq_exact(i64 %slhd, i64 %sihd)
+  %sihit = icmp ne i64 %sieq, 0
+  br i1 %sihit, label %sl_cont, label %sl_in_next
+sl_in_next:
+  br label %sl_in_loop
+sl_keep:
+  %slacc_k = call i64 @term_make_cons(ptr %proc, i64 %slhd, i64 %slacc)
+  br label %sl_cont
+sl_cont:
+  %slacc_n = phi i64 [ %slacc, %sl_in_body ], [ %slacc_k, %sl_keep ]
+  br label %sl_loop
+sl_done:
+  %sl_res = call i64 @list_reverse2(ptr %proc, i64 %slacc, i64 59)
+  ret i64 %sl_res
+
+ret_true:
+  ret i64 75
 
 ; =============================================================================
 ; Module: io
@@ -1984,7 +2779,7 @@ lmem_cont:
 
 c_lnth:
   %is_lnth = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_nth, i64 3)
-  br i1 %is_lnth, label %b_lnth, label %undef_err
+  br i1 %is_lnth, label %b_lnth, label %c_lkmem
 b_lnth:
   %nth_n = ashr i64 %a0, 4
   br label %nth_loop
@@ -2007,6 +2802,64 @@ nth_done:
 nth_step:
   %nth_i1 = add i64 %nth_i, 1
   br label %nth_loop
+
+c_lkmem:
+  %is_lkm = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_kmem, i64 9)
+  br i1 %is_lkm, label %b_lkmem, label %c_lksrch
+b_lkmem:
+  %km_n = ashr i64 %a1, 4
+  br label %km_loop
+km_loop:
+  %kmc = phi i64 [ %a2, %b_lkmem ], [ %kmtl, %km_cont ]
+  %kmpt = and i64 %kmc, 3
+  %kmisl = icmp eq i64 %kmpt, 1
+  br i1 %kmisl, label %km_body, label %ret_false
+km_body:
+  %kma = and i64 %kmc, -4
+  %kmp = inttoptr i64 %kma to ptr
+  %kmhd = load i64, ptr %kmp, align 8
+  %kmtlp = getelementptr i64, ptr %kmp, i64 1
+  %kmtl = load i64, ptr %kmtlp, align 8
+  %km_ta = and i64 %kmhd, -4
+  %km_tp = inttoptr i64 %km_ta to ptr
+  %km_ep = getelementptr i64, ptr %km_tp, i64 %km_n
+  %km_ev = load i64, ptr %km_ep, align 8
+  %km_eq = call i64 @term_compare(i64 %km_ev, i64 %a0)
+  %km_hit = icmp eq i64 %km_eq, 0
+  br i1 %km_hit, label %ret_true, label %km_cont
+km_cont:
+  br label %km_loop
+
+c_lksrch:
+  %is_lks = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_ksrch, i64 9)
+  br i1 %is_lks, label %b_lksrch, label %undef_err
+b_lksrch:
+  %ks_n = ashr i64 %a1, 4
+  br label %ks_loop
+ks_loop:
+  %ksc = phi i64 [ %a2, %b_lksrch ], [ %kstl, %ks_cont ]
+  %kspt = and i64 %ksc, 3
+  %ksisl = icmp eq i64 %kspt, 1
+  br i1 %ksisl, label %ks_body, label %ret_false
+ks_body:
+  %ksa = and i64 %ksc, -4
+  %ksp = inttoptr i64 %ksa to ptr
+  %kshd = load i64, ptr %ksp, align 8
+  %kstlp = getelementptr i64, ptr %ksp, i64 1
+  %kstl = load i64, ptr %kstlp, align 8
+  %ks_ta = and i64 %kshd, -4
+  %ks_tp = inttoptr i64 %ks_ta to ptr
+  %ks_ep = getelementptr i64, ptr %ks_tp, i64 %ks_n
+  %ks_ev = load i64, ptr %ks_ep, align 8
+  %ks_eq = call i64 @term_compare(i64 %ks_ev, i64 %a0)
+  %ks_hit = icmp eq i64 %ks_eq, 0
+  br i1 %ks_hit, label %ks_found, label %ks_cont
+ks_found:
+  %ks_va = call i64 @atom_intern(ptr @.s_value, i64 5)
+  %ks_tup = call i64 @make_tuple2(ptr %proc, i64 %ks_va, i64 %kshd)
+  ret i64 %ks_tup
+ks_cont:
+  br label %ks_loop
 
 ; =============================================================================
 ; Module: maps
@@ -2197,7 +3050,7 @@ mtl_done:
 
 c_mflist:
   %is_mfl = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_flist, i64 9)
-  br i1 %is_mfl, label %b_mflist, label %undef_err
+  br i1 %is_mfl, label %b_mflist, label %c_mrem
 b_mflist:
   %mfl_empty = call ptr @heap_alloc(ptr %proc, i64 2)
   store i64 108, ptr %mfl_empty, align 8
@@ -2228,6 +3081,65 @@ mfl_body:
   br label %mfl_loop
 mfl_done:
   ret i64 %mfl_acc
+
+c_mrem:
+  %is_mrm = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_remv, i64 6)
+  %is_mtk = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_take, i64 4)
+  %is_mrt = or i1 %is_mrm, %is_mtk
+  br i1 %is_mrt, label %b_mrem, label %undef_err
+b_mrem:
+  ; Build new map without key a0 from map a1
+  %mr_e = call ptr @heap_alloc(ptr %proc, i64 2)
+  store i64 108, ptr %mr_e, align 8
+  %mr_esp = getelementptr i64, ptr %mr_e, i64 1
+  store i64 0, ptr %mr_esp, align 8
+  %mr_ei = ptrtoint ptr %mr_e to i64
+  %mr_m0 = or i64 %mr_ei, 2
+  %mr_a = and i64 %a1, -4
+  %mr_p = inttoptr i64 %mr_a to ptr
+  %mr_sp = getelementptr i64, ptr %mr_p, i64 1
+  %mr_sz = load i64, ptr %mr_sp, align 8
+  br label %mr_loop
+mr_loop:
+  %mri = phi i64 [ 0, %b_mrem ], [ %mri1, %mr_cont ]
+  %mr_acc = phi i64 [ %mr_m0, %b_mrem ], [ %mr_acc_n, %mr_cont ]
+  %mr_found = phi i1 [ false, %b_mrem ], [ %mr_found_n, %mr_cont ]
+  %mr_fval = phi i64 [ 0, %b_mrem ], [ %mr_fval_n, %mr_cont ]
+  %mrc = icmp slt i64 %mri, %mr_sz
+  br i1 %mrc, label %mr_body, label %mr_done
+mr_body:
+  %mr_ko = add i64 2, %mri
+  %mr_vb = add i64 2, %mr_sz
+  %mr_vo = add i64 %mr_vb, %mri
+  %mr_kp = getelementptr i64, ptr %mr_p, i64 %mr_ko
+  %mr_vp = getelementptr i64, ptr %mr_p, i64 %mr_vo
+  %mr_k = load i64, ptr %mr_kp, align 8
+  %mr_v = load i64, ptr %mr_vp, align 8
+  %mr_eq = call i64 @term_eq_exact(i64 %mr_k, i64 %a0)
+  %mr_hit = icmp ne i64 %mr_eq, 0
+  br i1 %mr_hit, label %mr_skip, label %mr_keep
+mr_skip:
+  br label %mr_cont
+mr_keep:
+  %mr_acc_k = call i64 @term_map_put(ptr %proc, i64 %mr_acc, i64 %mr_k, i64 %mr_v)
+  br label %mr_cont
+mr_cont:
+  %mr_acc_n = phi i64 [ %mr_acc, %mr_skip ], [ %mr_acc_k, %mr_keep ]
+  %mr_found_n = phi i1 [ true, %mr_skip ], [ %mr_found, %mr_keep ]
+  %mr_fval_n = phi i64 [ %mr_v, %mr_skip ], [ %mr_fval, %mr_keep ]
+  %mri1 = add i64 %mri, 1
+  br label %mr_loop
+mr_done:
+  br i1 %is_mtk, label %mr_ret_take, label %mr_ret_rem
+mr_ret_rem:
+  ret i64 %mr_acc
+mr_ret_take:
+  br i1 %mr_found, label %mr_take_ok, label %mr_take_err
+mr_take_ok:
+  %mr_tup = call i64 @make_tuple2(ptr %proc, i64 %mr_fval, i64 %mr_acc)
+  ret i64 %mr_tup
+mr_take_err:
+  ret i64 203 ; error
 
 ; =============================================================================
 ; Module: gen_tcp
@@ -2448,6 +3360,81 @@ b_bin_match_hit:
 b_bin_match_miss:
   %bm_nm = call i64 @atom_intern(ptr @.s_nomatch, i64 7)
   ret i64 %bm_nm
+
+; =============================================================================
+; Module: erts_internal
+; =============================================================================
+mod_ertsi:
+  %is_cmpt = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_cmpterm, i64 8)
+  br i1 %is_cmpt, label %b_ei_cmp, label %c_ei_mapnxt
+b_ei_cmp:
+  %eic_r = call i64 @term_compare(i64 %a0, i64 %a1)
+  %eic_sh = shl i64 %eic_r, 4
+  %eic_t = or i64 %eic_sh, 15
+  ret i64 %eic_t
+
+c_ei_mapnxt:
+  %is_mnx = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_mapnxt, i64 8)
+  br i1 %is_mnx, label %b_ei_mapnxt, label %undef_err
+b_ei_mapnxt:
+  ; erts_internal:map_next(Idx, Map, _Action) -> {K0, V0, {K1, V1, ... none}} | none
+  %mn_none = call i64 @atom_intern(ptr @.s_none, i64 4)
+  %mn_a = and i64 %a1, -4
+  %mnx_p = inttoptr i64 %mn_a to ptr
+  %mnx_sp = getelementptr i64, ptr %mnx_p, i64 1
+  %mn_sz = load i64, ptr %mnx_sp, align 8
+  %mn_idx0 = ashr i64 %a0, 4
+  br label %mn_loop
+mn_loop:
+  %mni = phi i64 [ %mn_sz, %b_ei_mapnxt ], [ %mni1, %mn_body ]
+  %mn_acc = phi i64 [ %mn_none, %b_ei_mapnxt ], [ %mn_acc1, %mn_body ]
+  %mnxc = icmp sgt i64 %mni, %mn_idx0
+  br i1 %mnxc, label %mn_body, label %mn_done
+mn_body:
+  %mni1 = sub i64 %mni, 1
+  %mn_ko = add i64 2, %mni1
+  %mn_vb = add i64 2, %mn_sz
+  %mn_vo = add i64 %mn_vb, %mni1
+  %mn_kp = getelementptr i64, ptr %mnx_p, i64 %mn_ko
+  %mn_vp = getelementptr i64, ptr %mnx_p, i64 %mn_vo
+  %mn_k = load i64, ptr %mn_kp, align 8
+  %mn_v = load i64, ptr %mn_vp, align 8
+  %mn_acc1 = call i64 @make_tuple3(ptr %proc, i64 %mn_k, i64 %mn_v, i64 %mn_acc)
+  br label %mn_loop
+mn_done:
+  ret i64 %mn_acc
+
+; =============================================================================
+; Module: code
+; =============================================================================
+mod_code:
+  %is_cisl = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_isload, i64 9)
+  br i1 %is_cisl, label %b_code_isload, label %c_code_ens
+b_code_isload:
+  %cil_m = call ptr @beam_find_loaded_module(i64 %a0)
+  %cil_ok = icmp ne ptr %cil_m, null
+  br i1 %cil_ok, label %b_cil_yes, label %ret_false
+b_cil_yes:
+  %cil_f = call i64 @atom_intern(ptr @.s_file, i64 4)
+  %cil_p = call i64 @atom_intern(ptr @.s_preld, i64 9)
+  %cil_t = call i64 @make_tuple2(ptr %proc, i64 %cil_f, i64 %cil_p)
+  ret i64 %cil_t
+
+c_code_ens:
+  %is_cens = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_ensload, i64 13)
+  br i1 %is_cens, label %b_code_ens, label %undef_err
+b_code_ens:
+  %cen_m = call ptr @beam_find_module(i64 %a0)
+  %cen_ok = icmp ne ptr %cen_m, null
+  br i1 %cen_ok, label %b_cen_yes, label %b_cen_no
+b_cen_yes:
+  %cen_ma = call i64 @atom_intern(ptr @.s_module, i64 6)
+  %cen_t = call i64 @make_tuple2(ptr %proc, i64 %cen_ma, i64 %a0)
+  ret i64 %cen_t
+b_cen_no:
+  %cen_nf = call i64 @atom_intern(ptr @.s_nofile, i64 6)
+  %cen_et = call i64 @make_tuple2(ptr %proc, i64 203, i64 %cen_nf)
+  ret i64 %cen_et
 
 ret_false:
   ret i64 11

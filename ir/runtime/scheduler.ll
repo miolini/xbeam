@@ -101,6 +101,7 @@ declare i64  @atom_intern(ptr %utf8, i64 %len)
 declare ptr  @beam_load_module(ptr %data, i64 %len)
 declare ptr  @beam_find_export(i64 %mod_atom, i64 %fun_atom, i64 %arity)
 declare i64  @beam_exec_slice(ptr %proc)
+declare void @ets_init()
 
 ; JIT declarations (docs/ABI.md section 4.4)
 declare void @jit_init()
@@ -122,6 +123,9 @@ declare void @rt_memzero(ptr %dst, i64 %bytes)
 declare void @proc_init()
 declare i64  @proc_alive_count()
 declare i64  @proc_spawn(ptr %parent, i64 %mod_atom, i64 %fun_atom, i64 %arity, ptr %args)
+declare i64  @proc_send(i64 %dest_pid, i64 %msg_term)
+declare i64  @proc_whereis(i64 %name_atom)
+declare i64  @proc_deep_copy_term(i64 %numa_node, i64 %term)
 declare void @proc_exit(ptr %proc, i64 %reason)
 
 ; =============================================================================
@@ -143,6 +147,18 @@ declare void @proc_exit(ptr %proc, i64 %reason)
 @g_timer_procs     = global [1024 x ptr] zeroinitializer, align 8
 @g_timer_lock      = global i64 0, align 8
 @g_timer_count     = global i64 0, align 8
+
+; Scheduled send_after / start_timer entries (up to 512 concurrent timers)
+%struct.SendTimer = type {
+  i64,            ; 0 (+0)  active (0=free, 1=active)
+  i64,            ; 1 (+8)  deadline_ns
+  i64,            ; 2 (+16) dest (PID or registered name atom)
+  i64,            ; 3 (+24) msg (deep-copied Eterm)
+  i64             ; 4 (+32) ref (immediate ref Eterm)
+}
+@g_send_timers      = global [512 x %struct.SendTimer] zeroinitializer, align 8
+@g_send_timer_lock  = global i64 0, align 8
+@g_send_timer_count = global i64 0, align 8
 
 ; String constants
 @.str_main         = private unnamed_addr constant [4 x i8] c"main"
@@ -560,8 +576,198 @@ unlock:
   ret void
 }
 
+define internal void @sched_deliver_timer_msg(i64 %dest, i64 %msg) #0 {
+entry:
+  %tag = and i64 %dest, 15
+  %is_pid = icmp eq i64 %tag, 3
+  br i1 %is_pid, label %send_pid, label %resolve_atom
+
+resolve_atom:
+  %resolved = call i64 @proc_whereis(i64 %dest)
+  %rtag = and i64 %resolved, 15
+  %r_is_pid = icmp eq i64 %rtag, 3
+  br i1 %r_is_pid, label %send_resolved, label %done
+
+send_resolved:
+  %s1 = call i64 @proc_send(i64 %resolved, i64 %msg)
+  br label %done
+
+send_pid:
+  %s0 = call i64 @proc_send(i64 %dest, i64 %msg)
+  br label %done
+
+done:
+  ret void
+}
+
+; ABI: @proc_send_after(i64 %ms, i64 %dest, i64 %msg, i64 %ref) -> %ref
+define i64 @proc_send_after(i64 %ms, i64 %dest, i64 %msg, i64 %ref) #0 {
+entry:
+  %copied = call i64 @proc_deep_copy_term(i64 0, i64 %msg)
+  %immediate = icmp sle i64 %ms, 0
+  br i1 %immediate, label %fire_now, label %schedule
+
+fire_now:
+  call void @sched_deliver_timer_msg(i64 %dest, i64 %copied)
+  ret i64 %ref
+
+schedule:
+  %now = call i64 @hal_time_ns()
+  %delta_ns = mul i64 %ms, 1000000
+  %deadline = add i64 %now, %delta_ns
+
+  call void @sched_spin_lock(ptr @g_send_timer_lock)
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %schedule ], [ %i_next, %next ]
+  %slot = getelementptr inbounds [512 x %struct.SendTimer], ptr @g_send_timers, i64 0, i64 %i
+  %act_ptr = getelementptr inbounds %struct.SendTimer, ptr %slot, i64 0, i32 0
+  %act = load i64, ptr %act_ptr, align 8
+  %is_free = icmp eq i64 %act, 0
+  br i1 %is_free, label %insert, label %next
+
+insert:
+  store i64 1, ptr %act_ptr, align 8
+  %f1 = getelementptr inbounds %struct.SendTimer, ptr %slot, i64 0, i32 1
+  store i64 %deadline, ptr %f1, align 8
+  %f2 = getelementptr inbounds %struct.SendTimer, ptr %slot, i64 0, i32 2
+  store i64 %dest, ptr %f2, align 8
+  %f3 = getelementptr inbounds %struct.SendTimer, ptr %slot, i64 0, i32 3
+  store i64 %copied, ptr %f3, align 8
+  %f4 = getelementptr inbounds %struct.SendTimer, ptr %slot, i64 0, i32 4
+  store i64 %ref, ptr %f4, align 8
+  %old_c = atomicrmw add ptr @g_send_timer_count, i64 1 monotonic, align 8
+  br label %unlock
+
+next:
+  %i_next = add nuw i64 %i, 1
+  %more = icmp ult i64 %i_next, 512
+  br i1 %more, label %loop, label %unlock
+
+unlock:
+  call void @sched_spin_unlock(ptr @g_send_timer_lock)
+  ret i64 %ref
+}
+
+; ABI: @proc_cancel_timer(i64 %ref) -> remaining ms small int or ATOM_FALSE (11)
+define i64 @proc_cancel_timer(i64 %ref) #0 {
+entry:
+  call void @sched_spin_lock(ptr @g_send_timer_lock)
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i_next, %next ]
+  %slot = getelementptr inbounds [512 x %struct.SendTimer], ptr @g_send_timers, i64 0, i64 %i
+  %act_ptr = getelementptr inbounds %struct.SendTimer, ptr %slot, i64 0, i32 0
+  %act = load i64, ptr %act_ptr, align 8
+  %is_act = icmp ne i64 %act, 0
+  br i1 %is_act, label %chk_ref, label %next
+
+chk_ref:
+  %ref_ptr = getelementptr inbounds %struct.SendTimer, ptr %slot, i64 0, i32 4
+  %sref = load i64, ptr %ref_ptr, align 8
+  %match = icmp eq i64 %sref, %ref
+  br i1 %match, label %found, label %next
+
+found:
+  %dl_ptr = getelementptr inbounds %struct.SendTimer, ptr %slot, i64 0, i32 1
+  %dl = load i64, ptr %dl_ptr, align 8
+  store i64 0, ptr %act_ptr, align 8
+  %old_c = atomicrmw sub ptr @g_send_timer_count, i64 1 monotonic, align 8
+  call void @sched_spin_unlock(ptr @g_send_timer_lock)
+  %now = call i64 @hal_time_ns()
+  %has_rem = icmp ugt i64 %dl, %now
+  %diff = sub i64 %dl, %now
+  %rem_ns = select i1 %has_rem, i64 %diff, i64 0
+  %rem_ms = udiv i64 %rem_ns, 1000000
+  %sh = shl i64 %rem_ms, 4
+  %tagged = or i64 %sh, 15
+  ret i64 %tagged
+
+next:
+  %i_next = add nuw i64 %i, 1
+  %more = icmp ult i64 %i_next, 512
+  br i1 %more, label %loop, label %not_found
+
+not_found:
+  call void @sched_spin_unlock(ptr @g_send_timer_lock)
+  ret i64 11
+}
+
+define internal void @sched_check_send_timers() #0 {
+entry:
+  %cnt = load atomic i64, ptr @g_send_timer_count monotonic, align 8
+  %none = icmp sle i64 %cnt, 0
+  br i1 %none, label %done, label %scan
+
+scan:
+  %dests = alloca [32 x i64], align 8
+  %msgs  = alloca [32 x i64], align 8
+  %now = call i64 @hal_time_ns()
+  call void @sched_spin_lock(ptr @g_send_timer_lock)
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %scan ], [ %i_next, %next ]
+  %fired = phi i64 [ 0, %scan ], [ %fired_next, %next ]
+  %slot = getelementptr inbounds [512 x %struct.SendTimer], ptr @g_send_timers, i64 0, i64 %i
+  %act_ptr = getelementptr inbounds %struct.SendTimer, ptr %slot, i64 0, i32 0
+  %act = load i64, ptr %act_ptr, align 8
+  %is_act = icmp ne i64 %act, 0
+  br i1 %is_act, label %chk_exp, label %next
+
+chk_exp:
+  %dl_ptr = getelementptr inbounds %struct.SendTimer, ptr %slot, i64 0, i32 1
+  %dl = load i64, ptr %dl_ptr, align 8
+  %exp = icmp uge i64 %now, %dl
+  %room = icmp ult i64 %fired, 32
+  %do_fire = and i1 %exp, %room
+  br i1 %do_fire, label %collect, label %next
+
+collect:
+  %d_ptr = getelementptr inbounds %struct.SendTimer, ptr %slot, i64 0, i32 2
+  %m_ptr = getelementptr inbounds %struct.SendTimer, ptr %slot, i64 0, i32 3
+  %dv = load i64, ptr %d_ptr, align 8
+  %mv = load i64, ptr %m_ptr, align 8
+  store i64 0, ptr %act_ptr, align 8
+  %old_c = atomicrmw sub ptr @g_send_timer_count, i64 1 monotonic, align 8
+  %dd = getelementptr inbounds [32 x i64], ptr %dests, i64 0, i64 %fired
+  %md = getelementptr inbounds [32 x i64], ptr %msgs, i64 0, i64 %fired
+  store i64 %dv, ptr %dd, align 8
+  store i64 %mv, ptr %md, align 8
+  %f_inc = add i64 %fired, 1
+  br label %next
+
+next:
+  %fired_next = phi i64 [ %f_inc, %collect ], [ %fired, %loop ], [ %fired, %chk_exp ]
+  %i_next = add nuw i64 %i, 1
+  %more = icmp ult i64 %i_next, 512
+  br i1 %more, label %loop, label %unlock
+
+unlock:
+  call void @sched_spin_unlock(ptr @g_send_timer_lock)
+  %any = icmp ugt i64 %fired_next, 0
+  br i1 %any, label %deliver_loop, label %done
+
+deliver_loop:
+  %di = phi i64 [ 0, %unlock ], [ %di_next, %deliver_loop ]
+  %dp = getelementptr inbounds [32 x i64], ptr %dests, i64 0, i64 %di
+  %mp = getelementptr inbounds [32 x i64], ptr %msgs, i64 0, i64 %di
+  %dval = load i64, ptr %dp, align 8
+  %mval = load i64, ptr %mp, align 8
+  call void @sched_deliver_timer_msg(i64 %dval, i64 %mval)
+  %di_next = add nuw i64 %di, 1
+  %dmore = icmp ult i64 %di_next, %fired_next
+  br i1 %dmore, label %deliver_loop, label %done
+
+done:
+  ret void
+}
+
 define internal void @sched_check_timers() #0 {
 entry:
+  call void @sched_check_send_timers()
   %cnt = load atomic i64, ptr @g_timer_count monotonic, align 8
   %none = icmp sle i64 %cnt, 0
   br i1 %none, label %done, label %scan
@@ -675,11 +881,17 @@ do_yield:
 
 run_proc:
   %proc = phi ptr [ %p_local, %check_timers ], [ %p_stolen, %try_steal ]
+  %pst_ptr = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 1
+  ; Skip if process was killed externally while sitting in run queue
+  %pre_st = load atomic i64, ptr %pst_ptr acquire, align 8
+  %pre_exited = icmp eq i64 %pre_st, 4
+  br i1 %pre_exited, label %loop_head, label %exec_proc
+
+exec_proc:
   store atomic i64 1, ptr %state_ptr release, align 8  ; 1 = RUNNING
   store ptr %proc, ptr %cur_ptr, align 8
 
   ; Set process RUNNING with fresh 4000-reduction slice
-  %pst_ptr = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 1
   store atomic i64 2, ptr %pst_ptr release, align 8    ; 2 = RUNNING
   %psched_ptr = getelementptr inbounds %struct.Process, ptr %proc, i64 0, i32 25
   store ptr %sched, ptr %psched_ptr, align 8
@@ -700,6 +912,12 @@ run_proc:
 
   store ptr null, ptr %cur_ptr, align 8
 
+  ; If process was killed externally while running, do not re-enqueue or wait
+  %post_st = load atomic i64, ptr %pst_ptr acquire, align 8
+  %post_exited = icmp eq i64 %post_st, 4
+  br i1 %post_exited, label %loop_head, label %dispatch_rc
+
+dispatch_rc:
   ; Handle slice return code: 0=YIELD, 1=WAIT, 2=EXIT, 3=TRAP
   switch i64 %rc, label %handle_yield [
     i64 0, label %handle_yield
@@ -887,9 +1105,12 @@ entry:
   store i64 0, ptr @g_root_result, align 8
   store atomic i64 0, ptr @g_timer_count release, align 8
   call void @rt_memzero(ptr @g_timer_procs, i64 8192)
+  store atomic i64 0, ptr @g_send_timer_count release, align 8
+  call void @rt_memzero(ptr @g_send_timers, i64 20480)
 
-  ; 1. Initialize core atom table, process table, NUMA topology, SMP schedulers, JIT
+  ; 1. Initialize core atom table, ETS, process table, NUMA topology, SMP schedulers, JIT
   call void @atom_init()
+  call void @ets_init()
   call void @proc_init()
   %nnodes = call i64 @numa_init()
   %ncpus = call i64 @hal_cpu_count()
@@ -909,13 +1130,18 @@ load_from_hal:
   store i64 0, ptr %out_len, align 8
   %hrc = call i64 @hal_load_beam_bundle(ptr %out_buf, ptr %out_len)
   %hfail = icmp ne i64 %hrc, 0
-  br i1 %hfail, label %err_no_bundle, label %loaded_hal
+  br i1 %hfail, label %check_lazy_entry, label %loaded_hal
 
 loaded_hal:
   %hbuf = load ptr, ptr %out_buf, align 8
   %hlen = load i64, ptr %out_len, align 8
   %hbad = icmp eq ptr %hbuf, null
-  br i1 %hbad, label %err_no_bundle, label %have_data
+  br i1 %hbad, label %check_lazy_entry, label %have_data
+
+check_lazy_entry:
+  ; Allow pure lazy -pa boot when entry_mod is already specified
+  %has_lazy_mod = icmp ne i64 %entry_mod, 0
+  br i1 %has_lazy_mod, label %resolve_fun, label %err_no_bundle
 
 have_data:
   %data = phi ptr [ %beam_data, %entry ], [ %hbuf, %loaded_hal ]
@@ -1013,7 +1239,7 @@ get_fmod_name:
   br label %resolve_fun
 
 resolve_fun:
-  %emod = phi i64 [ %entry_mod, %after_load ], [ %fm_name, %get_fmod_name ]
+  %emod = phi i64 [ %entry_mod, %after_load ], [ %fm_name, %get_fmod_name ], [ %entry_mod, %check_lazy_entry ]
   %has_efun = icmp ne i64 %entry_fun, 0
   br i1 %has_efun, label %spawn_root, label %fallback_fun
 

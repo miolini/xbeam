@@ -58,6 +58,7 @@ Continuation pointers (`CP`) pushed onto the BEAM stack have primary tag `0x0` (
 |---|---|---|
 | `TAG_IMMED2_ATOM` | `0x0B` | `(atom_index << 6) \| 0x0B`, decode `lshr i64 %t, 6` |
 | `TAG_IMMED2_CATCH` | `0x1B` | `(catch_id << 6) \| 0x1B` |
+| `TAG_IMMED2_REF` | `0x2B` | Immediate 58-bit local reference: `(ref_id << 6) \| 0x2B` (returned by `@proc_make_ref`) |
 | `TAG_IMMED2_NIL` | `0x3B` | Empty list `[]` (`NIL = 59`) |
 
 ### 2.4 Header Words (bits `[5:0]`, mask `0x3F`; arity in bits `[63:6]` = `header >> 6`)
@@ -290,6 +291,7 @@ declare void @hal_yield()
 ; Lifecycle & BEAM payload loading
 declare void @hal_halt(i64 %exit_code)
 declare i64  @hal_load_beam_bundle(ptr %out_buf_ptr, ptr %out_len_ptr)   ; 0=ok
+declare ptr  @hal_find_and_load_beam(ptr %mod_name, i64 %mod_len, ptr %out_len) ; lazy -pa loader; buf or null
 
 ; TCP networking (POSIX sockets on host; stub returning -1 / no-op on bare-metal unikernels)
 declare i32  @hal_tcp_listen(i32 %port)                   ; bind 0.0.0.0:%port + SO_REUSEADDR + listen; fd or -1
@@ -324,6 +326,11 @@ declare i64  @beam_interp_fallback(ptr %proc)             ; JIT fallback to inte
 declare i64  @bif_dispatch(ptr %proc, i64 %mod_atom, i64 %fun_atom, i64 %arity)
 declare i64  @term_compare(i64 %a, i64 %b)                ; -1, 0, +1
 declare void @term_print(i64 %term)
+
+; ETS & persistent_term (ir/core/ets.ll)
+declare void @ets_init()
+declare i64  @ets_dispatch(ptr %proc, i64 %fun_atom, i64 %arity)   ; returns result Eterm or THE_NON_VALUE
+declare i64  @pterm_dispatch(ptr %proc, i64 %fun_atom, i64 %arity) ; persistent_term:* dispatch
 ```
 
 ### 4.3 SMP/NUMA Runtime (`ir/runtime/`)
@@ -343,6 +350,24 @@ declare i64  @proc_spawn(ptr %parent, i64 %mod_atom, i64 %fun_atom, i64 %arity, 
 declare i64  @proc_send(i64 %dest_pid, i64 %msg_term)     ; returns msg_term
 declare ptr  @proc_lookup(i64 %pid)                       ; returns %struct.Process* or null
 declare void @proc_exit(ptr %proc, i64 %reason)
+
+; OTP process primitives (refs, process dictionary, monitors, links, trap_exit, timers)
+declare i64  @proc_make_ref()                             ; returns immediate ref (id << 6) | 0x2B
+declare i64  @proc_dict_get(ptr %proc, i64 %key)          ; returns val or ATOM_UNDEFINED
+declare i64  @proc_dict_put(ptr %proc, i64 %key, i64 %val); returns old val or ATOM_UNDEFINED
+declare i64  @proc_dict_erase(ptr %proc, i64 %key)        ; returns old val or ATOM_UNDEFINED
+declare i64  @proc_dict_get_all(ptr %proc)                ; returns list of {K, V} tuples
+declare i64  @proc_monitor(ptr %caller, i64 %target_pid, i64 %ref) ; returns %ref
+declare i64  @proc_demonitor(ptr %caller, i64 %ref, i64 %flush)    ; returns ATOM_TRUE
+declare i64  @proc_link(ptr %caller, i64 %target_pid)     ; returns ATOM_TRUE
+declare i64  @proc_unlink(ptr %caller, i64 %target_pid)   ; returns ATOM_TRUE
+declare i64  @proc_set_trap_exit(ptr %proc, i64 %val)     ; val=0|1; returns old ATOM_TRUE|ATOM_FALSE
+declare i64  @proc_send_exit(ptr %caller, i64 %target_pid, i64 %reason) ; erlang:exit/2
+declare i64  @proc_is_alive(i64 %pid)                     ; returns 1 if live, 0 otherwise
+declare i64  @proc_send_after(i64 %ms, i64 %dest, i64 %msg, i64 %ref) ; returns %ref
+declare i64  @proc_cancel_timer(i64 %ref)                 ; returns remaining ms small int or ATOM_FALSE
+declare i64  @proc_list_all(ptr %proc)                    ; returns list of live PIDs
+declare i64  @proc_registered_all(ptr %proc)              ; returns list of registered atoms
 ```
 
 ### 4.4 JIT Compiler (`ir/jit/`)

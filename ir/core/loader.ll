@@ -54,23 +54,36 @@
 
 declare ptr  @hal_alloc_pages(i64, i64)
 declare void @hal_free_pages(ptr, i64)
+declare ptr  @hal_find_and_load_beam(ptr, i64, ptr)
 declare i64  @atom_intern(ptr, i64)
+declare ptr  @atom_name(i64, ptr)
 declare void @xbeam_memcpy(ptr, ptr, i64)
 declare void @xbeam_memset(ptr, i8, i64)
+declare i64  @xbeam_memcmp(ptr, ptr, i64)
 declare i64  @jit_is_enabled()
 declare i64  @jit_compile_module(ptr)
 
 ; Global module registry & permanent loader arena
 @g_modules_head = internal global ptr null, align 8
+@g_mod_load_lk  = internal global i64 0, align 8
 @g_loader_cur   = internal global ptr null, align 8
 @g_loader_end   = internal global ptr null, align 8
+
+@.nl_io      = private unnamed_addr constant [2 x i8]  c"io"
+@.nl_ets     = private unnamed_addr constant [3 x i8]  c"ets"
+@.nl_pterm   = private unnamed_addr constant [15 x i8] c"persistent_term"
+@.nl_gentcp  = private unnamed_addr constant [7 x i8]  c"gen_tcp"
+@.nl_binary  = private unnamed_addr constant [6 x i8]  c"binary"
+@.nl_code    = private unnamed_addr constant [4 x i8]  c"code"
+@.nl_ertsi   = private unnamed_addr constant [13 x i8] c"erts_internal"
+@.nl_logger  = private unnamed_addr constant [6 x i8]  c"logger"
 @g_strt_mods    = internal global [256 x ptr] zeroinitializer, align 8
 @g_strt_ptrs    = internal global [256 x ptr] zeroinitializer, align 8
 @g_strt_cnt     = internal global i64 0, align 8
 
 define ptr @beam_module_strt(ptr %mod) {
 entry:
-  %cnt = load i64, ptr @g_strt_cnt, align 8
+  %cnt = load atomic i64, ptr @g_strt_cnt acquire, align 8
   br label %loop
 loop:
   %i = phi i64 [ 0, %entry ], [ %i1, %cont ]
@@ -1894,23 +1907,22 @@ store_strt:
   store ptr %mod, ptr %smp, align 8
   store ptr %strt_copy, ptr %spp, align 8
   %scnt1 = add i64 %scnt, 1
-  store i64 %scnt1, ptr @g_strt_cnt, align 8
+  store atomic i64 %scnt1, ptr @g_strt_cnt release, align 8
   br label %do_reg_mod
 
 do_reg_mod:
-  %old_head = load ptr, ptr @g_modules_head, align 8
-  %mod_f14 = getelementptr %struct.Module, ptr %mod, i32 0, i32 14
-  store ptr %old_head, ptr %mod_f14, align 8
-  store ptr %mod, ptr @g_modules_head, align 8
-
-  ; Trigger JIT compilation if enabled
+  ; Trigger JIT compilation if enabled BEFORE publishing module to @g_modules_head
   %jit_on = call i64 @jit_is_enabled()
   %do_jit = icmp ne i64 %jit_on, 0
-  br i1 %do_jit, label %run_jit, label %ret_mod
+  br i1 %do_jit, label %run_jit, label %pub_mod
 run_jit:
   %jrc = call i64 @jit_compile_module(ptr %mod)
-  br label %ret_mod
-ret_mod:
+  br label %pub_mod
+pub_mod:
+  %old_head = load atomic ptr, ptr @g_modules_head acquire, align 8
+  %mod_f14 = getelementptr %struct.Module, ptr %mod, i32 0, i32 14
+  store ptr %old_head, ptr %mod_f14, align 8
+  store atomic ptr %mod, ptr @g_modules_head release, align 8
   ret ptr %mod
 
 fail:
@@ -1921,9 +1933,22 @@ fail:
 ; Module & Export Lookup + Bundle Loader
 ; =============================================================================
 
-define ptr @beam_find_module(i64 %mod_atom) {
+define internal i1 @ldr_streq(ptr %p, i64 %len, ptr %cp, i64 %clen) {
 entry:
-  %head = load ptr, ptr @g_modules_head, align 8
+  %le = icmp eq i64 %len, %clen
+  br i1 %le, label %cmp, label %no
+cmp:
+  %r = call i64 @xbeam_memcmp(ptr %p, ptr %cp, i64 %len)
+  %eq = icmp eq i64 %r, 0
+  ret i1 %eq
+no:
+  ret i1 false
+}
+
+; Lookup already-loaded module only (no lazy load)
+define ptr @beam_find_loaded_module(i64 %mod_atom) {
+entry:
+  %head = load atomic ptr, ptr @g_modules_head acquire, align 8
   br label %loop
 loop:
   %cur = phi ptr [ %head, %entry ], [ %next, %cont ]
@@ -1941,6 +1966,80 @@ cont:
 found:
   ret ptr %cur
 not_found:
+  ret ptr null
+}
+
+; Lookup module, lazily loading via @hal_find_and_load_beam if not yet loaded
+define ptr @beam_find_module(i64 %mod_atom) {
+entry:
+  %fast = call ptr @beam_find_loaded_module(i64 %mod_atom)
+  %hit = icmp ne ptr %fast, null
+  br i1 %hit, label %ret_fast, label %check_native
+ret_fast:
+  ret ptr %fast
+
+check_native:
+  ; Never lazy-load built-in native BIF modules
+  %is_erl = icmp eq i64 %mod_atom, 1291
+  br i1 %is_erl, label %ret_null, label %chk_names
+chk_names:
+  %nlen_s = alloca i64, align 8
+  %nptr = call ptr @atom_name(i64 %mod_atom, ptr %nlen_s)
+  %has_n = icmp ne ptr %nptr, null
+  br i1 %has_n, label %chk_n2, label %ret_null
+chk_n2:
+  %nlen = load i64, ptr %nlen_s, align 8
+  %b0 = call i1 @ldr_streq(ptr %nptr, i64 %nlen, ptr @.nl_io, i64 2)
+  %b1 = call i1 @ldr_streq(ptr %nptr, i64 %nlen, ptr @.nl_ets, i64 3)
+  %b2 = call i1 @ldr_streq(ptr %nptr, i64 %nlen, ptr @.nl_pterm, i64 15)
+  %b3 = call i1 @ldr_streq(ptr %nptr, i64 %nlen, ptr @.nl_gentcp, i64 7)
+  %b4 = call i1 @ldr_streq(ptr %nptr, i64 %nlen, ptr @.nl_binary, i64 6)
+  %b5 = call i1 @ldr_streq(ptr %nptr, i64 %nlen, ptr @.nl_code, i64 4)
+  %b6 = call i1 @ldr_streq(ptr %nptr, i64 %nlen, ptr @.nl_ertsi, i64 13)
+  %b7 = call i1 @ldr_streq(ptr %nptr, i64 %nlen, ptr @.nl_logger, i64 6)
+  %o01 = or i1 %b0, %b1
+  %o23 = or i1 %b2, %b3
+  %o45 = or i1 %b4, %b5
+  %o67 = or i1 %b6, %b7
+  %o0123 = or i1 %o01, %o23
+  %o4567 = or i1 %o45, %o67
+  %is_native = or i1 %o0123, %o4567
+  br i1 %is_native, label %ret_null, label %lock_load
+
+lock_load:
+  br label %spin
+spin:
+  %lk = cmpxchg ptr @g_mod_load_lk, i64 0, i64 1 acquire monotonic
+  %ok = extractvalue { i64, i1 } %lk, 1
+  br i1 %ok, label %recheck, label %spin
+
+recheck:
+  %again = call ptr @beam_find_loaded_module(i64 %mod_atom)
+  %hit2 = icmp ne ptr %again, null
+  br i1 %hit2, label %unlock_ret, label %do_lazy
+
+do_lazy:
+  %out_len = alloca i64, align 8
+  store i64 0, ptr %out_len, align 8
+  %buf = call ptr @hal_find_and_load_beam(ptr %nptr, i64 %nlen, ptr %out_len)
+  %got_buf = icmp ne ptr %buf, null
+  br i1 %got_buf, label %load_it, label %unlock_null
+
+load_it:
+  %blen = load i64, ptr %out_len, align 8
+  %loaded = call ptr @beam_load_module(ptr %buf, i64 %blen)
+  store atomic i64 0, ptr @g_mod_load_lk release, align 8
+  ret ptr %loaded
+
+unlock_ret:
+  store atomic i64 0, ptr @g_mod_load_lk release, align 8
+  ret ptr %again
+
+unlock_null:
+  store atomic i64 0, ptr @g_mod_load_lk release, align 8
+  ret ptr null
+
+ret_null:
   ret ptr null
 }
 
@@ -1982,7 +2081,7 @@ not_found:
 define ptr @beam_module_for_ip(ptr %ip) {
 entry:
   %ip_i = ptrtoint ptr %ip to i64
-  %head = load ptr, ptr @g_modules_head, align 8
+  %head = load atomic ptr, ptr @g_modules_head acquire, align 8
   br label %loop
 loop:
   %cur = phi ptr [ %head, %entry ], [ %next, %cont ]

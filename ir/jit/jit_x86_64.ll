@@ -58,7 +58,7 @@ declare i64  @jit_classify_bif2(ptr, i64)
 declare i64  @jit_helper_call_bif(ptr, ptr, i64, i64)
 declare i64  @jit_helper_bif1_args(ptr, ptr, i64, i64)
 declare i64  @jit_helper_bif2_args(ptr, ptr, i64, i64, i64)
-declare i64  @jit_helper_call_ext(ptr, ptr, i64, i64)
+declare i64  @jit_helper_call_ext(ptr, ptr, i64, i64, ptr)
 declare i64  @jit_helper_gc_check(ptr, i64, i64)
 declare i64  @jit_helper_alloc_cons(ptr, i64, i64)
 declare ptr  @jit_helper_alloc_tuple_raw(ptr, i64)
@@ -438,7 +438,7 @@ entry:
 ; =============================================================================
 
 ; Emits trampoline (at offset 0) + epilogues, storing their offsets into out ptrs
-define internal void @x64_emit_trampoline_and_epilogues(ptr %jb, ptr %out_yield, ptr %out_wait, ptr %out_exit, ptr %out_common) {
+define internal void @x64_emit_trampoline_and_epilogues(ptr %jb, ptr %out_yield, ptr %out_wait, ptr %out_exit, ptr %out_ret_interp, ptr %out_common) {
 entry:
   ; Offset 0: trampoline (rdi = proc, rsi = target_body)
   call void @x64_emit_push(ptr %jb, i32 5)   ; rbp
@@ -472,12 +472,19 @@ entry:
   %eo = call i64 @jit_buf_cursor(ptr %jb)
   store i64 %eo, ptr %out_exit, align 8
   call void @x64_emit_mov_imm64(ptr %jb, i32 0, i64 2)
+  %e_jmp = call i64 @x64_emit_jmp_placeholder(ptr %jb)
+
+  ; epilogue_ret_interp (returns 3, leaving bytecode CP in proc->cp)
+  %rio = call i64 @jit_buf_cursor(ptr %jb)
+  store i64 %rio, ptr %out_ret_interp, align 8
+  call void @x64_emit_mov_imm64(ptr %jb, i32 0, i64 3)
 
   ; epilogue_common (returns rax)
   %co = call i64 @jit_buf_cursor(ptr %jb)
   store i64 %co, ptr %out_common, align 8
   call void @x64_patch_rel32_here(ptr %jb, i64 %y_jmp)
   call void @x64_patch_rel32_here(ptr %jb, i64 %w_jmp)
+  call void @x64_patch_rel32_here(ptr %jb, i64 %e_jmp)
   call void @x64_emit_store(ptr %jb, i32 3, i32 40, i32 12) ; sync htop
   call void @x64_emit_store(ptr %jb, i32 3, i32 48, i32 13) ; sync stop
   call void @x64_emit_store(ptr %jb, i32 3, i32 16, i32 14) ; sync fcalls
@@ -626,14 +633,30 @@ entry:
   ret void
 }
 
-define internal void @x64_emit_beam_return(ptr %jb, i64 %exit_off) {
+define internal void @x64_emit_beam_return(ptr %jb, i64 %exit_off, i64 %ret_interp_off) {
 entry:
+  %base_f = getelementptr %struct.JitBuffer, ptr %jb, i64 0, i32 0
+  %base = load ptr, ptr %base_f, align 8
+  %base_i = ptrtoint ptr %base to i64
+  %cap_f = getelementptr %struct.JitBuffer, ptr %jb, i64 0, i32 1
+  %cap = load i64, ptr %cap_f, align 8
+
   call void @x64_emit_load(ptr %jb, i32 0, i32 3, i32 96)
-  call void @x64_emit_mov_imm64(ptr %jb, i32 1, i64 0)
-  call void @x64_emit_store(ptr %jb, i32 3, i32 96, i32 1)
   call void @x64_emit_test_reg(ptr %jb, i32 0, i32 0)
   %jz_exit = call i64 @x64_emit_jcc_placeholder(ptr %jb, i32 4) ; jz epilogue_exit
   call void @x64_patch_rel32(ptr %jb, i64 %jz_exit, i64 %exit_off)
+  ; Check if rax is inside [jb->base, jb->base + jb->capacity)
+  call void @x64_emit_mov_reg(ptr %jb, i32 2, i32 0)
+  call void @x64_emit_mov_imm64(ptr %jb, i32 1, i64 %base_i)
+  call void @x64_emit_sub_reg(ptr %jb, i32 2, i32 1)
+  call void @x64_emit_mov_imm64(ptr %jb, i32 1, i64 %cap)
+  call void @x64_emit_cmp_reg(ptr %jb, i32 2, i32 1)
+  ; jae (cc=3) -> outside JIT buffer => bytecode CP, return 3 leaving proc->cp intact
+  %jae_ri = call i64 @x64_emit_jcc_placeholder(ptr %jb, i32 3)
+  call void @x64_patch_rel32(ptr %jb, i64 %jae_ri, i64 %ret_interp_off)
+  ; Native JIT return
+  call void @x64_emit_mov_imm64(ptr %jb, i32 1, i64 0)
+  call void @x64_emit_store(ptr %jb, i32 3, i32 96, i32 1)
   call void @x64_emit_jmp_reg(ptr %jb, i32 0)
   ret void
 }
@@ -699,10 +722,12 @@ start_emit:
   %yield_off_p = alloca i64, align 8
   %wait_off_p = alloca i64, align 8
   %exit_off_p = alloca i64, align 8
+  %ret_interp_off_p = alloca i64, align 8
   %common_off_p = alloca i64, align 8
-  call void @x64_emit_trampoline_and_epilogues(ptr %jb, ptr %yield_off_p, ptr %wait_off_p, ptr %exit_off_p, ptr %common_off_p)
+  call void @x64_emit_trampoline_and_epilogues(ptr %jb, ptr %yield_off_p, ptr %wait_off_p, ptr %exit_off_p, ptr %ret_interp_off_p, ptr %common_off_p)
   %yield_off = load i64, ptr %yield_off_p, align 8
   %exit_off = load i64, ptr %exit_off_p, align 8
+  %ret_interp_off = load i64, ptr %ret_interp_off_p, align 8
   %common_off = load i64, ptr %common_off_p, align 8
 
   %pos = alloca i64, align 8
@@ -848,6 +873,9 @@ op_call_only:
 op_call_ext:
   %r_ce0 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op0)
   %r_ce1 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op1)
+  %ce_after_pos = load i64, ptr %pos, align 8
+  %ce_ret_bc = getelementptr i8, ptr %code, i64 %ce_after_pos
+  %ce_ret_bc_i = ptrtoint ptr %ce_ret_bc to i64
   %ce_ar_p = getelementptr %struct.BeamOp, ptr %op0, i64 0, i32 1
   %ce_arity = load i64, ptr %ce_ar_p, align 8
   %ce_imp_p = getelementptr %struct.BeamOp, ptr %op1, i64 0, i32 1
@@ -859,6 +887,7 @@ op_call_ext:
   call void @x64_emit_mov_imm64(ptr %jb, i32 6, i64 %ce_mod_i)
   call void @x64_emit_mov_imm64(ptr %jb, i32 2, i64 %ce_imp)
   call void @x64_emit_mov_imm64(ptr %jb, i32 1, i64 %ce_arity)
+  call void @x64_emit_mov_imm64(ptr %jb, i32 8, i64 %ce_ret_bc_i)
   %ce_fn_i = ptrtoint ptr @jit_helper_call_ext to i64
   call void @x64_emit_mov_imm64(ptr %jb, i32 11, i64 %ce_fn_i)
   call void @x64_emit_call_reg(ptr %jb, i32 11)
@@ -889,6 +918,7 @@ op_call_ext_last:
   call void @x64_emit_mov_imm64(ptr %jb, i32 6, i64 %cel_mod_i)
   call void @x64_emit_mov_imm64(ptr %jb, i32 2, i64 %cel_imp)
   call void @x64_emit_mov_imm64(ptr %jb, i32 1, i64 %cel_arity)
+  call void @x64_emit_mov_imm64(ptr %jb, i32 8, i64 0)
   %cel_fn_i = ptrtoint ptr @jit_helper_call_ext to i64
   call void @x64_emit_mov_imm64(ptr %jb, i32 11, i64 %cel_fn_i)
   call void @x64_emit_call_reg(ptr %jb, i32 11)
@@ -898,7 +928,7 @@ op_call_ext_last:
   call void @x64_emit_sub_imm32(ptr %jb, i32 0, i32 1)
   call void @x64_emit_jmp_fixed(ptr %jb, i64 %common_off)
   call void @x64_patch_rel32_here(ptr %jb, i64 %cel_ok)
-  call void @x64_emit_beam_return(ptr %jb, i64 %exit_off)
+  call void @x64_emit_beam_return(ptr %jb, i64 %exit_off, i64 %ret_interp_off)
   br label %decode_loop
 
 ; --- 78: call_ext_only Arity Import ---
@@ -916,6 +946,7 @@ op_call_ext_only:
   call void @x64_emit_mov_imm64(ptr %jb, i32 6, i64 %ceo_mod_i)
   call void @x64_emit_mov_imm64(ptr %jb, i32 2, i64 %ceo_imp)
   call void @x64_emit_mov_imm64(ptr %jb, i32 1, i64 %ceo_arity)
+  call void @x64_emit_mov_imm64(ptr %jb, i32 8, i64 0)
   %ceo_fn_i = ptrtoint ptr @jit_helper_call_ext to i64
   call void @x64_emit_mov_imm64(ptr %jb, i32 11, i64 %ceo_fn_i)
   call void @x64_emit_call_reg(ptr %jb, i32 11)
@@ -925,7 +956,7 @@ op_call_ext_only:
   call void @x64_emit_sub_imm32(ptr %jb, i32 0, i32 1)
   call void @x64_emit_jmp_fixed(ptr %jb, i64 %common_off)
   call void @x64_patch_rel32_here(ptr %jb, i64 %ceo_ok)
-  call void @x64_emit_beam_return(ptr %jb, i64 %exit_off)
+  call void @x64_emit_beam_return(ptr %jb, i64 %exit_off, i64 %ret_interp_off)
   br label %decode_loop
 
 ; --- 9: bif0 Import Dst ---
@@ -1142,7 +1173,7 @@ iy_body:
 
 ; --- 19: return ---
 op_return:
-  call void @x64_emit_beam_return(ptr %jb, i64 %exit_off)
+  call void @x64_emit_beam_return(ptr %jb, i64 %exit_off, i64 %ret_interp_off)
   br label %decode_loop
 
 ; --- 20: send ---

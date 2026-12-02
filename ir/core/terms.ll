@@ -732,7 +732,10 @@ r_port:
 rank_im2:
   %im2 = and i64 %t, 63
   %is_nil = icmp eq i64 %im2, 59
-  br i1 %is_nil, label %r_nil, label %r_atom
+  br i1 %is_nil, label %r_nil, label %chk_im2_ref
+chk_im2_ref:
+  %is_iref = icmp eq i64 %im2, 43 ; TAG_IMMED2_REF = 0x2B
+  br i1 %is_iref, label %r_ref, label %r_atom
 r_nil:
   ret i64 8
 r_atom:
@@ -1306,7 +1309,10 @@ p_port:
 p_im2:
   %im2 = and i64 %term, 63
   %is_nil = icmp eq i64 %im2, 59
-  br i1 %is_nil, label %p_nil, label %p_atom
+  br i1 %is_nil, label %p_nil, label %p_chk_iref
+p_chk_iref:
+  %is_iref = icmp eq i64 %im2, 43
+  br i1 %is_iref, label %p_ref, label %p_atom
 p_nil:
   %wn = call i64 @hal_write(ptr @.str_nil, i64 2)
   ret void
