@@ -3,6 +3,7 @@
 LLVM_BIN   := /opt/homebrew/opt/llvm/bin
 LLVM_AS    := $(LLVM_BIN)/llvm-as
 LLVM_LINK  := $(LLVM_BIN)/llvm-link
+LLVM_NM    := $(LLVM_BIN)/llvm-nm
 OPT        := $(LLVM_BIN)/opt
 LLC        := $(LLVM_BIN)/llc
 CLANG      := $(LLVM_BIN)/clang
@@ -28,16 +29,22 @@ JIT_IR     := $(sort $(wildcard ir/jit/*.ll))
 COMMON_IR  := $(CORE_IR) $(RUNTIME_IR) $(JIT_IR)
 
 # Platform-specific LLVM IR sources
-HOST_IR      := $(sort $(wildcard ir/platform/host_darwin_arm64/*.ll))
-UNI_ARM64_IR := $(sort $(wildcard ir/platform/unikernel_arm64/*.ll))
-UNI_X86_IR   := $(sort $(wildcard ir/platform/unikernel_x86_64/*.ll))
+HOST_IR          := $(sort $(wildcard ir/platform/host_darwin_arm64/*.ll))
+LINUX_X86_IR     := $(sort $(wildcard ir/platform/host_linux_x86_64/*.ll))
+LINUX_ARM64_IR   := $(sort $(wildcard ir/platform/host_linux_arm64/*.ll))
+WINDOWS_X86_IR   := $(sort $(wildcard ir/platform/host_windows_x86_64/*.ll))
+UNI_ARM64_IR     := $(sort $(wildcard ir/platform/unikernel_arm64/*.ll))
+UNI_X86_IR       := $(sort $(wildcard ir/platform/unikernel_x86_64/*.ll))
 
 UNI_ARM64_LD := ir/platform/unikernel_arm64/linker.ld
 UNI_X86_LD   := ir/platform/unikernel_x86_64/linker.ld
 
-HOST_BIN      := $(BUILD_DIR)/host/xbeam
-UNI_ARM64_ELF := $(BUILD_DIR)/unikernel-arm64/xbeam-arm64.elf
-UNI_X86_ELF   := $(BUILD_DIR)/unikernel-x86_64/xbeam-x86_64.elf
+HOST_BIN        := $(BUILD_DIR)/host/xbeam
+LINUX_X86_OBJ   := $(BUILD_DIR)/linux-x86_64/xbeam.o
+LINUX_ARM64_OBJ := $(BUILD_DIR)/linux-arm64/xbeam.o
+WINDOWS_X86_OBJ := $(BUILD_DIR)/windows-x86_64/xbeam.obj
+UNI_ARM64_ELF   := $(BUILD_DIR)/unikernel-arm64/xbeam-arm64.elf
+UNI_X86_ELF     := $(BUILD_DIR)/unikernel-x86_64/xbeam-x86_64.elf
 
 # Optional .beam files to embed into unikernels (override: make unikernel-arm64 BUNDLE_BEAMS="a.beam b.beam")
 BUNDLE_BEAMS  ?=
@@ -54,7 +61,7 @@ QEMU_X86_FLAGS := -M q35 -smp 4,sockets=2,cores=2 -m 512M \
 	-numa node,nodeid=0,cpus=0-1,memdev=m0 -numa node,nodeid=1,cpus=2-3,memdev=m1 \
 	-nic none -nographic -monitor none
 
-.PHONY: all host unikernel-arm64 unikernel-x86_64 phoenix-hello openriak rabbitmq ra-raft emqx-mqtt cowboy-ws couchdb broadway-oban selfhost-compiler membrane dist-erlang repl otp-dist-wire tls13-https bench-1m test-host test-arm64 test-x86_64 test-phoenix test-openriak test-rabbitmq test-ra-raft test-emqx-mqtt test-cowboy-ws test-couchdb test-broadway-oban test-selfhost-compiler test-membrane test-roadmap test-dist test-repl test-unikernel-net test-otp-dist-wire test-prod-gaps test-unikernel-blk test-tls13 test-final-tier test-otp test-otp-suites verify-pure-ir clean
+.PHONY: all host linux-x86_64 linux-arm64 windows-x86_64 unikernel-arm64 unikernel-x86_64 phoenix-hello openriak rabbitmq ra-raft emqx-mqtt cowboy-ws couchdb broadway-oban selfhost-compiler membrane dist-erlang repl otp-dist-wire tls13-https bench-1m test-host test-cross-platform test-arm64 test-x86_64 test-phoenix test-openriak test-rabbitmq test-ra-raft test-emqx-mqtt test-cowboy-ws test-couchdb test-broadway-oban test-selfhost-compiler test-membrane test-roadmap test-dist test-repl test-unikernel-net test-otp-dist-wire test-prod-gaps test-unikernel-blk test-tls13 test-final-tier test-otp test-otp-suites verify-pure-ir clean
 
 all: verify-pure-ir host unikernel-arm64 unikernel-x86_64
 
@@ -84,6 +91,65 @@ $(HOST_BIN): $(COMMON_IR) $(HOST_IR)
 	$(LLC) -mtriple=arm64-apple-darwin -filetype=obj $(BUILD_DIR)/host/xbeam.opt.bc -o $(BUILD_DIR)/host/xbeam.o
 	$(CLANG) --target=arm64-apple-darwin $(BUILD_DIR)/host/xbeam.o -o $(HOST_BIN) -lpthread
 	@echo "==> Built host binary: $(HOST_BIN)"
+
+# ---------------------------------------------------------------------------
+# Target 1b: Linux x86_64 Host Object (ELF64, link with cc -lpthread -ldl -lm on Linux)
+# ---------------------------------------------------------------------------
+linux-x86_64: verify-pure-ir $(LINUX_X86_OBJ)
+
+$(LINUX_X86_OBJ): $(COMMON_IR) $(LINUX_X86_IR)
+	@mkdir -p $(BUILD_DIR)/linux-x86_64
+	@if [ -z "$(LINUX_X86_IR)" ]; then echo "No IR sources yet for linux-x86_64."; exit 1; fi
+	$(LLVM_LINK) $(COMMON_IR) $(LINUX_X86_IR) -o $(BUILD_DIR)/linux-x86_64/xbeam.bc
+	$(OPT) -passes='verify,default<O2>' $(BUILD_DIR)/linux-x86_64/xbeam.bc -o $(BUILD_DIR)/linux-x86_64/xbeam.opt.bc
+	$(LLC) -mtriple=x86_64-unknown-linux-gnu -relocation-model=pic -filetype=obj \
+		$(BUILD_DIR)/linux-x86_64/xbeam.opt.bc -o $(LINUX_X86_OBJ)
+	@echo "==> Built Linux x86_64 object: $(LINUX_X86_OBJ)"
+
+# ---------------------------------------------------------------------------
+# Target 1c: Linux ARM64 Host Object (ELF64, link with cc -lpthread -ldl -lm on Linux)
+# ---------------------------------------------------------------------------
+linux-arm64: verify-pure-ir $(LINUX_ARM64_OBJ)
+
+$(LINUX_ARM64_OBJ): $(COMMON_IR) $(LINUX_ARM64_IR)
+	@mkdir -p $(BUILD_DIR)/linux-arm64
+	@if [ -z "$(LINUX_ARM64_IR)" ]; then echo "No IR sources yet for linux-arm64."; exit 1; fi
+	$(LLVM_LINK) $(COMMON_IR) $(LINUX_ARM64_IR) -o $(BUILD_DIR)/linux-arm64/xbeam.bc
+	$(OPT) -passes='verify,default<O2>' $(BUILD_DIR)/linux-arm64/xbeam.bc -o $(BUILD_DIR)/linux-arm64/xbeam.opt.bc
+	$(LLC) -mtriple=aarch64-unknown-linux-gnu -relocation-model=pic -filetype=obj \
+		$(BUILD_DIR)/linux-arm64/xbeam.opt.bc -o $(LINUX_ARM64_OBJ)
+	@echo "==> Built Linux ARM64 object: $(LINUX_ARM64_OBJ)"
+
+# ---------------------------------------------------------------------------
+# Target 1d: Windows x86_64 Host Object (PE/COFF, link with lld-link kernel32.lib ws2_32.lib bcrypt.lib ucrt.lib)
+# ---------------------------------------------------------------------------
+windows-x86_64: verify-pure-ir $(WINDOWS_X86_OBJ)
+
+$(WINDOWS_X86_OBJ): $(COMMON_IR) $(WINDOWS_X86_IR)
+	@mkdir -p $(BUILD_DIR)/windows-x86_64
+	@if [ -z "$(WINDOWS_X86_IR)" ]; then echo "No IR sources yet for windows-x86_64."; exit 1; fi
+	$(LLVM_LINK) $(COMMON_IR) $(WINDOWS_X86_IR) -o $(BUILD_DIR)/windows-x86_64/xbeam.bc
+	$(OPT) -passes='verify,default<O2>' $(BUILD_DIR)/windows-x86_64/xbeam.bc -o $(BUILD_DIR)/windows-x86_64/xbeam.opt.bc
+	$(LLC) -mtriple=x86_64-pc-windows-msvc -filetype=obj \
+		$(BUILD_DIR)/windows-x86_64/xbeam.opt.bc -o $(WINDOWS_X86_OBJ)
+	@echo "==> Built Windows x86_64 object: $(WINDOWS_X86_OBJ)"
+
+# ---------------------------------------------------------------------------
+# Cross-Platform Build & Symbol Verification (All 6 Targets)
+# ---------------------------------------------------------------------------
+test-cross-platform: verify-pure-ir host linux-x86_64 linux-arm64 windows-x86_64 unikernel-arm64 unikernel-x86_64
+	@echo "==> Verifying zero unresolved internal xbeam symbols across all 6 targets..."
+	@for obj in $(BUILD_DIR)/host/xbeam.o $(LINUX_X86_OBJ) $(LINUX_ARM64_OBJ) $(WINDOWS_X86_OBJ) \
+	            $(BUILD_DIR)/unikernel-arm64/xbeam.o $(BUILD_DIR)/unikernel-x86_64/xbeam.o; do \
+		BAD=$$($(LLVM_NM) -u "$$obj" | grep -E ' _?(hal_|xbeam_|beam_|bif_|atom_|gc_|proc_|sched_|numa_|jit_|ets_|pterm_|bignum_|crypto_|re_|iopoll_|procbin_|atomics_)' | grep -vE ' _?sched_yield$$' || true); \
+		if [ -n "$$BAD" ]; then \
+			echo "ERROR: Unresolved internal xbeam symbols in $$obj:"; \
+			echo "$$BAD"; \
+			exit 1; \
+		fi; \
+		echo "  OK: $$obj ($$(file -b "$$obj"))"; \
+	done
+	@echo "PASS: All 6 targets (macOS ARM64, Linux x86_64, Linux ARM64, Windows x86_64, Bare-Metal ARM64, Bare-Metal x86_64) built & verified!"
 
 # ---------------------------------------------------------------------------
 # Target 2: Bare-Metal ARM64 Unikernel (QEMU virt)

@@ -342,3 +342,19 @@
 - **Verified (ALL 25/25 Targets Passing — 100%)**:
   - `./tests/audit.sh` & `make verify-pure-ir`: **PASS** — **24 `.ll` files (52,198 lines) + 2 `.ld` linker scripts (96 lines)** in `ir/`, 0 forbidden files.
   - `make test-tls13` (OpenSSL 3 strict `TLSv1.3` + 10/10 parallel HTTPS), `make test-final-tier` (`{ok,kqueue_ok,re_ok,ordered_set_ok,nif_boot_ok}` JIT & `--no-jit`), plus all 22 existing targets (`test-host` 18/18 at **23.29x** ARM64 JIT speedup, `test-otp-suites` 50/50, `test-prod-gaps`, `test-otp-dist-wire`, `test-unikernel-blk`, `test-unikernel-net`, `test-roadmap`, `test-dist`, `test-repl`, `test-phoenix`, `test-openriak`, `test-rabbitmq`, `test-ra-raft`, `test-emqx-mqtt`, `test-cowboy-ws`, `test-couchdb`, `test-broadway-oban`, `test-selfhost-compiler`, `test-membrane`, `test-arm64`, `test-x86_64`): **25/25 PASS**.
+
+---
+
+## 2026-12-02 — Milestone 16: Full Cross-Platform Support (macOS ARM64, Linux x86_64 & ARM64, Windows x86_64, Bare-Metal ARM64 & x86_64)
+
+- **Linux Host HALs (`ir/platform/host_linux_x86_64/hal.ll`, `ir/platform/host_linux_arm64/hal.ll`)**:
+  - Complete `docs/ABI.md` HAL + full CLI (`--smp`, `--numa`, `--no-jit`, `-pa`, `-s`, `.beam` args) in pure LLVM 23 IR: `mmap` (`MAP_PRIVATE|MAP_ANONYMOUS=0x22`, `PROT_RWX=7`), `mfence` (x86_64) & `dc cvau`/`ic ivau`/`dsb ish`/`isb` (ARM64), `pthread_create`/`sched_yield`, `clock_gettime(CLOCK_MONOTONIC)`, `sysconf(_SC_NPROCESSORS_ONLN)`, `epoll`-backed `@hal_kq_*` (12B packed `epoll_event` on x86_64, 16B on ARM64), Linux TCP/UDP sockets (`SOL_SOCKET=1`, `SO_REUSEADDR=2`, `MSG_NOSIGNAL=0x4000`), POSIX file/dir I/O, `getrandom`, `popen`, `dlopen`/`dlsym`.
+- **Windows x86_64 Host HAL (`ir/platform/host_windows_x86_64/hal.ll`)**:
+  - Complete `docs/ABI.md` HAL + full CLI in pure LLVM 23 IR using Win32/UCRT APIs (`kernel32`, `ws2_32`, `bcrypt`, `ucrtbase`): `VirtualAlloc`/`VirtualFree`/`FlushInstructionCache`, `GetActiveProcessorCount`/`GetNumaHighestNodeNumber`/`CreateThread`/`SwitchToThread`/`QueryPerformanceCounter`, `GetStdHandle`/`WriteFile`/`ExitProcess`, `CreateFileA`/`ReadFile`/`WriteFile` (32-byte `OVERLAPPED` for `pread`/`pwrite`)/`FindFirstFileA`, Winsock2 TCP/UDP + `WSAPoll`-backed `@hal_kq_*`, `BCryptGenRandom`, `LoadLibraryA`/`GetProcAddress`, `_popen`/`_pclose`.
+- **Build & Documentation (`Makefile`, `docs/ABI.md`, `AGENTS.md`, `README.md`)**:
+  - Added LLVM 23 triples & data layouts for Linux x86_64, Linux ARM64, and Windows x86_64 to `docs/ABI.md`.
+  - Added `linux-x86_64`, `linux-arm64`, `windows-x86_64`, and `test-cross-platform` targets to `Makefile`.
+- **Verified (All 6 Platforms Built & Verified)**:
+  - `make verify-pure-ir` & `./tests/audit.sh`: **PASS** — **27 `.ll` files (58,550 lines) + 2 `.ld` linker scripts (96 lines)** in `ir/`, 0 forbidden files.
+  - `make test-cross-platform`: **PASS** — zero unresolved internal `xbeam` symbols across all 6 compiled objects (`Mach-O arm64`, `ELF64 x86-64`, `ELF64 aarch64`, `PE/COFF amd64`, `Bare-Metal ELF64 aarch64`, `Bare-Metal ELF64 x86-64`).
+  - `make test-host` (**18/18 PASS**, **23.05x** ARM64 JIT speedup), `make test-arm64` (**PASS**, 4/4 HVF scheds, 2 NUMA), `make test-x86_64` (**PASS**, QEMU q35, 2 NUMA): **ALL PASS**.

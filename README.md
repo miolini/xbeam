@@ -8,10 +8,13 @@ A standalone **Erlang/OTP 28 BEAM Virtual Machine**, **SMP/NUMA multi-scheduler 
 - **OTP 28 BEAM Compatible**: Loads real `.beam` files compiled by Erlang/OTP 28 `erlc`, using OTP 28's 64-bit tagged term representation.
 - **Native JIT Compilers**: Pure LLVM IR machine-code emitters targeting both **ARM64** (Apple Silicon W^X `MAP_JIT` & bare-metal AArch64) and **x86_64** (bare-metal).
 - **SMP + NUMA Runtime**: Multi-scheduler preemption, per-process heaps with generational copying GC, lock-safe mailboxes, and NUMA-aware work-stealing.
-- **Three Targets**:
-  - `make host` — Native macOS ARM64 executable
-  - `make unikernel-arm64` — Bare-metal AArch64 ELF unikernel (bootable on `qemu-system-aarch64 -machine virt`)
-  - `make unikernel-x86_64` — Bare-metal x86_64 ELF unikernel (bootable on `qemu-system-x86_64`)
+- **Six Targets (Full Cross-Platform)**:
+  - `make host` — Native macOS ARM64 executable (`arm64-apple-darwin`, `MAP_JIT`, `kqueue`)
+  - `make linux-x86_64` — Linux x86_64 ELF64 object (`x86_64-unknown-linux-gnu`, `epoll`, `getrandom`)
+  - `make linux-arm64` — Linux ARM64 ELF64 object (`aarch64-unknown-linux-gnu`, `epoll`, `ic ivau`)
+  - `make windows-x86_64` — Windows x86_64 PE/COFF object (`x86_64-pc-windows-msvc`, Win32 `VirtualAlloc`, Winsock2, `BCryptGenRandom`)
+  - `make unikernel-arm64` — Bare-metal AArch64 ELF unikernel (bootable on `qemu-system-aarch64 -machine virt -accel hvf`)
+  - `make unikernel-x86_64` — Bare-metal x86_64 ELF unikernel (bootable on `qemu-system-x86_64 -M q35`)
 
 ## Quick Start
 
@@ -75,11 +78,13 @@ make test-otp-dist-wire       # Wire-compatible OTP 28 Distribution v6 (xbeam <-
 make test-prod-gaps           # UDP, os:cmd/Ports, CSPRNG, TLS 1.3 AEAD/X25519/Ed25519, atomics/counters
 make test-tls13               # Real RFC 8446 TLS 1.3 HTTPS server verified live with OpenSSL 3!
 make test-final-tier          # Darwin kqueue {active,once|true}, NFA regex re, ets ordered_set, load_nif
+make test-cross-platform      # Build & symbol-verify all 6 targets (macOS, Linux x86_64/ARM64, Windows, Bare-Metal)
 ```
 
 ## Verified Results
 
-- **100% Pure LLVM IR**: 24 `.ll` files (~52,198 lines) + 2 linker scripts (`.ld`), zero C/C++/Rust/Zig/.s files (`make verify-pure-ir` & `./tests/audit.sh` pass).
+- **100% Pure LLVM IR**: 27 `.ll` files (~58,550 lines) + 2 linker scripts (`.ld`), zero C/C++/Rust/Zig/.s files (`make verify-pure-ir` & `./tests/audit.sh` pass).
+- **Cross-Platform Builds (`make test-cross-platform`)**: Full linked LLVM IR builds & verifies with zero unresolved internal symbols across all 6 targets: macOS ARM64 (`Mach-O`), Linux x86_64 (`ELF64`), Linux ARM64 (`ELF64`), Windows x86_64 (`PE/COFF`), Bare-Metal ARM64 (`ELF64`), and Bare-Metal x86_64 (`ELF64`).
 - **End-to-End RFC 8446 TLS 1.3 HTTPS Server (`make test-tls13`)**: Pure Erlang TLS 1.3 server backed by `xbeam`'s pure LLVM IR `X25519`, `Ed25519` X.509 certificate, `HKDF-SHA256`, and `AES-128-GCM` — verified live with OpenSSL 3 strict `TLSv1.3` (`10/10` parallel HTTPS requests).
 - **Event-Driven `kqueue`, Pure-IR Regex, `ordered_set` B-Search & NIF Loader (`make test-final-tier`)**: Darwin `kqueue` `{active, once|true}` TCP mailbox delivery, pure LLVM IR NFA `re:{compile,run,replace,split}`, O(log N) binary-search `ets:ordered_set`, `erlang:load_nif/2`, and bare-metal unikernel DHCP/DNS/TCP-retransmit.
 - **Wire-Compatible OTP 28 Distribution (`make test-otp-dist-wire`)**: Connects `xbeam` directly to a real stock Erlang/OTP 28 `erl -sname stock_otp` node via EPMD + Distribution v6 MD5 challenge-response handshake and executes live `rex` RPC.
