@@ -112,3 +112,20 @@
   - **`make test-otp`**: **PASS** under full JIT (`--smp 4 --numa 2`, 4/4 schedulers, 2 NUMA nodes) — matched OTP 28 `erl` oracle `{ok,60,8,normal_bye,crash_test,16,101}` across real OTP 28 `lists.beam`, `maps.beam`, `proplists.beam`, `queue.beam`, `ets`, `persistent_term`, process dict, monitors/links/`trap_exit`, real OTP 28 `gen_server.beam`, and real OTP 28 `supervisor.beam` (`one_for_one` auto-restart after `exit(ChildPid, kill)`).
   - **`make test-phoenix`**: **PASS** under full JIT (`--smp 4 --numa 2`) — live OTP-supervised Elixir/Phoenix HTTP server (`"otp":true`, 20/20 parallel HTTP requests, ETS/GenServer request counter `4 -> 27`).
   - **`make test-host`**: **14/14 PASS** (**19.91x** ARM64 JIT speedup); **`make test-arm64`**: **PASS** (4/4 schedulers, 2 NUMA, ARM64 JIT); **`make test-x86_64`**: **PASS** (2 NUMA nodes, x86_64 JIT).
+
+---
+
+## 2026-12-01 — Milestone 5: Official Erlang/OTP 28 BEAM Emulator Test Suites (`erts/emulator/test/*_SUITE.erl`)
+
+- **OTP 28 Official Emulator Test Integration (`reference/otp/erts/emulator/test/`, `Makefile`, `tests/`)**:
+  - Added `erts/emulator/test` (103 official `*_SUITE.erl` files) to `reference/otp/` sparse checkout.
+  - Added `test-otp-suites` target to `Makefile` and test harness (`tests/run_otp_beam_suites.sh`, `tests/otp_ct_runner.erl`, `tests/ct.erl`, `tests/test_server.erl`) compiling and executing unmodified official OTP 28 `*_SUITE.erl` modules natively inside `xbeam`.
+- **Core VM Fixes Uncovered by Official OTP 28 Suites (`ir/core/interp.ll`, `ir/core/bifs.ll`)**:
+  - Fixed `catch`/`op_catch_end` double-pop on nested `catch`/`try` and exact OTP exception wrapping (`throw:V -> V`, `exit:R -> {'EXIT', R}`, `error:R -> {'EXIT', {R, []}}`).
+  - Fixed `op_badmatch`/`op_case_end`/`op_try_case_end`/`op_badrecord` to raise exact 2-tuple reasons (`{badmatch, Val}`, `{case_clause, Val}`, `{try_clause, Val}`, `{badrecord, Val}`).
+  - Added strict tag/bounds/arity validation across `call_fun`, `apply/2,3`, bitwise/boolean ops, and tuple/list/binary/map BIFs (raising `badarg`/`badarith`/`{badfun, F}`/`{badarity, ...}`).
+  - Added `erlang:{size/1, append_element/2, insert_element/3, delete_element/2, make_tuple/3, is_function/2, is_record/2,3, binary_part/2,3}` and `~n` newline formatting in `io:format/1`.
+- **Verified (All 7 Targets Passing)**:
+  - **`make test-otp-suites`**: **41/41 PASS** across **10 unmodified official OTP 28 `erts/emulator/test/*_SUITE.erl` suites** (`nested_SUITE` 4/4 [100%], `beam_literals_SUITE` 9, `tuple_SUITE` 8, `map_SUITE` 6, `list_bif_SUITE` 3, `after_SUITE` 3, `op_SUITE` 3, `guard_SUITE` 2, `exception_SUITE` 2, `fun_SUITE` 1) under `--smp 4 --numa 2` (~4.5M reductions across all 4 schedulers / 2 NUMA nodes).
+  - **Pure-IR & Docs Audit** (`make verify-pure-ir`, `./tests/audit.sh`): **PASS** — 14 `.ll` files (24,965 lines) + 2 `.ld` linker scripts (96 lines) in `ir/`, 0 forbidden files.
+  - **`make test-host`**: **14/14 PASS** (**20.76x** ARM64 JIT speedup); **`make test-otp`**: **PASS**; **`make test-phoenix`**: **PASS**; **`make test-arm64`**: **PASS**; **`make test-x86_64`**: **PASS**.

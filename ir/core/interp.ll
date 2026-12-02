@@ -112,7 +112,25 @@ declare i64  @hal_time_ns()
 @.bs_app    = private unnamed_addr constant [6 x i8]  c"append"
 @.bs_papp   = private unnamed_addr constant [14 x i8] c"private_append"
 @.bs_all    = private unnamed_addr constant [3 x i8]  c"all"
-@.f_apply3  = private unnamed_addr constant [5 x i8]  c"apply"
+@.f_apply3     = private unnamed_addr constant [5 x i8]  c"apply"
+@.a_try_clause = private unnamed_addr constant [10 x i8] c"try_clause"
+@.a_badrecord  = private unnamed_addr constant [9 x i8]  c"badrecord"
+@.a_badfun     = private unnamed_addr constant [6 x i8]  c"badfun"
+@.a_badarity   = private unnamed_addr constant [8 x i8]  c"badarity"
+declare i64 @atom_intern(ptr, i64)
+
+define internal i64 @make_tuple2(ptr %proc, i64 %a, i64 %b) {
+entry:
+  %obj = call ptr @heap_alloc(ptr %proc, i64 3)
+  store i64 128, ptr %obj, align 8
+  %p1 = getelementptr i64, ptr %obj, i64 1
+  %p2 = getelementptr i64, ptr %obj, i64 2
+  store i64 %a, ptr %p1, align 8
+  store i64 %b, ptr %p2, align 8
+  %oi = ptrtoint ptr %obj to i64
+  %t = or i64 %oi, 2
+  ret i64 %t
+}
 
 ; Read nbits big-endian unsigned from data starting at bit_off
 define internal i64 @bs_read_bits_be(ptr %data, i64 %bit_off, i64 %nbits) {
@@ -598,6 +616,8 @@ entry:
   %v6 = alloca i64, align 8
   %ap3_nl  = alloca i64, align 8
   %ap3_arr = alloca [16 x i64], align 8
+  %from_catch_exc = alloca i64, align 8
+  store i64 0, ptr %from_catch_exc, align 8
   %proc_pid_p = getelementptr %struct.Process, ptr %proc, i32 0, i32 0
   %proc_pid   = load i64, ptr %proc_pid_p, align 8
   %pid_raw    = lshr i64 %proc_pid, 4
@@ -1091,17 +1111,69 @@ do_call_ext:
   %if_atom = load i64, ptr %if_p, align 8
   %ia_val  = load i64, ptr %ia_p, align 8
 
-  ; Handle erlang:apply/3 directly (no nested beam_interp_fallback so WAIT/YIELD/TRY work!)
+  ; Handle erlang:apply/2 and erlang:apply/3 directly (no nested beam_interp_fallback so WAIT/YIELD/TRY work!)
   %is_erl_m = icmp eq i64 %im_atom, 1291
   %is_ar3   = icmp eq i64 %ia_val, 3
-  %chk_ap3  = and i1 %is_erl_m, %is_ar3
+  %is_ar2   = icmp eq i64 %ia_val, 2
+  %is_ar23  = or i1 %is_ar3, %is_ar2
+  %chk_ap3  = and i1 %is_erl_m, %is_ar23
   br i1 %chk_ap3, label %chk_apply3_name, label %chk_nat_bif
 
 chk_apply3_name:
   %ap3_fn = call ptr @atom_name(i64 %if_atom, ptr %ap3_nl)
   %ap3_fl = load i64, ptr %ap3_nl, align 8
   %is_ap3 = call i1 @bs_streq(ptr %ap3_fn, i64 %ap3_fl, ptr @.f_apply3, i64 5)
-  br i1 %is_ap3, label %native_apply3, label %chk_nat_bif
+  br i1 %is_ap3, label %chk_apply2_or_3, label %chk_nat_bif
+chk_apply2_or_3:
+  br i1 %is_ar2, label %native_apply2, label %native_apply3
+
+native_apply2:
+  %ap2_x0p = getelementptr %struct.Process, ptr %proc, i32 0, i32 30, i64 0
+  %ap2_x1p = getelementptr %struct.Process, ptr %proc, i32 0, i32 30, i64 1
+  %ap2_fun = load i64, ptr %ap2_x0p, align 8
+  %ap2_lst = load i64, ptr %ap2_x1p, align 8
+  br label %ap2_uloop
+ap2_uloop:
+  %ap2_c = phi i64 [ %ap2_lst, %native_apply2 ], [ %ap2_tl, %ap2_store ]
+  %ap2_n = phi i64 [ 0, %native_apply2 ], [ %ap2_n1, %ap2_store ]
+  %ap2_pt = and i64 %ap2_c, 3
+  %ap2_isl = icmp eq i64 %ap2_pt, 1
+  br i1 %ap2_isl, label %ap2_ustep, label %ap2_chk_nil
+ap2_ustep:
+  %ap2_la = and i64 %ap2_c, -4
+  %ap2_lp = inttoptr i64 %ap2_la to ptr
+  %ap2_hd = load i64, ptr %ap2_lp, align 8
+  %ap2_tlp = getelementptr i64, ptr %ap2_lp, i64 1
+  %ap2_tl = load i64, ptr %ap2_tlp, align 8
+  %ap2_okn = icmp slt i64 %ap2_n, 16
+  br i1 %ap2_okn, label %ap2_store, label %ap2_badarg
+ap2_store:
+  %ap2_dp = getelementptr [16 x i64], ptr %ap3_arr, i64 0, i64 %ap2_n
+  store i64 %ap2_hd, ptr %ap2_dp, align 8
+  %ap2_n1 = add i64 %ap2_n, 1
+  br label %ap2_uloop
+ap2_chk_nil:
+  %ap2_isnil = icmp eq i64 %ap2_c, 59
+  br i1 %ap2_isnil, label %ap2_cloop_init, label %ap2_badarg
+ap2_badarg:
+  %ap2_cp = getelementptr %struct.Process, ptr %proc, i32 0, i32 16
+  %ap2_rp = getelementptr %struct.Process, ptr %proc, i32 0, i32 17
+  store i64 203, ptr %ap2_cp, align 8
+  store i64 331, ptr %ap2_rp, align 8
+  br label %handle_exception
+ap2_cloop_init:
+  br label %ap2_cloop
+ap2_cloop:
+  %ap2_i = phi i64 [ 0, %ap2_cloop_init ], [ %ap2_i1, %ap2_cbody ]
+  %ap2_cc = icmp slt i64 %ap2_i, %ap2_n
+  br i1 %ap2_cc, label %ap2_cbody, label %do_call_fun
+ap2_cbody:
+  %ap2_sp = getelementptr [16 x i64], ptr %ap3_arr, i64 0, i64 %ap2_i
+  %ap2_sv = load i64, ptr %ap2_sp, align 8
+  %ap2_xp = getelementptr %struct.Process, ptr %proc, i32 0, i32 30, i64 %ap2_i
+  store i64 %ap2_sv, ptr %ap2_xp, align 8
+  %ap2_i1 = add i64 %ap2_i, 1
+  br label %ap2_cloop
 
 native_apply3:
   %ap3_x0p = getelementptr %struct.Process, ptr %proc, i32 0, i32 30, i64 0
@@ -1110,13 +1182,18 @@ native_apply3:
   %ap3_m   = load i64, ptr %ap3_x0p, align 8
   %ap3_f   = load i64, ptr %ap3_x1p, align 8
   %ap3_lst = load i64, ptr %ap3_x2p, align 8
-  br label %ap3_uloop
+  %ap3_mt  = and i64 %ap3_m, 63
+  %ap3_ft  = and i64 %ap3_f, 63
+  %ap3_mok = icmp eq i64 %ap3_mt, 11
+  %ap3_fok = icmp eq i64 %ap3_ft, 11
+  %ap3_mfok = and i1 %ap3_mok, %ap3_fok
+  br i1 %ap3_mfok, label %ap3_uloop, label %ap2_badarg
 ap3_uloop:
   %ap3_c = phi i64 [ %ap3_lst, %native_apply3 ], [ %ap3_tl, %ap3_ustep ]
   %ap3_n = phi i64 [ 0, %native_apply3 ], [ %ap3_n1, %ap3_ustep ]
   %ap3_pt = and i64 %ap3_c, 3
   %ap3_isl = icmp eq i64 %ap3_pt, 1
-  br i1 %ap3_isl, label %ap3_ustep, label %ap3_copy
+  br i1 %ap3_isl, label %ap3_ustep, label %ap3_chk_nil
 ap3_ustep:
   %ap3_la = and i64 %ap3_c, -4
   %ap3_lp = inttoptr i64 %ap3_la to ptr
@@ -1127,6 +1204,9 @@ ap3_ustep:
   store i64 %ap3_hd, ptr %ap3_dp, align 8
   %ap3_n1 = add i64 %ap3_n, 1
   br label %ap3_uloop
+ap3_chk_nil:
+  %ap3_isnil = icmp eq i64 %ap3_c, 59
+  br i1 %ap3_isnil, label %ap3_copy, label %ap2_badarg
 ap3_copy:
   br label %ap3_cloop
 ap3_cloop:
@@ -1278,6 +1358,13 @@ do_apply:
   %da_fp = getelementptr %struct.Process, ptr %proc, i32 0, i32 30, i64 %da_fidx
   %da_m = load i64, ptr %da_mp, align 8
   %da_f = load i64, ptr %da_fp, align 8
+  %da_mt = and i64 %da_m, 63
+  %da_ft = and i64 %da_f, 63
+  %da_mok = icmp eq i64 %da_mt, 11
+  %da_fok = icmp eq i64 %da_ft, 11
+  %da_mfok = and i1 %da_mok, %da_fok
+  br i1 %da_mfok, label %da_chk_nat, label %ap2_badarg
+da_chk_nat:
   %da_nat = call i64 @bif_is_native_override(i64 %da_m, i64 %da_f, i64 %da_ar)
   %da_use_nat = icmp ne i64 %da_nat, 0
   br i1 %da_use_nat, label %da_bif, label %da_try_erl
@@ -2296,18 +2383,77 @@ op_call_fun2:
   br label %do_call_fun
 
 do_call_fun:
-  %dcf_ar  = phi i64 [ %cf_ar, %op_call_fun ], [ %cf2_ar, %op_call_fun2 ]
-  %dcf_fun = phi i64 [ %cf_fun, %op_call_fun ], [ %cf2_fun, %op_call_fun2 ]
-  %dcf_ret = load ptr, ptr %ip_slot, align 8
-  store ptr %dcf_ret, ptr %proc_cp_p, align 8
+  %dcf_ar   = phi i64 [ %cf_ar, %op_call_fun ], [ %cf2_ar, %op_call_fun2 ], [ %ap2_n, %ap2_cloop ]
+  %dcf_fun  = phi i64 [ %cf_fun, %op_call_fun ], [ %cf2_fun, %op_call_fun2 ], [ %ap2_fun, %ap2_cloop ]
+  %dcf_tail = phi i1  [ false, %op_call_fun ], [ false, %op_call_fun2 ], [ %ext_is_tail, %ap2_cloop ]
+  %dcf_rip  = phi ptr [ null, %op_call_fun ], [ null, %op_call_fun2 ], [ %ext_ret_ip, %ap2_cloop ]
+  %dcf_from_ap2 = phi i1 [ false, %op_call_fun ], [ false, %op_call_fun2 ], [ true, %ap2_cloop ]
+  ; Validate boxed fun tag BEFORE dereferencing
+  %dcf_pt = and i64 %dcf_fun, 3
+  %dcf_isbox = icmp eq i64 %dcf_pt, 2
+  br i1 %dcf_isbox, label %dcf_chk_hdr, label %dcf_badfun
+dcf_chk_hdr:
   %dcf_a = and i64 %dcf_fun, -4
   %dcf_p = inttoptr i64 %dcf_a to ptr
+  %dcf_hdr = load i64, ptr %dcf_p, align 8
+  %dcf_sub = and i64 %dcf_hdr, 63
+  %dcf_isfun = icmp eq i64 %dcf_sub, 20
+  br i1 %dcf_isfun, label %dcf_chk_ent, label %dcf_badfun
+dcf_badfun:
+  %bf_at = call i64 @atom_intern(ptr @.a_badfun, i64 6)
+  %bf_t  = call i64 @make_tuple2(ptr %proc, i64 %bf_at, i64 %dcf_fun)
+  %bf_cp = getelementptr %struct.Process, ptr %proc, i32 0, i32 16
+  %bf_rp = getelementptr %struct.Process, ptr %proc, i32 0, i32 17
+  store i64 203, ptr %bf_cp, align 8
+  store i64 %bf_t, ptr %bf_rp, align 8
+  br label %handle_exception
+dcf_chk_ent:
   %dcf_mp = getelementptr i64, ptr %dcf_p, i64 1
   %dcf_ep = getelementptr i64, ptr %dcf_p, i64 2
   %dcf_meta = load i64, ptr %dcf_mp, align 8
   %dcf_enti = load i64, ptr %dcf_ep, align 8
+  ; Check arity matches fun's expected call arity
+  %dcf_exp_ar = and i64 %dcf_meta, 4294967295
+  %dcf_ar_ok  = icmp eq i64 %dcf_exp_ar, %dcf_ar
+  br i1 %dcf_ar_ok, label %dcf_chk_undef, label %dcf_badarity
+dcf_badarity:
+  ; Build args list [X0, ..., X(dcf_ar-1)] in reverse
+  br label %ba_loop
+ba_loop:
+  %ba_i   = phi i64 [ %dcf_ar, %dcf_badarity ], [ %ba_i1, %ba_body ]
+  %ba_acc = phi i64 [ 59, %dcf_badarity ], [ %ba_cell, %ba_body ]
+  %ba_gt  = icmp sgt i64 %ba_i, 0
+  br i1 %ba_gt, label %ba_body, label %ba_raise
+ba_body:
+  %ba_i1 = sub i64 %ba_i, 1
+  %ba_xp = getelementptr %struct.Process, ptr %proc, i32 0, i32 30, i64 %ba_i1
+  %ba_xv = load i64, ptr %ba_xp, align 8
+  %ba_c  = call ptr @heap_alloc(ptr %proc, i64 2)
+  store i64 %ba_xv, ptr %ba_c, align 8
+  %ba_ct = getelementptr i64, ptr %ba_c, i64 1
+  store i64 %ba_acc, ptr %ba_ct, align 8
+  %ba_ci = ptrtoint ptr %ba_c to i64
+  %ba_cell = or i64 %ba_ci, 1
+  br label %ba_loop
+ba_raise:
+  %ba_inner = call i64 @make_tuple2(ptr %proc, i64 %dcf_fun, i64 %ba_acc)
+  %ba_at    = call i64 @atom_intern(ptr @.a_badarity, i64 8)
+  %ba_tup   = call i64 @make_tuple2(ptr %proc, i64 %ba_at, i64 %ba_inner)
+  %ba_cp = getelementptr %struct.Process, ptr %proc, i32 0, i32 16
+  %ba_rp = getelementptr %struct.Process, ptr %proc, i32 0, i32 17
+  store i64 203, ptr %ba_cp, align 8
+  store i64 %ba_tup, ptr %ba_rp, align 8
+  br label %handle_exception
+dcf_chk_undef:
   %dcf_is_undef = icmp eq i64 %dcf_enti, 0
-  br i1 %dcf_is_undef, label %dcf_raise_undef, label %dcf_ok
+  br i1 %dcf_is_undef, label %dcf_raise_undef, label %dcf_set_cp
+dcf_set_cp:
+  br i1 %dcf_tail, label %dcf_ok, label %dcf_save_cp
+dcf_save_cp:
+  %dcf_cur_ip = load ptr, ptr %ip_slot, align 8
+  %dcf_ret = select i1 %dcf_from_ap2, ptr %dcf_rip, ptr %dcf_cur_ip
+  store ptr %dcf_ret, ptr %proc_cp_p, align 8
+  br label %dcf_ok
 dcf_raise_undef:
   %dcf_cp = getelementptr %struct.Process, ptr %proc, i32 0, i32 16
   %dcf_rp = getelementptr %struct.Process, ptr %proc, i32 0, i32 17
@@ -2650,6 +2796,13 @@ op_fnegate:
 
 ; --- Exceptions (try, try_end, try_case, catch, catch_end, raise, badmatch, if_end, case_end) ---
 op_try:
+  br label %do_try_catch
+
+op_catch:
+  br label %do_try_catch
+
+do_try_catch:
+  %dtc_is_catch = phi i1 [ false, %op_try ], [ true, %op_catch ]
   call void @beam_decode_operand(ptr %ip_slot, ptr %t0, ptr %v0) ; Reg (Y)
   call void @beam_decode_operand(ptr %ip_slot, ptr %t1, ptr %v1) ; Label
   %try_rt = load i64, ptr %t0, align 8
@@ -2662,7 +2815,7 @@ op_try:
   %try_c = load i64, ptr %try_cp, align 8
   %try_c1 = add i64 %try_c, 1
   store i64 %try_c1, ptr %try_cp, align 8
-  ; Push onto persistent per-PID catch stack
+  ; Push onto persistent per-PID catch stack (bit 63 = 1 for legacy catch, 0 for try)
   %csp0 = load i64, ptr %c_sp, align 8
   %csp_ok = icmp slt i64 %csp0, 16
   br i1 %csp_ok, label %try_push, label %dispatch
@@ -2674,13 +2827,12 @@ try_push:
   %cs_lp = getelementptr [16384 x i64], ptr @g_catch_lbls, i64 0, i64 %try_cidx
   store ptr %try_cur_st, ptr %cs_sp, align 8
   store ptr %mod, ptr %cs_mp, align 8
-  store i64 %try_lbl, ptr %cs_lp, align 8
+  %try_lbl_catch = or i64 %try_lbl, -9223372036854775808
+  %try_lbl_enc = select i1 %dtc_is_catch, i64 %try_lbl_catch, i64 %try_lbl
+  store i64 %try_lbl_enc, ptr %cs_lp, align 8
   %csp1 = add i64 %csp0, 1
   store i64 %csp1, ptr %c_sp, align 8
   br label %dispatch
-
-op_catch:
-  br label %op_try
 
 op_try_end:
   call void @beam_decode_operand(ptr %ip_slot, ptr %t0, ptr %v0)
@@ -2718,6 +2870,12 @@ op_catch_end:
   %cae_c = load i64, ptr %cae_cp, align 8
   %cae_c1 = sub i64 %cae_c, 1
   store i64 %cae_c1, ptr %cae_cp, align 8
+  ; Only pop c_sp on normal fallthrough; exception path already popped c_sp in unwind_cstack
+  %cae_from_exc = load i64, ptr %from_catch_exc, align 8
+  store i64 0, ptr %from_catch_exc, align 8
+  %cae_was_exc = icmp ne i64 %cae_from_exc, 0
+  br i1 %cae_was_exc, label %dispatch, label %cae_pop_norm
+cae_pop_norm:
   %cae_csp = load i64, ptr %c_sp, align 8
   %cae_csp_gt = icmp sgt i64 %cae_csp, 0
   %cae_csp_n = sub i64 %cae_csp, 1
@@ -2727,10 +2885,15 @@ op_catch_end:
 
 op_try_case_end:
   call void @beam_decode_operand(ptr %ip_slot, ptr %t0, ptr %v0)
+  %tce_t = load i64, ptr %t0, align 8
+  %tce_v = load i64, ptr %v0, align 8
+  %tce_val = call i64 @eval_src(ptr %proc, ptr %mod, i64 %tce_t, i64 %tce_v)
+  %tce_at  = call i64 @atom_intern(ptr @.a_try_clause, i64 10)
+  %tce_tup = call i64 @make_tuple2(ptr %proc, i64 %tce_at, i64 %tce_val)
   %tce_cp = getelementptr %struct.Process, ptr %proc, i32 0, i32 16
   %tce_rp = getelementptr %struct.Process, ptr %proc, i32 0, i32 17
   store i64 203, ptr %tce_cp, align 8
-  store i64 587, ptr %tce_rp, align 8
+  store i64 %tce_tup, ptr %tce_rp, align 8
   br label %handle_exception
 
 op_raise:
@@ -2763,10 +2926,14 @@ op_build_stacktrace:
 
 op_badmatch:
   call void @beam_decode_operand(ptr %ip_slot, ptr %t0, ptr %v0)
+  %bm_t = load i64, ptr %t0, align 8
+  %bm_v = load i64, ptr %v0, align 8
+  %bm_val = call i64 @eval_src(ptr %proc, ptr %mod, i64 %bm_t, i64 %bm_v)
+  %bm_tup = call i64 @make_tuple2(ptr %proc, i64 459, i64 %bm_val)
   %bm_cp = getelementptr %struct.Process, ptr %proc, i32 0, i32 16
   %bm_rp = getelementptr %struct.Process, ptr %proc, i32 0, i32 17
   store i64 203, ptr %bm_cp, align 8 ; error
-  store i64 459, ptr %bm_rp, align 8 ; badmatch
+  store i64 %bm_tup, ptr %bm_rp, align 8 ; {badmatch, Val}
   br label %handle_exception
 
 op_if_end:
@@ -2778,18 +2945,27 @@ op_if_end:
 
 op_case_end:
   call void @beam_decode_operand(ptr %ip_slot, ptr %t0, ptr %v0)
+  %ce2_t = load i64, ptr %t0, align 8
+  %ce2_v = load i64, ptr %v0, align 8
+  %ce2_val = call i64 @eval_src(ptr %proc, ptr %mod, i64 %ce2_t, i64 %ce2_v)
+  %ce2_tup = call i64 @make_tuple2(ptr %proc, i64 587, i64 %ce2_val)
   %ce2_cp = getelementptr %struct.Process, ptr %proc, i32 0, i32 16
   %ce2_rp = getelementptr %struct.Process, ptr %proc, i32 0, i32 17
   store i64 203, ptr %ce2_cp, align 8
-  store i64 587, ptr %ce2_rp, align 8 ; case_clause
+  store i64 %ce2_tup, ptr %ce2_rp, align 8 ; {case_clause, Val}
   br label %handle_exception
 
 op_badrecord:
   call void @beam_decode_operand(ptr %ip_slot, ptr %t0, ptr %v0)
+  %br_t = load i64, ptr %t0, align 8
+  %br_v = load i64, ptr %v0, align 8
+  %br_val = call i64 @eval_src(ptr %proc, ptr %mod, i64 %br_t, i64 %br_v)
+  %br_at  = call i64 @atom_intern(ptr @.a_badrecord, i64 9)
+  %br_tup = call i64 @make_tuple2(ptr %proc, i64 %br_at, i64 %br_val)
   %br_cp = getelementptr %struct.Process, ptr %proc, i32 0, i32 16
   %br_rp = getelementptr %struct.Process, ptr %proc, i32 0, i32 17
   store i64 203, ptr %br_cp, align 8
-  store i64 331, ptr %br_rp, align 8
+  store i64 %br_tup, ptr %br_rp, align 8
   br label %handle_exception
 
 ; Unwind using frame-accurate catch stack first, falling back to stack scan
@@ -2807,7 +2983,9 @@ unwind_cstack:
   %he_lbp = getelementptr [16384 x i64], ptr @g_catch_lbls, i64 0, i64 %he_cidx
   %he_st  = load ptr, ptr %he_stp, align 8
   %he_md  = load ptr, ptr %he_mdp, align 8
-  %he_lbl = load i64, ptr %he_lbp, align 8
+  %he_raw_lbl = load i64, ptr %he_lbp, align 8
+  %he_is_catch = icmp slt i64 %he_raw_lbl, 0
+  %he_lbl = and i64 %he_raw_lbl, 9223372036854775807
   store ptr %he_st, ptr %proc_st_p, align 8
   store ptr %he_md, ptr %mod_slot, align 8
   store ptr %he_md, ptr %proc_mod_p, align 8
@@ -2819,9 +2997,32 @@ unwind_cstack:
   %he_x0p = getelementptr %struct.Process, ptr %proc, i32 0, i32 30, i64 0
   %he_x1p = getelementptr %struct.Process, ptr %proc, i32 0, i32 30, i64 1
   %he_x2p = getelementptr %struct.Process, ptr %proc, i32 0, i32 30, i64 2
+  br i1 %he_is_catch, label %unwind_legacy_catch, label %unwind_try
+unwind_try:
   store i64 %he_cls, ptr %he_x0p, align 8
   store i64 %he_rsn, ptr %he_x1p, align 8
   store i64 59, ptr %he_x2p, align 8
+  br label %unwind_jump
+unwind_legacy_catch:
+  store i64 1, ptr %from_catch_exc, align 8
+  %ulc_is_thr = icmp eq i64 %he_cls, 1035 ; throw
+  br i1 %ulc_is_thr, label %ulc_throw, label %ulc_chk_exit
+ulc_throw:
+  store i64 %he_rsn, ptr %he_x0p, align 8
+  br label %unwind_jump
+ulc_chk_exit:
+  %ulc_is_ext = icmp eq i64 %he_cls, 971 ; exit
+  br i1 %ulc_is_ext, label %ulc_exit, label %ulc_error
+ulc_exit:
+  %ulc_et = call i64 @make_tuple2(ptr %proc, i64 1547, i64 %he_rsn) ; {'EXIT', Reason}
+  store i64 %ulc_et, ptr %he_x0p, align 8
+  br label %unwind_jump
+ulc_error:
+  %ulc_in = call i64 @make_tuple2(ptr %proc, i64 %he_rsn, i64 59) ; {Reason, []}
+  %ulc_er = call i64 @make_tuple2(ptr %proc, i64 1547, i64 %ulc_in) ; {'EXIT', {Reason, []}}
+  store i64 %ulc_er, ptr %he_x0p, align 8
+  br label %unwind_jump
+unwind_jump:
   %he_tgt = call ptr @get_label_ptr(ptr %he_md, i64 %he_lbl)
   store ptr %he_tgt, ptr %ip_slot, align 8
   br label %dispatch

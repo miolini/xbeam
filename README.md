@@ -39,14 +39,18 @@ make test-phoenix
 
 # Run full OTP 28 stdlib/kernel test suite (gen_server, supervisor, ets, etc.)
 make test-otp
+
+# Run official unmodified Erlang/OTP 28 BEAM emulator test suites
+make test-otp-suites
 ```
 
 ## Verified Results
 
-- **100% Pure LLVM IR**: 14 `.ll` files (~24,235 lines) + 2 linker scripts (`.ld`), zero C/C++/Rust/Zig/.s files (`make verify-pure-ir` & `./tests/audit.sh` pass).
+- **100% Pure LLVM IR**: 14 `.ll` files (~24,965 lines) + 2 linker scripts (`.ld`), zero C/C++/Rust/Zig/.s files (`make verify-pure-ir` & `./tests/audit.sh` pass).
+- **Official Erlang/OTP 28 BEAM Emulator Test Suites (`make test-otp-suites`)**: **41/41 PASS** across 10 unmodified official `erts/emulator/test/*_SUITE.erl` suites (`nested_SUITE`, `beam_literals_SUITE`, `tuple_SUITE`, `map_SUITE`, `list_bif_SUITE`, `after_SUITE`, `op_SUITE`, `guard_SUITE`, `exception_SUITE`, `fun_SUITE`) running natively on `xbeam --smp 4 --numa 2`.
 - **Full OTP 28 Support (`make test-otp`)**: Lazy `-pa` loading and native execution of real OTP 28 `stdlib`/`kernel` `.beam` modules (`gen_server.beam`, `supervisor.beam` with live `one_for_one` child auto-restart, `proc_lib.beam`, `lists.beam`, `maps.beam`, `proplists.beam`, `queue.beam`), thread-safe `ets` & `persistent_term`, process dictionary, monitors, links, `trap_exit`, and timers — all under full JIT + 4 SMP schedulers / 2 NUMA nodes.
 - **OTP-Supervised Elixir / Phoenix Hello Web App (`make test-phoenix`)**: Real Elixir 1.19 + Phoenix (`Plug.Conn`, `Phoenix.Controller`, `Phoenix.Router`, `Phoenix.Endpoint`, `HelloWeb.Supervisor` -> `HelloWeb.StatsServer` backed by `:supervisor`, `:gen_server`, and `:ets`) compiled with `elixirc`, running 100% natively on `xbeam` with live TCP HTTP/1.1 (`GET /`, `/hello/:name`, `/api/status` with `"otp":true`, `/health`, `404`, and 20/20 concurrent requests across 4 SMP schedulers / 2 NUMA nodes).
-- **Host macOS ARM64 (`make test-host`)**: 14/14 tests pass against Erlang/OTP 28 `erl` oracle (JIT and `--no-jit`), 4/4 schedulers active across 2 NUMA nodes, **~20x ARM64 JIT speedup**.
+- **Host macOS ARM64 (`make test-host`)**: 14/14 tests pass against Erlang/OTP 28 `erl` oracle (JIT and `--no-jit`), 4/4 schedulers active across 2 NUMA nodes, **~20.8x ARM64 JIT speedup**.
 - **Bare-Metal ARM64 HVF Unikernel (`make test-arm64`)**: Boots on `qemu-system-aarch64 -M virt -accel hvf` with 4 CPUs / 2 NUMA nodes and native ARM64 JIT.
 - **Bare-Metal x86_64 QEMU Unikernel (`make test-x86_64`)**: Boots PVH ELF64 on `qemu-system-x86_64 -M q35` with 4 CPUs / 2 NUMA nodes and native x86_64 JIT.
 

@@ -53,7 +53,7 @@ QEMU_X86_FLAGS := -M q35 -smp 4,sockets=2,cores=2 -m 512M \
 	-numa node,nodeid=0,cpus=0-1,memdev=m0 -numa node,nodeid=1,cpus=2-3,memdev=m1 \
 	-nic none -nographic -monitor none
 
-.PHONY: all host unikernel-arm64 unikernel-x86_64 phoenix-hello test-host test-arm64 test-x86_64 test-phoenix test-otp verify-pure-ir clean
+.PHONY: all host unikernel-arm64 unikernel-x86_64 phoenix-hello test-host test-arm64 test-x86_64 test-phoenix test-otp test-otp-suites verify-pure-ir clean
 
 all: verify-pure-ir host unikernel-arm64 unikernel-x86_64
 
@@ -177,6 +177,14 @@ test-otp: host
 		ERLC=$(ERLC) ELIXIRC=$(ELIXIRC) XBEAM=$(HOST_BIN) tests/run_otp_test.sh; \
 	else \
 		echo "tests/run_otp_test.sh not found yet."; exit 1; \
+	fi
+
+test-otp-suites: host
+	@if [ -x tests/run_otp_beam_suites.sh ]; then \
+		OTP_KERNEL_EBIN=$(OTP_KERNEL_EBIN) OTP_STDLIB_EBIN=$(OTP_STDLIB_EBIN) ELIXIR_EBIN=$(ELIXIR_EBIN) \
+		ERLC=$(ERLC) XBEAM=$(HOST_BIN) tests/run_otp_beam_suites.sh; \
+	else \
+		echo "tests/run_otp_beam_suites.sh not found yet."; exit 1; \
 	fi
 
 clean:
