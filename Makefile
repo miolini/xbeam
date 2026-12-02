@@ -11,6 +11,7 @@ LLD        := /opt/homebrew/bin/ld.lld
 QEMU_ARM64 := /opt/homebrew/bin/qemu-system-aarch64
 QEMU_X86   := /opt/homebrew/bin/qemu-system-x86_64
 ERLC       := /Users/mio/.asdf/shims/erlc
+ELIXIRC    := /Users/mio/.asdf/shims/elixirc
 
 OPT_LEVEL  ?= -O2
 BUILD_DIR  := build
@@ -48,7 +49,7 @@ QEMU_X86_FLAGS := -M q35 -smp 4,sockets=2,cores=2 -m 512M \
 	-numa node,nodeid=0,cpus=0-1,memdev=m0 -numa node,nodeid=1,cpus=2-3,memdev=m1 \
 	-nic none -nographic -monitor none
 
-.PHONY: all host unikernel-arm64 unikernel-x86_64 test-host test-arm64 test-x86_64 verify-pure-ir clean
+.PHONY: all host unikernel-arm64 unikernel-x86_64 phoenix-hello test-host test-arm64 test-x86_64 test-phoenix verify-pure-ir clean
 
 all: verify-pure-ir host unikernel-arm64 unikernel-x86_64
 
@@ -135,6 +136,32 @@ test-x86_64: unikernel-x86_64
 		QEMU=$(QEMU_X86) ELF=$(UNI_X86_ELF) tests/run_x86_64_tests.sh; \
 	else \
 		echo "tests/run_x86_64_tests.sh not found yet."; exit 1; \
+	fi
+
+# ---------------------------------------------------------------------------
+# Elixir / Phoenix Hello Web App (compiled with elixirc, runs natively on xbeam)
+# ---------------------------------------------------------------------------
+PHOENIX_DIR  := examples/phoenix_hello
+PHOENIX_EBIN := $(PHOENIX_DIR)/ebin
+
+phoenix-hello: host
+	@mkdir -p $(PHOENIX_EBIN)
+	@echo "==> Compiling Elixir/Phoenix Hello app with elixirc..."
+	$(ELIXIRC) -o $(PHOENIX_EBIN) \
+		$(PHOENIX_DIR)/lib/plug/conn.ex \
+		$(PHOENIX_DIR)/lib/phoenix/controller.ex \
+		$(PHOENIX_DIR)/lib/phoenix/router.ex \
+		$(PHOENIX_DIR)/lib/phoenix/endpoint.ex \
+		$(PHOENIX_DIR)/lib/hello_web/controllers/page_controller.ex \
+		$(PHOENIX_DIR)/lib/hello_web/router.ex \
+		$(PHOENIX_DIR)/lib/hello_web/endpoint.ex
+	@echo "==> Compiled Phoenix Hello app into $(PHOENIX_EBIN)"
+
+test-phoenix: phoenix-hello
+	@if [ -x tests/run_phoenix_test.sh ]; then \
+		ELIXIRC=$(ELIXIRC) XBEAM=$(HOST_BIN) tests/run_phoenix_test.sh; \
+	else \
+		echo "tests/run_phoenix_test.sh not found yet."; exit 1; \
 	fi
 
 clean:

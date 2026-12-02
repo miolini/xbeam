@@ -1,5 +1,6 @@
 # Build artifacts
 build/
+examples/phoenix_hello/ebin/
 *.o
 *.bc
 *.s

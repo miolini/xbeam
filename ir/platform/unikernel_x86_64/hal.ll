@@ -751,6 +751,32 @@ entry:
   ret i64 %rc
 }
 
+; TCP socket HAL stubs (bare-metal unikernel has no TCP/IP stack yet)
+define i32 @hal_tcp_listen(i32 %port) {
+entry:
+  ret i32 -1
+}
+
+define i32 @hal_tcp_accept(i32 %listen_fd) {
+entry:
+  ret i32 -1
+}
+
+define i64 @hal_tcp_recv(i32 %fd, ptr %buf, i64 %len) {
+entry:
+  ret i64 -1
+}
+
+define i64 @hal_tcp_send(i32 %fd, ptr %buf, i64 %len) {
+entry:
+  ret i64 -1
+}
+
+define void @hal_tcp_close(i32 %fd) {
+entry:
+  ret void
+}
+
 ; ============================================================================
 ; 6. ACPI Parser (PVH RSDP -> RSDT/XSDT -> MADT & SRAT for SMP + NUMA)
 ; ============================================================================

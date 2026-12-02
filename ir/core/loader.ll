@@ -64,6 +64,33 @@ declare i64  @jit_compile_module(ptr)
 @g_modules_head = internal global ptr null, align 8
 @g_loader_cur   = internal global ptr null, align 8
 @g_loader_end   = internal global ptr null, align 8
+@g_strt_mods    = internal global [256 x ptr] zeroinitializer, align 8
+@g_strt_ptrs    = internal global [256 x ptr] zeroinitializer, align 8
+@g_strt_cnt     = internal global i64 0, align 8
+
+define ptr @beam_module_strt(ptr %mod) {
+entry:
+  %cnt = load i64, ptr @g_strt_cnt, align 8
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i1, %cont ]
+  %cmp = icmp slt i64 %i, %cnt
+  br i1 %cmp, label %body, label %not_found
+body:
+  %mp = getelementptr [256 x ptr], ptr @g_strt_mods, i64 0, i64 %i
+  %m = load ptr, ptr %mp, align 8
+  %eq = icmp eq ptr %m, %mod
+  br i1 %eq, label %hit, label %cont
+hit:
+  %sp = getelementptr [256 x ptr], ptr @g_strt_ptrs, i64 0, i64 %i
+  %s = load ptr, ptr %sp, align 8
+  ret ptr %s
+cont:
+  %i1 = add i64 %i, 1
+  br label %loop
+not_found:
+  ret ptr null
+}
 
 ; Allocate 8-byte aligned permanent memory for modules/tables/literals
 define ptr @loader_alloc(i64 %bytes) {
@@ -1474,6 +1501,8 @@ alloc_mod:
   %l_litt   = alloca i64, align 8
   %p_funt   = alloca ptr, align 8
   %l_funt   = alloca i64, align 8
+  %p_strt   = alloca ptr, align 8
+  %l_strt   = alloca i64, align 8
 
   store ptr null, ptr %p_atu8, align 8
   store ptr null, ptr %p_code, align 8
@@ -1481,6 +1510,8 @@ alloc_mod:
   store ptr null, ptr %p_impt, align 8
   store ptr null, ptr %p_litt, align 8
   store ptr null, ptr %p_funt, align 8
+  store ptr null, ptr %p_strt, align 8
+  store i64 0, ptr %l_strt, align 8
   br label %chunk_loop
 
 chunk_loop:
@@ -1502,6 +1533,7 @@ read_chunk:
   ; ImpT = 0x496D7054 = 1231908948
   ; LitT = 0x4C697454 = 1281979476
   ; FunT = 0x46756E54 = 1182101076
+  ; StrT = 0x53747254 = 1400140372
   switch i64 %cid, label %chunk_next [
     i64 1098143032, label %got_atu8
     i64 1098149741, label %got_atu8
@@ -1510,7 +1542,12 @@ read_chunk:
     i64 1231908948, label %got_impt
     i64 1281979476, label %got_litt
     i64 1182101076, label %got_funt
+    i64 1400140372, label %got_strt
   ]
+got_strt:
+  store ptr %cdata, ptr %p_strt, align 8
+  store i64 %csz, ptr %l_strt, align 8
+  br label %chunk_next
 got_atu8:
   store ptr %cdata, ptr %p_atu8, align 8
   store i64 %csz, ptr %l_atu8, align 8
@@ -1840,6 +1877,27 @@ fun_body:
   br label %fun_loop
 
 register_mod:
+  ; Copy StrT chunk if non-empty and record in side table
+  %strt_p = load ptr, ptr %p_strt, align 8
+  %strt_l = load i64, ptr %l_strt, align 8
+  %has_strt = icmp sgt i64 %strt_l, 0
+  br i1 %has_strt, label %save_strt, label %do_reg_mod
+save_strt:
+  %strt_copy = call ptr @loader_alloc(i64 %strt_l)
+  call void @xbeam_memcpy(ptr %strt_copy, ptr %strt_p, i64 %strt_l)
+  %scnt = load i64, ptr @g_strt_cnt, align 8
+  %sc_ok = icmp slt i64 %scnt, 256
+  br i1 %sc_ok, label %store_strt, label %do_reg_mod
+store_strt:
+  %smp = getelementptr [256 x ptr], ptr @g_strt_mods, i64 0, i64 %scnt
+  %spp = getelementptr [256 x ptr], ptr @g_strt_ptrs, i64 0, i64 %scnt
+  store ptr %mod, ptr %smp, align 8
+  store ptr %strt_copy, ptr %spp, align 8
+  %scnt1 = add i64 %scnt, 1
+  store i64 %scnt1, ptr @g_strt_cnt, align 8
+  br label %do_reg_mod
+
+do_reg_mod:
   %old_head = load ptr, ptr @g_modules_head, align 8
   %mod_f14 = getelementptr %struct.Module, ptr %mod, i32 0, i32 14
   store ptr %old_head, ptr %mod_f14, align 8

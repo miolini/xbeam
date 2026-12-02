@@ -65,3 +65,25 @@
   - **Host macOS ARM64** (`make test-host`): **14/14 PASS** against OTP 28 `erl` oracle (7 test suites × JIT and `--no-jit`), 4/4 schedulers active across 2 NUMA nodes (`local_alloc=2369`, `remote_alloc=0`), **18.69x ARM64 JIT speedup** (`312.04 ms` interpreter vs `16.69 ms` native ARM64 JIT).
   - **ARM64 HVF Unikernel** (`make test-arm64`): **PASS** — `{ok,987,3628800,5000050000,63168}`, 4/4 schedulers active across 2 NUMA nodes (`local_alloc=131`, `remote_alloc=0`, `migrations=8`), native ARM64 JIT (`enabled=1 arch=arm64 mods=1 funcs=6 entries=93`).
   - **x86_64 QEMU q35 Unikernel** (`make test-x86_64`): **PASS** — `{ok,987,3628800,5000050000,63168}`, multi-scheduler across both NUMA nodes (`nodes=2 local_alloc=131 remote_alloc=0 migrations=19`), native x86_64 JIT (`enabled=1 arch=x86_64 mods=1 funcs=6 entries=93`).
+
+---
+
+## 2026-12-01 — Milestone 3: Native TCP Sockets & Elixir/Phoenix Hello Web App
+
+- **ABI & Build (`docs/ABI.md`, `Makefile`)**:
+  - Added 5 TCP socket HAL declarations (`@hal_tcp_listen`, `@hal_tcp_accept`, `@hal_tcp_recv`, `@hal_tcp_send`, `@hal_tcp_close`) to `docs/ABI.md`.
+  - Added `ELIXIRC`, `phoenix-hello`, and `test-phoenix` targets to `Makefile`.
+- **Platform TCP HAL (`ir/platform/`)**:
+  - `ir/platform/host_darwin_arm64/hal.ll`: Pure LLVM IR POSIX/Darwin TCP sockets (`socket`, `setsockopt(SO_REUSEADDR)`, `bind`, `listen`, `accept`, `recv`, `send`, `close`) plus `-pa <dir>` multi-`.beam` directory loading.
+  - `ir/platform/unikernel_arm64/hal.ll` & `ir/platform/unikernel_x86_64/hal.ll`: Clean TCP HAL stubs so bare-metal unikernels link cleanly.
+- **BEAM Core Elixir/HTTP Extensions (`ir/core/`)**:
+  - `ir/core/loader.ll`: `StrT` chunk capture (`@beam_module_strt`).
+  - `ir/core/interp.ll`: Added OTP 28 `bs_create_bin` (op 177), `bs_start_match3` (op 166), `bs_get_position` (op 167), `bs_set_position` (op 168), and `@beam_call_mfa_sync`.
+  - `ir/core/bifs.ll`: Added `gen_tcp:{listen/2, accept/1, recv/2, send/2, close/1}`, `binary:{split/2,3, part/3, match/2}`, `erlang:{iolist_to_binary/1, iolist_size/1, integer_to_binary/1, integer_to_list/1, atom_to_binary/1,2, atom_to_list/1, list_to_atom/1, binary_to_integer/1, pid_to_list/1, apply/3, function_exported/3}`, `maps:{merge/2, update/3, keys/1, values/1, to_list/1, from_list/1}`, and `lists:{keyfind/3, append/2, member/2, nth/2}`.
+- **Elixir / Phoenix Hello Web App (`examples/phoenix_hello/`)**:
+  - Real Elixir 1.19 / Phoenix application compiled with `elixirc`: `Plug.Conn`, `Phoenix.Controller`, `Phoenix.Router` (compile-time macro DSL with dynamic `:param` routes), `Phoenix.Endpoint` (concurrent HTTP/1.1 TCP server spawning a BEAM process per connection), `HelloWeb.{PageController, Router, Endpoint}`, and `run.sh`.
+  - End-to-end live HTTP test runner in `tests/run_phoenix_test.sh`.
+- **Verified (All Targets & Zero Regressions)**:
+  - `make test-phoenix`: **PASS** — live HTTP server on `build/host/xbeam --smp 4 --numa 2`: `GET /` (200 HTML), `GET /hello/world` (200 HTML), `GET /api/status` (200 JSON `{"status":"ok","vm":"xbeam","framework":"phoenix","schedulers":4,"numa_nodes":2}`), `GET /health` (200 `ok`), `GET /nonexistent` (404), and **20/20 concurrent HTTP requests** (`200 OK`).
+  - `make verify-pure-ir` & `./tests/audit.sh`: **PASS** — 13 `.ll` files (20,544 lines) + 2 `.ld` linker scripts (96 lines) in `ir/`, 0 forbidden files.
+  - `make test-host`: **14/14 PASS** (18.41x ARM64 JIT speedup); `make test-arm64`: **PASS**; `make test-x86_64`: **PASS**.

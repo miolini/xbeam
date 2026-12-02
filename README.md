@@ -30,12 +30,19 @@ make test-arm64
 # Build & test bare-metal x86_64 unikernel in QEMU
 make unikernel-x86_64
 make test-x86_64
+
+# Compile & run the Elixir / Phoenix Hello Web App natively on xbeam
+make phoenix-hello
+make test-phoenix
+# Or start the server interactively on http://127.0.0.1:4000
+./examples/phoenix_hello/run.sh
 ```
 
 ## Verified Results
 
-- **100% Pure LLVM IR**: 13 `.ll` files (~19,031 lines) + 2 linker scripts (`.ld`), zero C/C++/Rust/Zig/.s files (`make verify-pure-ir` & `./tests/audit.sh` pass).
-- **Host macOS ARM64 (`make test-host`)**: 14/14 tests pass against Erlang/OTP 28 `erl` oracle (JIT and `--no-jit`), 4/4 schedulers active across 2 NUMA nodes, **18.69x ARM64 JIT speedup**.
+- **100% Pure LLVM IR**: 13 `.ll` files (~20,544 lines) + 2 linker scripts (`.ld`), zero C/C++/Rust/Zig/.s files (`make verify-pure-ir` & `./tests/audit.sh` pass).
+- **Elixir / Phoenix Hello Web App (`make test-phoenix`)**: Real Elixir 1.19 + Phoenix (`Plug.Conn`, `Phoenix.Controller`, `Phoenix.Router`, `Phoenix.Endpoint`) compiled with `elixirc`, running 100% natively on `xbeam` with live TCP HTTP/1.1 (`GET /`, `/hello/:name`, `/api/status`, `/health`, `404`, and 20/20 concurrent requests across 4 SMP schedulers / 2 NUMA nodes).
+- **Host macOS ARM64 (`make test-host`)**: 14/14 tests pass against Erlang/OTP 28 `erl` oracle (JIT and `--no-jit`), 4/4 schedulers active across 2 NUMA nodes, **18.4x–18.7x ARM64 JIT speedup**.
 - **Bare-Metal ARM64 HVF Unikernel (`make test-arm64`)**: Boots on `qemu-system-aarch64 -M virt -accel hvf` with 4 CPUs / 2 NUMA nodes and native ARM64 JIT.
 - **Bare-Metal x86_64 QEMU Unikernel (`make test-x86_64`)**: Boots PVH ELF64 on `qemu-system-x86_64 -M q35` with 4 CPUs / 2 NUMA nodes and native x86_64 JIT.
 

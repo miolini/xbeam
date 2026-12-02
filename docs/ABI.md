@@ -290,6 +290,13 @@ declare void @hal_yield()
 ; Lifecycle & BEAM payload loading
 declare void @hal_halt(i64 %exit_code)
 declare i64  @hal_load_beam_bundle(ptr %out_buf_ptr, ptr %out_len_ptr)   ; 0=ok
+
+; TCP networking (POSIX sockets on host; stub returning -1 / no-op on bare-metal unikernels)
+declare i32  @hal_tcp_listen(i32 %port)                   ; bind 0.0.0.0:%port + SO_REUSEADDR + listen; fd or -1
+declare i32  @hal_tcp_accept(i32 %listen_fd)              ; accept connection; client fd or -1
+declare i64  @hal_tcp_recv(i32 %fd, ptr %buf, i64 %len)   ; read up to %len bytes; >0 bytes, 0=EOF, -1=error
+declare i64  @hal_tcp_send(i32 %fd, ptr %buf, i64 %len)   ; write all %len bytes; bytes written or -1
+declare void @hal_tcp_close(i32 %fd)
 ```
 
 ### 4.2 Core BEAM VM (`ir/core/`)

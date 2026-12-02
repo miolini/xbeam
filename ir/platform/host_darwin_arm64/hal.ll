@@ -24,6 +24,16 @@ declare i64  @lseek(i32, i64, i32)
 declare i64  @sysconf(i32)
 declare i64  @clock_gettime_nsec_np(i32)
 declare void @exit(i32) noreturn
+declare i32  @socket(i32, i32, i32)
+declare i32  @setsockopt(i32, i32, i32, ptr, i32)
+declare i32  @bind(i32, ptr, i32)
+declare i32  @listen(i32, i32)
+declare i32  @accept(i32, ptr, ptr)
+declare i64  @recv(i32, ptr, i64, i32)
+declare i64  @send(i32, ptr, i64, i32)
+declare ptr  @opendir(ptr)
+declare ptr  @readdir(ptr)
+declare i32  @closedir(ptr)
 
 ; ----------------------------------------------------------------------------
 ; External xbeam VM declarations (from docs/ABI.md)
@@ -40,6 +50,8 @@ declare i64  @xbeam_boot(ptr, i64, i64, i64, i64)
 @g_numa_count   = internal global i64 1, align 8
 @g_bundle_buf   = internal global ptr null, align 8
 @g_bundle_len   = internal global i64 0, align 8
+@g_pa_pool      = internal global [65536 x i8] zeroinitializer, align 1
+@g_pa_pool_off  = internal global i64 0, align 8
 
 ; CLI option strings
 @.str_smp       = private unnamed_addr constant [6 x i8] c"--smp\00", align 1
@@ -250,6 +262,123 @@ entry:
 }
 
 ; ============================================================================
+; 4b. TCP Socket HAL (Darwin BSD Sockets)
+; ============================================================================
+
+define i32 @hal_tcp_listen(i32 %port) {
+entry:
+  ; socket(AF_INET=2, SOCK_STREAM=1, 0)
+  %fd = call i32 @socket(i32 2, i32 1, i32 0)
+  %bad_fd = icmp slt i32 %fd, 0
+  br i1 %bad_fd, label %fail_ret, label %set_reuse
+
+set_reuse:
+  %one = alloca i32, align 4
+  store i32 1, ptr %one, align 4
+  ; SOL_SOCKET=0xffff (65535), SO_REUSEADDR=0x0004 (4)
+  %sr = call i32 @setsockopt(i32 %fd, i32 65535, i32 4, ptr %one, i32 4)
+  ; Build macOS struct sockaddr_in (16 bytes):
+  ;   [0]=sin_len(16), [1]=sin_family(2), [2..3]=htons(port), [4..15]=0
+  %sa = alloca [16 x i8], align 4
+  store i64 0, ptr %sa, align 4
+  %sa8 = getelementptr i8, ptr %sa, i64 8
+  store i64 0, ptr %sa8, align 4
+  store i8 16, ptr %sa, align 1
+  %sa1 = getelementptr i8, ptr %sa, i64 1
+  store i8 2, ptr %sa1, align 1
+  %p_hi32 = lshr i32 %port, 8
+  %p_hi = trunc i32 %p_hi32 to i8
+  %p_lo = trunc i32 %port to i8
+  %sa2 = getelementptr i8, ptr %sa, i64 2
+  %sa3 = getelementptr i8, ptr %sa, i64 3
+  store i8 %p_hi, ptr %sa2, align 1
+  store i8 %p_lo, ptr %sa3, align 1
+
+  %brc = call i32 @bind(i32 %fd, ptr %sa, i32 16)
+  %bad_bind = icmp slt i32 %brc, 0
+  br i1 %bad_bind, label %close_fail, label %do_listen
+
+do_listen:
+  %lrc = call i32 @listen(i32 %fd, i32 128)
+  %bad_listen = icmp slt i32 %lrc, 0
+  br i1 %bad_listen, label %close_fail, label %ok
+
+ok:
+  ret i32 %fd
+
+close_fail:
+  %crc = call i32 @close(i32 %fd)
+  br label %fail_ret
+
+fail_ret:
+  ret i32 -1
+}
+
+define i32 @hal_tcp_accept(i32 %listen_fd) {
+entry:
+  %cfd = call i32 @accept(i32 %listen_fd, ptr null, ptr null)
+  %ok = icmp sge i32 %cfd, 0
+  br i1 %ok, label %set_nosigpipe, label %ret_fd
+
+set_nosigpipe:
+  ; Prevent SIGPIPE when client disconnects mid-send: SO_NOSIGPIPE = 0x1022 (4130)
+  %one = alloca i32, align 4
+  store i32 1, ptr %one, align 4
+  %sr = call i32 @setsockopt(i32 %cfd, i32 65535, i32 4130, ptr %one, i32 4)
+  br label %ret_fd
+
+ret_fd:
+  ret i32 %cfd
+}
+
+define i64 @hal_tcp_recv(i32 %fd, ptr %buf, i64 %len) {
+entry:
+  %n = call i64 @recv(i32 %fd, ptr %buf, i64 %len, i32 0)
+  ret i64 %n
+}
+
+define i64 @hal_tcp_send(i32 %fd, ptr %buf, i64 %len) {
+entry:
+  %nonpos = icmp sle i64 %len, 0
+  br i1 %nonpos, label %ret_zero, label %loop
+
+ret_zero:
+  ret i64 0
+
+loop:
+  %sent = phi i64 [ 0, %entry ], [ %sent2, %cont ]
+  %rem = sub i64 %len, %sent
+  %p = getelementptr i8, ptr %buf, i64 %sent
+  %n = call i64 @send(i32 %fd, ptr %p, i64 %rem, i32 0)
+  %err = icmp sle i64 %n, 0
+  br i1 %err, label %fail, label %cont
+
+cont:
+  %sent2 = add i64 %sent, %n
+  %more = icmp slt i64 %sent2, %len
+  br i1 %more, label %loop, label %done
+
+done:
+  ret i64 %sent2
+
+fail:
+  ret i64 -1
+}
+
+define void @hal_tcp_close(i32 %fd) {
+entry:
+  %ok = icmp sge i32 %fd, 0
+  br i1 %ok, label %do_close, label %done
+
+do_close:
+  %rc = call i32 @close(i32 %fd)
+  br label %done
+
+done:
+  ret void
+}
+
+; ============================================================================
 ; 5. Internal String & File Helpers (Pure LLVM IR)
 ; ============================================================================
 
@@ -404,8 +533,103 @@ done:
   ret void
 }
 
-; ============================================================================
-; 6. Host CLI Entry Point (@main)
+; Check if C string ends with ".beam"
+define internal i1 @host_ends_with_beam(ptr %name, i64 %len) {
+entry:
+  %gt5 = icmp ugt i64 %len, 5
+  br i1 %gt5, label %chk, label %no
+
+chk:
+  %off = sub i64 %len, 5
+  %p0 = getelementptr i8, ptr %name, i64 %off
+  %p1 = getelementptr i8, ptr %p0, i64 1
+  %p2 = getelementptr i8, ptr %p0, i64 2
+  %p3 = getelementptr i8, ptr %p0, i64 3
+  %p4 = getelementptr i8, ptr %p0, i64 4
+  %c0 = load i8, ptr %p0, align 1
+  %c1 = load i8, ptr %p1, align 1
+  %c2 = load i8, ptr %p2, align 1
+  %c3 = load i8, ptr %p3, align 1
+  %c4 = load i8, ptr %p4, align 1
+  %m0 = icmp eq i8 %c0, 46  ; '.'
+  %m1 = icmp eq i8 %c1, 98  ; 'b'
+  %m2 = icmp eq i8 %c2, 101 ; 'e'
+  %m3 = icmp eq i8 %c3, 97  ; 'a'
+  %m4 = icmp eq i8 %c4, 109 ; 'm'
+  %a01 = and i1 %m0, %m1
+  %a23 = and i1 %m2, %m3
+  %a03 = and i1 %a01, %a23
+  %all = and i1 %a03, %m4
+  ret i1 %all
+
+no:
+  ret i1 false
+}
+
+; Scan directory for *.beam files and append full paths to %files[0..63]
+define internal void @host_scan_pa_dir(ptr %dir, ptr %files, ptr %num_files_ptr) {
+entry:
+  %dp = call ptr @opendir(ptr %dir)
+  %is_null = icmp eq ptr %dp, null
+  br i1 %is_null, label %done, label %prep
+
+prep:
+  %dir_len = call i64 @host_strlen(ptr %dir)
+  br label %loop
+
+loop:
+  %ent = call ptr @readdir(ptr %dp)
+  %eof = icmp eq ptr %ent, null
+  br i1 %eof, label %close_dir, label %check_ent
+
+check_ent:
+  ; macOS arm64 struct dirent: d_namlen at +18 (u16), d_name at +21
+  %nlen_p = getelementptr i8, ptr %ent, i64 18
+  %nlen16 = load i16, ptr %nlen_p, align 1
+  %nlen = zext i16 %nlen16 to i64
+  %dname = getelementptr i8, ptr %ent, i64 21
+  %is_beam = call i1 @host_ends_with_beam(ptr %dname, i64 %nlen)
+  br i1 %is_beam, label %add_entry, label %loop
+
+add_entry:
+  %nf = load i64, ptr %num_files_ptr, align 8
+  %has_slot = icmp slt i64 %nf, 64
+  br i1 %has_slot, label %alloc_path, label %loop
+
+alloc_path:
+  ; need dir_len + 1 ('/') + nlen + 1 ('\0') bytes in @g_pa_pool
+  %need1 = add i64 %dir_len, %nlen
+  %need = add i64 %need1, 2
+  %poff = load i64, ptr @g_pa_pool_off, align 8
+  %new_off = add i64 %poff, %need
+  %fits = icmp ule i64 %new_off, 65536
+  br i1 %fits, label %build_path, label %loop
+
+build_path:
+  store i64 %new_off, ptr @g_pa_pool_off, align 8
+  %dst = getelementptr [65536 x i8], ptr @g_pa_pool, i64 0, i64 %poff
+  call void @host_memcpy(ptr %dst, ptr %dir, i64 %dir_len)
+  %slash_p = getelementptr i8, ptr %dst, i64 %dir_len
+  store i8 47, ptr %slash_p, align 1 ; '/'
+  %name_off = add i64 %dir_len, 1
+  %name_dst = getelementptr i8, ptr %dst, i64 %name_off
+  call void @host_memcpy(ptr %name_dst, ptr %dname, i64 %nlen)
+  %nul_off = add i64 %name_off, %nlen
+  %nul_p = getelementptr i8, ptr %dst, i64 %nul_off
+  store i8 0, ptr %nul_p, align 1
+  %fslot = getelementptr [64 x ptr], ptr %files, i64 0, i64 %nf
+  store ptr %dst, ptr %fslot, align 8
+  %nf2 = add i64 %nf, 1
+  store i64 %nf2, ptr %num_files_ptr, align 8
+  br label %loop
+
+close_dir:
+  %crc = call i32 @closedir(ptr %dp)
+  br label %done
+
+done:
+  ret void
+}
 ; ============================================================================
 
 define i32 @main(i32 %argc, ptr %argv) {
@@ -508,7 +732,18 @@ do_s:
 
 chk_pa:
   %is_pa = call i1 @host_streq(ptr %arg, ptr @.str_pa)
-  br i1 %is_pa, label %arg_next_2, label %handle_file
+  br i1 %is_pa, label %handle_pa, label %handle_file
+
+handle_pa:
+  %pa_p1 = add i64 %idx, 1
+  %pa_has = icmp slt i64 %pa_p1, %argc64
+  br i1 %pa_has, label %do_pa, label %arg_next_1
+
+do_pa:
+  %pa_vp = getelementptr ptr, ptr %argv, i64 %pa_p1
+  %pa_dir = load ptr, ptr %pa_vp, align 8
+  call void @host_scan_pa_dir(ptr %pa_dir, ptr %files, ptr %num_files_ptr)
+  br label %arg_next_2
 
 handle_file:
   %nf = load i64, ptr %num_files_ptr, align 8
