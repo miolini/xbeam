@@ -298,6 +298,7 @@ declare i32  @hal_tcp_listen(i32 %port)                   ; bind 0.0.0.0:%port +
 declare i32  @hal_tcp_accept(i32 %listen_fd)              ; accept connection; client fd or -1
 declare i64  @hal_tcp_recv(i32 %fd, ptr %buf, i64 %len)   ; read up to %len bytes; >0 bytes, 0=EOF, -1=error
 declare i64  @hal_tcp_send(i32 %fd, ptr %buf, i64 %len)   ; write all %len bytes; bytes written or -1
+declare i32  @hal_tcp_poll_read(i32 %fd, i32 %timeout_ms) ; poll POLLIN: 1=readable/HUP, 0=timeout, -1=error
 declare void @hal_tcp_close(i32 %fd)
 ```
 

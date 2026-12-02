@@ -48,6 +48,7 @@ declare i32  @hal_tcp_accept(i32)
 declare i64  @hal_tcp_recv(i32, ptr, i64)
 declare i64  @hal_tcp_send(i32, ptr, i64)
 declare void @hal_tcp_close(i32)
+declare i32  @hal_tcp_poll_read(i32, i32)
 declare i64  @jit_is_enabled()
 
 declare ptr  @beam_find_export(i64, i64, i64)
@@ -3695,6 +3696,21 @@ c_tacc:
 b_tcp_accept:
   %ta_fd64 = ashr i64 %a0, 4
   %ta_fd32 = trunc i64 %ta_fd64 to i32
+  %ta_has_to = icmp eq i64 %arity, 2
+  br i1 %ta_has_to, label %b_tcp_acc_chk_inf, label %b_tcp_acc_do
+b_tcp_acc_chk_inf:
+  %ta_is_inf = icmp eq i64 %a1, 1163 ; 'infinity'
+  br i1 %ta_is_inf, label %b_tcp_acc_do, label %b_tcp_acc_poll
+b_tcp_acc_poll:
+  %ta_to64 = ashr i64 %a1, 4
+  %ta_to32 = trunc i64 %ta_to64 to i32
+  %ta_pr = call i32 @hal_tcp_poll_read(i32 %ta_fd32, i32 %ta_to32)
+  %ta_pr_zero = icmp eq i32 %ta_pr, 0
+  br i1 %ta_pr_zero, label %tcp_err_timeout, label %b_tcp_acc_pr_ok
+b_tcp_acc_pr_ok:
+  %ta_pr_neg = icmp slt i32 %ta_pr, 0
+  br i1 %ta_pr_neg, label %tcp_err_closed, label %b_tcp_acc_do
+b_tcp_acc_do:
   %ta_cfd32 = call i32 @hal_tcp_accept(i32 %ta_fd32)
   %tcpa_ok = icmp sge i32 %ta_cfd32, 0
   br i1 %tcpa_ok, label %b_tcp_acc_ok, label %tcp_err_closed
@@ -3711,6 +3727,21 @@ c_trecv:
 b_tcp_recv:
   %tr_fd64 = ashr i64 %a0, 4
   %tr_fd32 = trunc i64 %tr_fd64 to i32
+  %tr_has_to = icmp eq i64 %arity, 3
+  br i1 %tr_has_to, label %b_tcp_recv_chk_inf, label %b_tcp_recv_do
+b_tcp_recv_chk_inf:
+  %tr_is_inf = icmp eq i64 %a2, 1163 ; 'infinity'
+  br i1 %tr_is_inf, label %b_tcp_recv_do, label %b_tcp_recv_poll
+b_tcp_recv_poll:
+  %tr_to64 = ashr i64 %a2, 4
+  %tr_to32 = trunc i64 %tr_to64 to i32
+  %tr_pr = call i32 @hal_tcp_poll_read(i32 %tr_fd32, i32 %tr_to32)
+  %tr_pr_zero = icmp eq i32 %tr_pr, 0
+  br i1 %tr_pr_zero, label %tcp_err_timeout, label %b_tcp_recv_pr_ok
+b_tcp_recv_pr_ok:
+  %tr_pr_neg = icmp slt i32 %tr_pr, 0
+  br i1 %tr_pr_neg, label %tcp_err_closed, label %b_tcp_recv_do
+b_tcp_recv_do:
   %tr_req = ashr i64 %a1, 4
   %tr_is0 = icmp sle i64 %tr_req, 0
   %tr_len = select i1 %tr_is0, i64 8192, i64 %tr_req
@@ -3760,6 +3791,11 @@ tcp_err_closed:
   %cl_atom = call i64 @atom_intern(ptr @.s_closed, i64 6)
   %cl_tup = call i64 @make_tuple2(ptr %proc, i64 203, i64 %cl_atom)
   ret i64 %cl_tup
+
+tcp_err_timeout:
+  ; ATOM_ERROR = 203, ATOM_TIMEOUT = 1227 ((19<<6)|11)
+  %to_tup = call i64 @make_tuple2(ptr %proc, i64 203, i64 1227)
+  ret i64 %to_tup
 
 ; =============================================================================
 ; Module: binary

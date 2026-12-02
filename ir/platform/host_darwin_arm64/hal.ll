@@ -31,6 +31,7 @@ declare i32  @listen(i32, i32)
 declare i32  @accept(i32, ptr, ptr)
 declare i64  @recv(i32, ptr, i64, i32)
 declare i64  @send(i32, ptr, i64, i32)
+declare i32  @poll(ptr, i32, i32)
 declare ptr  @opendir(ptr)
 declare ptr  @readdir(ptr)
 declare i32  @closedir(ptr)
@@ -378,6 +379,38 @@ do_close:
 
 done:
   ret void
+}
+
+; Non-blocking/timed readiness check: returns 1 if readable/HUP, 0 on timeout, -1 on error
+define i32 @hal_tcp_poll_read(i32 %fd, i32 %timeout_ms) {
+entry:
+  %bad = icmp slt i32 %fd, 0
+  br i1 %bad, label %err, label %do_poll
+
+do_poll:
+  ; struct pollfd { int fd; short events; short revents; } (8 bytes)
+  %pfd = alloca [8 x i8], align 4
+  store i32 %fd, ptr %pfd, align 4
+  %ev_p = getelementptr i8, ptr %pfd, i64 4
+  store i16 1, ptr %ev_p, align 2 ; POLLIN = 0x0001
+  %rev_p = getelementptr i8, ptr %pfd, i64 6
+  store i16 0, ptr %rev_p, align 2
+  %rc = call i32 @poll(ptr %pfd, i32 1, i32 %timeout_ms)
+  %pos = icmp sgt i32 %rc, 0
+  br i1 %pos, label %ready, label %chk_zero
+
+ready:
+  ret i32 1
+
+chk_zero:
+  %is0 = icmp eq i32 %rc, 0
+  br i1 %is0, label %timeout, label %err
+
+timeout:
+  ret i32 0
+
+err:
+  ret i32 -1
 }
 
 ; ============================================================================

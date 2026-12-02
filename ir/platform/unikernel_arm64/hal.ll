@@ -707,6 +707,11 @@ entry:
   ret void
 }
 
+define i32 @hal_tcp_poll_read(i32 %fd, i32 %timeout_ms) {
+entry:
+  ret i32 -1
+}
+
 define ptr @hal_find_and_load_beam(ptr %mod_name, i64 %mod_len, ptr %out_len) {
 entry:
   %nz = icmp ne ptr %out_len, null

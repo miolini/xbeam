@@ -2,6 +2,7 @@
 build/
 examples/phoenix_hello/ebin/
 examples/openriak/ebin/
+examples/rabbitmq/ebin/
 *.o
 *.bc
 *.s

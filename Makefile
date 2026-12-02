@@ -53,7 +53,7 @@ QEMU_X86_FLAGS := -M q35 -smp 4,sockets=2,cores=2 -m 512M \
 	-numa node,nodeid=0,cpus=0-1,memdev=m0 -numa node,nodeid=1,cpus=2-3,memdev=m1 \
 	-nic none -nographic -monitor none
 
-.PHONY: all host unikernel-arm64 unikernel-x86_64 phoenix-hello openriak test-host test-arm64 test-x86_64 test-phoenix test-openriak test-otp test-otp-suites verify-pure-ir clean
+.PHONY: all host unikernel-arm64 unikernel-x86_64 phoenix-hello openriak rabbitmq test-host test-arm64 test-x86_64 test-phoenix test-openriak test-rabbitmq test-otp test-otp-suites verify-pure-ir clean
 
 all: verify-pure-ir host unikernel-arm64 unikernel-x86_64
 
@@ -205,6 +205,26 @@ test-openriak: openriak
 		ERLC=$(ERLC) XBEAM=$(HOST_BIN) tests/run_openriak_test.sh; \
 	else \
 		echo "tests/run_openriak_test.sh not found yet."; exit 1; \
+	fi
+
+# ---------------------------------------------------------------------------
+# RabbitMQ (AMQP 0-9-1 Broker + Management HTTP API running natively on xbeam)
+# ---------------------------------------------------------------------------
+RABBITMQ_DIR  := examples/rabbitmq
+RABBITMQ_EBIN := $(RABBITMQ_DIR)/ebin
+
+rabbitmq: host
+	@mkdir -p $(RABBITMQ_EBIN)
+	@echo "==> Compiling RabbitMQ broker with erlc..."
+	$(ERLC) -o $(RABBITMQ_EBIN) $(RABBITMQ_DIR)/src/*.erl
+	@echo "==> Compiled RabbitMQ into $(RABBITMQ_EBIN)"
+
+test-rabbitmq: rabbitmq
+	@if [ -x tests/run_rabbitmq_test.sh ]; then \
+		OTP_KERNEL_EBIN=$(OTP_KERNEL_EBIN) OTP_STDLIB_EBIN=$(OTP_STDLIB_EBIN) \
+		ERLC=$(ERLC) XBEAM=$(HOST_BIN) tests/run_rabbitmq_test.sh; \
+	else \
+		echo "tests/run_rabbitmq_test.sh not found yet."; exit 1; \
 	fi
 
 clean:

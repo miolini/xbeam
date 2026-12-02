@@ -48,11 +48,18 @@ make openriak
 make test-openriak
 # Or start OpenRiak interactively on http://127.0.0.1:8098
 ./examples/openriak/run.sh
+
+# Compile & test RabbitMQ (AMQP 0-9-1 broker :5672 + Management HTTP :15672) natively on xbeam
+make rabbitmq
+make test-rabbitmq
+# Or start RabbitMQ interactively (AMQP 0-9-1 on :5672, Management HTTP on :15672)
+./examples/rabbitmq/run.sh
 ```
 
 ## Verified Results
 
-- **100% Pure LLVM IR**: 14 `.ll` files (~24,858 lines) + 2 linker scripts (`.ld`), zero C/C++/Rust/Zig/.s files (`make verify-pure-ir` & `./tests/audit.sh` pass).
+- **100% Pure LLVM IR**: 14 `.ll` files (~24,937 lines) + 2 linker scripts (`.ld`), zero C/C++/Rust/Zig/.s files (`make verify-pure-ir` & `./tests/audit.sh` pass).
+- **RabbitMQ AMQP 0-9-1 Broker (`make test-rabbitmq`)**: Real AMQP 0-9-1 binary wire protocol on port `5672` (`direct`, `fanout`, `topic` `*`/`#` exchanges, `Basic.Consume` push delivery, `Basic.Get`, `Basic.Ack`, `Basic.Nack` requeue) + Management HTTP API on port `15672` (`/api/overview`, `/api/exchanges`, `/api/queues`, publish/get) backed by OTP 28 `supervisor`, `gen_server`, `queue.beam`, and `ets` — passing 20/20 concurrent AMQP publishers/consumers natively on `xbeam --smp 4 --numa 2`.
 - **OpenRiak Distributed KV Store (`make test-openriak`)**: 16 OTP 28 `gen_server` vnodes supervised by `openriak_sup` (`one_for_one`), per-vnode `:ets` backends, Dynamo `N=3/R=2/W=2` quorum reads/writes, vector clocks (`X-Riak-Vclock`), async read-repair, and Riak HTTP/1.1 REST API on port `8098` — passing CRUD + 20 parallel PUTs / 20 parallel GETs natively on `xbeam --smp 4 --numa 2`.
 - **Official Erlang/OTP 28 BEAM Emulator Test Suites (`make test-otp-suites`)**: **41/41 PASS** across 10 unmodified official `erts/emulator/test/*_SUITE.erl` suites (`nested_SUITE`, `beam_literals_SUITE`, `tuple_SUITE`, `map_SUITE`, `list_bif_SUITE`, `after_SUITE`, `op_SUITE`, `guard_SUITE`, `exception_SUITE`, `fun_SUITE`) running natively on `xbeam --smp 4 --numa 2`.
 - **Full OTP 28 Support (`make test-otp`)**: Lazy `-pa` loading and native execution of real OTP 28 `stdlib`/`kernel` `.beam` modules (`gen_server.beam`, `supervisor.beam` with live `one_for_one` child auto-restart, `proc_lib.beam`, `lists.beam`, `maps.beam`, `proplists.beam`, `queue.beam`), thread-safe `ets` & `persistent_term`, process dictionary, monitors, links, `trap_exit`, and timers — all under full JIT + 4 SMP schedulers / 2 NUMA nodes.

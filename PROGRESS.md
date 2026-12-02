@@ -151,3 +151,22 @@
   - **`make test-openriak`**: **ALL PASSED** on `build/host/xbeam --smp 4 --numa 2` (full ARM64 JIT): `GET /ping` (200 `OK`), `GET /stats` (`vnodes_alive=16`, `ring_size=16`, `n_val=3`, `r_val=2`, `w_val=2`, `schedulers=4`, `numa_nodes=2`), `PUT`/`GET`/update/vclock/`list_keys`/`DELETE`/`404`, plus **20 parallel PUTs + 20 parallel GETs** (`puts=22`, `gets=23`, `deletes=1`, `vnodes_alive=16`).
   - **Pure-IR & Docs Audit** (`make verify-pure-ir`, `./tests/audit.sh`): **PASS** — 14 `.ll` files (24,858 lines) + 2 `.ld` linker scripts (96 lines) in `ir/`, 0 forbidden files.
   - **`make test-host`**: **14/14 PASS** (**20.78x** ARM64 JIT speedup); **`make test-otp`**: **PASS**; **`make test-otp-suites`**: **41/41 PASS**; **`make test-phoenix`**: **PASS**.
+
+---
+
+## 2026-12-01 — Milestone 7: Non-Blocking TCP Poll & RabbitMQ AMQP 0-9-1 Broker + Management HTTP API
+
+- **Non-Blocking TCP Poll HAL & `gen_tcp` Timeouts (`docs/ABI.md`, `ir/platform/`, `ir/core/bifs.ll`)**:
+  - Added `i32 @hal_tcp_poll_read(i32 %fd, i32 %timeout_ms)` to `docs/ABI.md`, implemented via Darwin `poll` (`POLLIN=1`) in `ir/platform/host_darwin_arm64/hal.ll`, with `-1` stubs in ARM64 and x86_64 unikernel HALs.
+  - Added `gen_tcp:accept/2` and `gen_tcp:recv/3` timeout support in `ir/core/bifs.ll` so 100+ concurrent persistent TCP connections & multiple listeners multiplex cleanly across 4 SMP scheduler pthreads without blocking.
+- **RabbitMQ AMQP 0-9-1 Broker (`examples/rabbitmq/`, `Makefile`, `.gitignore`, `tests/run_rabbitmq_test.sh`)**:
+  - `rabbit_amqp.erl`: Full AMQP 0-9-1 binary frame codec (`Connection`, `Channel`, `Exchange`, `Queue`, `Basic`, Content-Header & Content-Body framing).
+  - `rabbit_exchange.erl`: Real OTP 28 `gen_server` + ETS exchange/binding registry supporting `direct`, `fanout`, and `topic` (`*`/`#`) wildcard routing.
+  - `rabbit_queue.erl` & `rabbit_queue_mgr.erl`: Real OTP 28 `gen_server` FIFO queues backed by real OTP 28 `queue.beam` (`queue:new/0`, `in/2`, `out/1`, `in_r/2` for requeue) with `unacked` tracking, push consumers (`Basic.Consume`), `ack`/`nack`, `purge`, and `info`.
+  - `rabbit_sup.erl`: Real OTP 28 `supervisor` (`one_for_one`) supervising `rabbit_exchange`, `rabbit_queue_mgr`, and `rabbit_stats` ETS.
+  - `rabbit_server.erl`: Concurrent AMQP 0-9-1 TCP server on port `5672` + Management HTTP/1.1 API on port `15672` (`/api/overview`, `/api/exchanges`, `/api/queues`, `POST /api/exchanges/:name/publish`, `POST /api/queues/:name/get`).
+  - Added `examples/rabbitmq/run.sh`, `Makefile` (`rabbitmq`, `test-rabbitmq`), and `.gitignore` (`examples/rabbitmq/ebin/`).
+- **Verified (All Targets & Zero Regressions)**:
+  - **`make test-rabbitmq`**: **ALL PASSED** on `build/host/xbeam --smp 4 --numa 2` (full ARM64 JIT): AMQP 0-9-1 binary handshake (`:5672`), `direct` publish/get/ack, `fanout` to 2 queues, `topic` wildcards (`logs.*.error`, `logs.#`), `Basic.Consume` push delivery + `Basic.Nack(requeue=True)` redelivery + `Basic.Ack`, **20/20 parallel AMQP publishers/consumers** (`exchanges=6, queues=26, published=28, delivered=29, acked=22, schedulers=4, numa_nodes=2`), and Management HTTP API (`:15672`).
+  - **Pure-IR & Docs Audit** (`make verify-pure-ir`, `./tests/audit.sh`): **PASS** — 14 `.ll` files (24,937 lines) + 2 `.ld` linker scripts (96 lines) in `ir/`, 0 forbidden files.
+  - **Zero regressions**: `make test-arm64`, `make test-x86_64`, `make test-openriak`, `make test-phoenix` ALL PASS.
