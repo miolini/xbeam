@@ -118,9 +118,9 @@ eq:
 @g_atom_lock  = internal global i64 0, align 8
 @g_atom_count = internal global i64 0, align 8
 @g_atom_inited = internal global i64 0, align 8
-@g_atom_ptrs  = internal global [4096 x ptr] zeroinitializer, align 8
-@g_atom_lens  = internal global [4096 x i64] zeroinitializer, align 8
-@g_atom_pool  = internal global [131072 x i8] zeroinitializer, align 8
+@g_atom_ptrs  = internal global [65536 x ptr] zeroinitializer, align 8
+@g_atom_lens  = internal global [65536 x i64] zeroinitializer, align 8
+@g_atom_pool  = internal global [1048576 x i8] zeroinitializer, align 8
 @g_atom_pool_pos = internal global i64 0, align 8
 
 ; Well-known atom strings (indices 0..25 per docs/ABI.md section 2.5)
@@ -215,12 +215,12 @@ search:
   %cmp = icmp slt i64 %i, %count
   br i1 %cmp, label %check_len, label %insert
 check_len:
-  %lp = getelementptr [4096 x i64], ptr @g_atom_lens, i64 0, i64 %i
+  %lp = getelementptr [65536 x i64], ptr @g_atom_lens, i64 0, i64 %i
   %alen = load i64, ptr %lp, align 8
   %len_eq = icmp eq i64 %alen, %len
   br i1 %len_eq, label %check_bytes, label %search_next
 check_bytes:
-  %pp = getelementptr [4096 x ptr], ptr @g_atom_ptrs, i64 0, i64 %i
+  %pp = getelementptr [65536 x ptr], ptr @g_atom_ptrs, i64 0, i64 %i
   %aptr = load ptr, ptr %pp, align 8
   %mc = call i64 @xbeam_memcmp(ptr %aptr, ptr %utf8, i64 %len)
   %beq = icmp eq i64 %mc, 0
@@ -234,16 +234,16 @@ found:
   %tag_f = or i64 %shl_f, 11
   ret i64 %tag_f
 insert:
-  %full = icmp sge i64 %count, 4096
+  %full = icmp sge i64 %count, 65536
   br i1 %full, label %overflow, label %alloc_str
 alloc_str:
   %pos = load i64, ptr @g_atom_pool_pos, align 8
   %need = add i64 %len, 1
   %new_pos = add i64 %pos, %need
-  %pool_full = icmp sgt i64 %new_pos, 131072
+  %pool_full = icmp sgt i64 %new_pos, 1048576
   br i1 %pool_full, label %alloc_page_str, label %use_pool
 use_pool:
-  %dst_pool = getelementptr [131072 x i8], ptr @g_atom_pool, i64 0, i64 %pos
+  %dst_pool = getelementptr [1048576 x i8], ptr @g_atom_pool, i64 0, i64 %pos
   store i64 %new_pos, ptr @g_atom_pool_pos, align 8
   br label %copy_str
 alloc_page_str:
@@ -254,9 +254,9 @@ copy_str:
   call void @xbeam_memcpy(ptr %dst, ptr %utf8, i64 %len)
   %nul = getelementptr i8, ptr %dst, i64 %len
   store i8 0, ptr %nul, align 1
-  %pp_new = getelementptr [4096 x ptr], ptr @g_atom_ptrs, i64 0, i64 %count
+  %pp_new = getelementptr [65536 x ptr], ptr @g_atom_ptrs, i64 0, i64 %count
   store ptr %dst, ptr %pp_new, align 8
-  %lp_new = getelementptr [4096 x i64], ptr @g_atom_lens, i64 0, i64 %count
+  %lp_new = getelementptr [65536 x i64], ptr @g_atom_lens, i64 0, i64 %count
   store i64 %len, ptr %lp_new, align 8
   %next_count = add i64 %count, 1
   store i64 %next_count, ptr @g_atom_count, align 8
@@ -276,12 +276,12 @@ entry:
   %oob = icmp uge i64 %idx, %count
   br i1 %oob, label %bad, label %ok
 ok:
-  %pp = getelementptr [4096 x ptr], ptr @g_atom_ptrs, i64 0, i64 %idx
+  %pp = getelementptr [65536 x ptr], ptr @g_atom_ptrs, i64 0, i64 %idx
   %aptr = load ptr, ptr %pp, align 8
   %has_out = icmp ne ptr %out_len, null
   br i1 %has_out, label %store_len, label %ret_ptr
 store_len:
-  %lp = getelementptr [4096 x i64], ptr @g_atom_lens, i64 0, i64 %idx
+  %lp = getelementptr [65536 x i64], ptr @g_atom_lens, i64 0, i64 %idx
   %alen = load i64, ptr %lp, align 8
   store i64 %alen, ptr %out_len, align 8
   br label %ret_ptr
@@ -925,7 +925,7 @@ tup_eq_cont:
   br label %tup_eq_loop
 chk_float:
   %is_f = icmp eq i64 %st, 24
-  br i1 %is_f, label %eq_float, label %chk_other
+  br i1 %is_f, label %eq_float, label %chk_map
 eq_float:
   %fap = getelementptr i64, ptr %ba, i64 1
   %fbp = getelementptr i64, ptr %bb, i64 1
@@ -934,6 +934,37 @@ eq_float:
   %feq = icmp eq i64 %fa, %fb
   %fr = zext i1 %feq to i64
   ret i64 %fr
+chk_map:
+  %is_mp = icmp eq i64 %st, 44
+  br i1 %is_mp, label %eq_map, label %chk_other
+eq_map:
+  %msz_p = getelementptr i64, ptr %ba, i64 1
+  %msz = load i64, ptr %msz_p, align 8
+  %mv_out = alloca i64, align 8
+  br label %map_eq_loop
+map_eq_loop:
+  %mi = phi i64 [ 0, %eq_map ], [ %mi_n, %map_eq_cont ]
+  %mcmp = icmp slt i64 %mi, %msz
+  br i1 %mcmp, label %map_eq_body, label %yes
+map_eq_body:
+  %mko = add i64 2, %mi
+  %mvb = add i64 2, %msz
+  %mvo = add i64 %mvb, %mi
+  %mkp = getelementptr i64, ptr %ba, i64 %mko
+  %mvp = getelementptr i64, ptr %ba, i64 %mvo
+  %mk = load i64, ptr %mkp, align 8
+  %mv = load i64, ptr %mvp, align 8
+  %mhit = call i64 @term_map_get(i64 %b, i64 %mk, ptr %mv_out)
+  %mhok = icmp ne i64 %mhit, 0
+  br i1 %mhok, label %map_eq_val, label %no
+map_eq_val:
+  %mv2 = load i64, ptr %mv_out, align 8
+  %mveq = call i64 @term_eq_exact(i64 %mv, i64 %mv2)
+  %mvok = icmp ne i64 %mveq, 0
+  br i1 %mvok, label %map_eq_cont, label %no
+map_eq_cont:
+  %mi_n = add i64 %mi, 1
+  br label %map_eq_loop
 chk_other:
   %c = call i64 @term_compare(i64 %a, i64 %b)
   %ceq = icmp eq i64 %c, 0

@@ -893,18 +893,32 @@ entry:
   ret void
 }
 
-; Emit fail branch: if fail_label != 0 -> b fail_label; else exit
+; Emit fail branch: if fail_label != 0 -> clear proc->exc_class/reason and b fail_label; else exit
 define internal void @arm64_emit_fail_branch(ptr %jb, i64 %fail_label) {
 entry:
   %has_lbl = icmp ne i64 %fail_label, 0
   br i1 %has_lbl, label %to_lbl, label %to_exit
 
 to_lbl:
+  call void @arm64_emit_movz(ptr %jb, i32 9, i32 0, i32 0)
+  call void @arm64_emit_str(ptr %jb, i32 9, i32 19, i32 128)
+  call void @arm64_emit_str(ptr %jb, i32 9, i32 19, i32 136)
   call void @arm64_emit_b_label(ptr %jb, i64 %fail_label)
   ret void
 
 to_exit:
   call void @arm64_emit_b_fixed(ptr %jb, i64 56)
+  ret void
+}
+
+; Emit check after BIF returning result in x0 (0 = error/guard-fail):
+; If x0 != 0 skip fail branch; else execute fail branch (clearing exc_class if fail_label != 0).
+define internal void @arm64_emit_bif_fail_check(ptr %jb, i64 %fail_label) {
+entry:
+  %has_lbl = icmp ne i64 %fail_label, 0
+  %skip_bytes = select i1 %has_lbl, i32 20, i32 8
+  call void @arm64_emit_cbnz(ptr %jb, i32 0, i32 %skip_bytes)
+  call void @arm64_emit_fail_branch(ptr %jb, i64 %fail_label)
   ret void
 }
 
@@ -1207,8 +1221,7 @@ op_bif1:
   call void @arm64_emit_mov_imm64(ptr %jb, i32 9, i64 %b1_fn_i)
   call void @arm64_emit_blr(ptr %jb, i32 9)
   call void @arm64_emit_sync_in(ptr %jb)
-  call void @arm64_emit_cbnz(ptr %jb, i32 0, i32 8)
-  call void @arm64_emit_fail_branch(ptr %jb, i64 %b1_fail)
+  call void @arm64_emit_bif_fail_check(ptr %jb, i64 %b1_fail)
   call void @arm64_emit_store_op(ptr %jb, ptr %op3, i32 0)
   br label %decode_loop
 
@@ -1234,8 +1247,7 @@ op_bif2:
   call void @arm64_emit_mov_imm64(ptr %jb, i32 9, i64 %b2_fn_i)
   call void @arm64_emit_blr(ptr %jb, i32 9)
   call void @arm64_emit_sync_in(ptr %jb)
-  call void @arm64_emit_cbnz(ptr %jb, i32 0, i32 8)
-  call void @arm64_emit_fail_branch(ptr %jb, i64 %b2_fail)
+  call void @arm64_emit_bif_fail_check(ptr %jb, i64 %b2_fail)
   call void @arm64_emit_store_op(ptr %jb, ptr %op4, i32 0)
   br label %decode_loop
 
@@ -1944,8 +1956,7 @@ op_gc_bif1:
   call void @arm64_emit_mov_imm64(ptr %jb, i32 9, i64 %gb1_fn_i)
   call void @arm64_emit_blr(ptr %jb, i32 9)
   call void @arm64_emit_sync_in(ptr %jb)
-  call void @arm64_emit_cbnz(ptr %jb, i32 0, i32 8)
-  call void @arm64_emit_fail_branch(ptr %jb, i64 %gb1_fail)
+  call void @arm64_emit_bif_fail_check(ptr %jb, i64 %gb1_fail)
   call void @arm64_emit_store_op(ptr %jb, ptr %op4, i32 0)
   br label %decode_loop
 
@@ -2041,8 +2052,7 @@ gb2_slow_call:
   call void @arm64_emit_mov_imm64(ptr %jb, i32 9, i64 %gb2_fn_i)
   call void @arm64_emit_blr(ptr %jb, i32 9)
   call void @arm64_emit_sync_in(ptr %jb)
-  call void @arm64_emit_cbnz(ptr %jb, i32 0, i32 8)
-  call void @arm64_emit_fail_branch(ptr %jb, i64 %gb2_fail)
+  call void @arm64_emit_bif_fail_check(ptr %jb, i64 %gb2_fail)
   ; .store:
   call void @arm64_patch_b_here(ptr %jb, i64 %gb2_done_br)
   call void @arm64_emit_store_op(ptr %jb, ptr %op5, i32 0)
@@ -2060,8 +2070,7 @@ gb2_generic:
   call void @arm64_emit_mov_imm64(ptr %jb, i32 9, i64 %gb2g_fn_i)
   call void @arm64_emit_blr(ptr %jb, i32 9)
   call void @arm64_emit_sync_in(ptr %jb)
-  call void @arm64_emit_cbnz(ptr %jb, i32 0, i32 8)
-  call void @arm64_emit_fail_branch(ptr %jb, i64 %gb2_fail)
+  call void @arm64_emit_bif_fail_check(ptr %jb, i64 %gb2_fail)
   call void @arm64_emit_store_op(ptr %jb, ptr %op5, i32 0)
   br label %decode_loop
 

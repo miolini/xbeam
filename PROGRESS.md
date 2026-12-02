@@ -218,3 +218,22 @@
 - **Verified (ALL 10 Targets Passing)**:
   - `./tests/audit.sh` & `make verify-pure-ir`: **PASS** — 14 `.ll` files (25,854 lines) + 2 `.ld` linker scripts (96 lines) in `ir/`, 0 forbidden files.
   - `make test-host` (**16/16 PASS**, **21.51x** ARM64 JIT speedup), `make test-otp`, `make test-otp-suites` (**50/50 PASS**), `make test-phoenix`, `make test-openriak`, `make test-rabbitmq`, `make bench-1m` (1M live procs + 2M msgs in `1246 ms`, `3.02M msgs/s`), `make test-arm64`, `make test-x86_64`: **ALL PASS**.
+
+---
+
+## 2026-12-01 — Milestone 10: File I/O, ETF, Crypto/Zlib, Hot Code Reload & 6 OSS Ecosystem Projects (Including Self-Hosting OTP 28 Compiler)
+
+- **File I/O HAL & Core VM Foundations (`docs/ABI.md`, `ir/platform/`, `ir/core/sys_bifs.ll`, `ir/core/{bifs,interp,loader,terms}.ll`, `ir/jit/`)**:
+  - Added 7 File I/O HAL functions (`@hal_file_{open,close,pread,pwrite,size,sync,delete}`) to `docs/ABI.md` and `ir/platform/host_darwin_arm64/hal.ll` (with unikernel stubs).
+  - Created `ir/core/sys_bifs.ll` (1,660 lines) in pure LLVM IR: `file` BIFs (`open/2`, `close/1`, `pread/3`, `pwrite/3`, `sync/1`, `delete/1`, `read_file/1`, `write_file/2`, `position/2`, `get_cwd/0`, `native_name_encoding/0`), ETF v131 `erlang:term_to_binary/1,2` & `binary_to_term/1`, RFC 3174 `crypto:hash(sha, Data)`, RFC 4648 `base64:encode/1` & `decode/1`, `erlang:md5/1`, RFC 1950/1951 `zlib:compress/1`, `init`, `os`, and `unicode`.
+  - Added `code:load_binary/3` live hot code reload, `spawn/1` & `spawn_link/1` & `spawn_monitor/1` & `spawn_opt/2`, `EXPORT_EXT (113)` lazy export funs, expanded atom table to 64K entries, OTP 28 bitstring opcodes (`bs_init_writable`, `bs_get_binary2`, `bs_skip_bits2`, `bs_test_tail2`, `bs_test_unit`), and fixed JIT↔interpreter tail-call CP preservation, exception propagation, and guard-BIF failure clearing (`ir/jit/{jit_core,jit_arm64,jit_x86_64}.ll`).
+- **6 New OSS Ecosystem Projects (`examples/`, `tests/`, `Makefile`, `.gitignore`)**:
+  1. **`examples/selfhost_compiler/` (`make test-selfhost-compiler`)**: Real OTP 28 `erl_scan:string/1` + `erl_parse:parse_form/1` + `compile:forms/2` + `code:load_binary/3` live hot code reload executing natively inside `xbeam` (`{ok,selfhost_verified,1,144,15,2,42,716,680}`, `JIT stats: enabled=1 arch=arm64 mods=8 funcs=69 entries=3042`; compiled `.beam` also verified on real OTP 28 `erl`).
+  2. **`examples/broadway_oban/` (`make test-broadway-oban`)**: Elixir Broadway demand-driven backpressure pipeline (`Producer` -> 4 `Processors` -> `Batcher`) + Oban job queue (`ETS`, `send_after` delayed jobs, backoff retries, dead-letter `discarded`) -> `{ok,broadway_oban_verified,100,10,28,2}`.
+  3. **`examples/ra_raft/` (`make test-ra-raft`)**: 3-node Raft consensus cluster (`ra_wal` on-disk WAL, `ra_node` leader election, quorum log replication, leader kill + automatic re-election, WAL disk recovery) -> `{ok,raft_verified,ra_n1,ra_n3,15}`.
+  4. **`examples/couchdb/` (`make test-couchdb`)**: Append-only on-disk `.couch` document DB on port `5984` (MVCC `_rev`, `409 Conflict`, `DELETE`/`404`, `_all_docs`, MapReduce `_view`, full server restart disk recovery).
+  5. **`examples/emqx_mqtt/` (`make test-emqx-mqtt`)**: MQTT 3.1.1 binary wire broker on port `1883` (`CONNECT`/`CONNACK`, `PUBLISH` QoS 0 & 1 + `PUBACK`, `RETAIN`, `+`/`#` wildcard topic-trie, `SUBSCRIBE`/`UNSUBSCRIBE`, `PINGREQ`/`PINGRESP`, 15 parallel clients).
+  6. **`examples/cowboy_ws/` (`make test-cowboy-ws`)**: HTTP/1.1 + RFC 6455 WebSocket server (exact SHA-1/Base64 `Sec-WebSocket-Accept`, masked text/binary frames, Ping/Pong, `/ws/:room` pubsub broadcast, Close).
+- **Verified (ALL 15 Targets Passing — 100%)**:
+  - **Pure-IR & Docs Audit** (`make verify-pure-ir`, `./tests/audit.sh`): **PASS** — 15 `.ll` files (28,749 lines) + 2 `.ld` linker scripts (96 lines) in `ir/`, 0 forbidden files.
+  - All 6 new OSS targets (`test-selfhost-compiler`, `test-broadway-oban`, `test-ra-raft`, `test-couchdb`, `test-emqx-mqtt`, `test-cowboy-ws`) + all 9 existing targets (`test-host` 16/16, `test-otp`, `test-otp-suites` 50/50, `test-phoenix`, `test-openriak`, `test-rabbitmq`, `test-arm64`, `test-x86_64`, `verify-pure-ir`): **ALL PASS**.

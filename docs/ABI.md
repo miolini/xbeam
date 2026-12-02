@@ -300,6 +300,16 @@ declare i64  @hal_tcp_recv(i32 %fd, ptr %buf, i64 %len)   ; read up to %len byte
 declare i64  @hal_tcp_send(i32 %fd, ptr %buf, i64 %len)   ; write all %len bytes; bytes written or -1
 declare i32  @hal_tcp_poll_read(i32 %fd, i32 %timeout_ms) ; poll POLLIN: 1=readable/HUP, 0=timeout, -1=error
 declare void @hal_tcp_close(i32 %fd)
+
+; File I/O (POSIX open/pread/pwrite/fsync/unlink on host; stubs returning -1 / void on bare-metal unikernels)
+; flags bitmask: bit 0 = read (1), bit 1 = write (2), bit 2 = create (4), bit 3 = trunc (8), bit 4 = append (16)
+declare i32  @hal_file_open(ptr %path, i64 %path_len, i32 %flags)         ; returns fd or -1
+declare void @hal_file_close(i32 %fd)
+declare i64  @hal_file_pread(i32 %fd, ptr %buf, i64 %len, i64 %offset)    ; bytes read, 0=EOF, or -1
+declare i64  @hal_file_pwrite(i32 %fd, ptr %buf, i64 %len, i64 %offset)   ; bytes written or -1
+declare i64  @hal_file_size(i32 %fd)                                      ; file size in bytes or -1
+declare i32  @hal_file_sync(i32 %fd)                                      ; fsync: 0 or -1
+declare i32  @hal_file_delete(ptr %path, i64 %path_len)                   ; unlink: 0 or -1
 ```
 
 ### 4.2 Core BEAM VM (`ir/core/`)

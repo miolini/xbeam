@@ -62,6 +62,8 @@ declare void @xbeam_memset(ptr, i8, i64)
 declare i64  @xbeam_memcmp(ptr, ptr, i64)
 declare i64  @jit_is_enabled()
 declare i64  @jit_compile_module(ptr)
+declare i64  @bif_is_native_override(i64, i64, i64)
+declare i64  @bif_dispatch(ptr, i64, i64, i64)
 
 ; Global module registry & permanent loader arena
 @g_modules_head = internal global ptr null, align 8
@@ -78,6 +80,21 @@ declare i64  @jit_compile_module(ptr)
 @.nl_code    = private unnamed_addr constant [4 x i8]  c"code"
 @.nl_ertsi   = private unnamed_addr constant [13 x i8] c"erts_internal"
 @.nl_logger  = private unnamed_addr constant [6 x i8]  c"logger"
+@.nl_file    = private unnamed_addr constant [4 x i8]  c"file"
+@.nl_crypto  = private unnamed_addr constant [6 x i8]  c"crypto"
+@.nl_base64  = private unnamed_addr constant [6 x i8]  c"base64"
+@.nl_init    = private unnamed_addr constant [4 x i8]  c"init"
+@.nl_os      = private unnamed_addr constant [2 x i8]  c"os"
+@.nl_zlib    = private unnamed_addr constant [4 x i8]  c"zlib"
+@.nl_unicode = private unnamed_addr constant [7 x i8]  c"unicode"
+@.nl_lists   = private unnamed_addr constant [5 x i8]  c"lists"
+@.nl_maps    = private unnamed_addr constant [4 x i8]  c"maps"
+
+; Synthetic 3-byte trampoline for spawn(Fun) / spawn_link(Fun) / spawn_monitor(Fun) / spawn_opt(Fun, Opts):
+;   opcode 75 (call_fun), operand 0 (arity=0 -> Fun is in X0), opcode 19 (return)
+@g_fun0_code   = private unnamed_addr constant [3 x i8] [i8 75, i8 0, i8 19], align 1
+@g_fun0_mod    = internal global %struct.Module { i64 1291, i64 0, ptr null, i64 0, ptr null, i64 0, ptr null, i64 0, ptr null, i64 0, ptr null, ptr @g_fun0_code, i64 3, ptr null, ptr null, i64 0, ptr null }, align 8
+@g_fun0_export = internal global %struct.Export { i64 1291, i64 0, i64 1, i64 0, ptr @g_fun0_mod, ptr @g_fun0_code, ptr null, ptr null }, align 8
 @g_strt_mods    = internal global [256 x ptr] zeroinitializer, align 8
 @g_strt_ptrs    = internal global [256 x ptr] zeroinitializer, align 8
 @g_strt_cnt     = internal global i64 0, align 8
@@ -1123,7 +1140,27 @@ entry:
     i64 109, label %etf_binary
     i64 116, label %etf_map
     i64 110, label %etf_small_big
+    i64 113, label %etf_export
   ]
+
+etf_export:
+  ; EXPORT_EXT (113): ModAtom, FunAtom, ArityInt -> 4-word lazy export fun
+  %ex_m = call i64 @etf_decode_term(ptr %pp)
+  %ex_f = call i64 @etf_decode_term(ptr %pp)
+  %ex_at = call i64 @etf_decode_term(ptr %pp)
+  %ex_ar = ashr i64 %ex_at, 4
+  %ex_obj = call ptr @loader_alloc(i64 32)
+  store i64 212, ptr %ex_obj, align 8 ; (3<<6)|20 = 212 (SUBTAG_FUN)
+  %ex_meta = or i64 %ex_ar, -9223372036854775808 ; bit 63 = export fun
+  %ex_p1 = getelementptr i64, ptr %ex_obj, i64 1
+  %ex_p2 = getelementptr i64, ptr %ex_obj, i64 2
+  %ex_p3 = getelementptr i64, ptr %ex_obj, i64 3
+  store i64 %ex_meta, ptr %ex_p1, align 8
+  store i64 %ex_m, ptr %ex_p2, align 8
+  store i64 %ex_f, ptr %ex_p3, align 8
+  %ex_i = ptrtoint ptr %ex_obj to i64
+  %ex_t = or i64 %ex_i, 2
+  ret i64 %ex_t
 
 etf_nil:
   ret i64 59
@@ -1412,6 +1449,25 @@ entry:
   store ptr %p_init, ptr %pp, align 8
   %t = call i64 @etf_decode_term(ptr %pp)
   ret i64 %t
+}
+
+; Exported ETF decoder for erlang:binary_to_term/1 (returns 0 on invalid header)
+define i64 @beam_etf_decode(ptr %buf, i64 %len) {
+entry:
+  %ok_len = icmp sge i64 %len, 2
+  br i1 %ok_len, label %chk_ver, label %bad
+chk_ver:
+  %b0 = load i8, ptr %buf, align 1
+  %is_131 = icmp eq i8 %b0, -125 ; 131 unsigned
+  br i1 %is_131, label %decode, label %bad
+decode:
+  %pp = alloca ptr, align 8
+  %p_start = getelementptr i8, ptr %buf, i64 1
+  store ptr %p_start, ptr %pp, align 8
+  %t = call i64 @etf_decode_term(ptr %pp)
+  ret i64 %t
+bad:
+  ret i64 0
 }
 
 ; =============================================================================
@@ -1921,9 +1977,19 @@ store_strt:
 
 do_reg_mod:
   ; Trigger JIT compilation if enabled BEFORE publishing module to @g_modules_head
+  ; Skip JIT for lists/maps so local calls to their BIF stubs redirect cleanly in interp
   %jit_on = call i64 @jit_is_enabled()
-  %do_jit = icmp ne i64 %jit_on, 0
-  br i1 %do_jit, label %run_jit, label %pub_mod
+  %do_jit0 = icmp ne i64 %jit_on, 0
+  br i1 %do_jit0, label %chk_jit_skip, label %pub_mod
+chk_jit_skip:
+  %jmn = load i64, ptr %mod, align 8
+  %jml_s = alloca i64, align 8
+  %jmp = call ptr @atom_name(i64 %jmn, ptr %jml_s)
+  %jml = load i64, ptr %jml_s, align 8
+  %j_isl = call i1 @ldr_streq(ptr %jmp, i64 %jml, ptr @.nl_lists, i64 5)
+  %j_ism = call i1 @ldr_streq(ptr %jmp, i64 %jml, ptr @.nl_maps, i64 4)
+  %j_skip = or i1 %j_isl, %j_ism
+  br i1 %j_skip, label %pub_mod, label %run_jit
 run_jit:
   %jrc = call i64 @jit_compile_module(ptr %mod)
   br label %pub_mod
@@ -2006,13 +2072,27 @@ chk_n2:
   %b5 = call i1 @ldr_streq(ptr %nptr, i64 %nlen, ptr @.nl_code, i64 4)
   %b6 = call i1 @ldr_streq(ptr %nptr, i64 %nlen, ptr @.nl_ertsi, i64 13)
   %b7 = call i1 @ldr_streq(ptr %nptr, i64 %nlen, ptr @.nl_logger, i64 6)
+  %b8 = call i1 @ldr_streq(ptr %nptr, i64 %nlen, ptr @.nl_file, i64 4)
+  %b9 = call i1 @ldr_streq(ptr %nptr, i64 %nlen, ptr @.nl_crypto, i64 6)
+  %b10 = call i1 @ldr_streq(ptr %nptr, i64 %nlen, ptr @.nl_base64, i64 6)
+  %b11 = call i1 @ldr_streq(ptr %nptr, i64 %nlen, ptr @.nl_init, i64 4)
+  %b12 = call i1 @ldr_streq(ptr %nptr, i64 %nlen, ptr @.nl_os, i64 2)
+  %b13 = call i1 @ldr_streq(ptr %nptr, i64 %nlen, ptr @.nl_zlib, i64 4)
+  %b14 = call i1 @ldr_streq(ptr %nptr, i64 %nlen, ptr @.nl_unicode, i64 7)
   %o01 = or i1 %b0, %b1
   %o23 = or i1 %b2, %b3
   %o45 = or i1 %b4, %b5
   %o67 = or i1 %b6, %b7
+  %o89 = or i1 %b8, %b9
+  %o1011 = or i1 %b10, %b11
+  %o1213 = or i1 %b12, %b13
+  %o1214 = or i1 %o1213, %b14
+  %o811 = or i1 %o89, %o1011
+  %o813 = or i1 %o811, %o1214
   %o0123 = or i1 %o01, %o23
   %o4567 = or i1 %o45, %o67
-  %is_native = or i1 %o0123, %o4567
+  %o07 = or i1 %o0123, %o4567
+  %is_native = or i1 %o07, %o813
   br i1 %is_native, label %ret_null, label %lock_load
 
 lock_load:
@@ -2054,6 +2134,16 @@ ret_null:
 
 define ptr @beam_find_export(i64 %mod_atom, i64 %fun_atom, i64 %arity) {
 entry:
+  ; Fast-path synthetic trampoline for spawn(Fun): mod=erlang(1291), fun=0, arity=1
+  %is_tr_m = icmp eq i64 %mod_atom, 1291
+  %is_tr_f = icmp eq i64 %fun_atom, 0
+  %is_tr_a = icmp eq i64 %arity, 1
+  %tr_01 = and i1 %is_tr_m, %is_tr_f
+  %is_tr = and i1 %tr_01, %is_tr_a
+  br i1 %is_tr, label %ret_fun0, label %do_find
+ret_fun0:
+  ret ptr @g_fun0_export
+do_find:
   %mod = call ptr @beam_find_module(i64 %mod_atom)
   %is_null = icmp eq ptr %mod, null
   br i1 %is_null, label %not_found, label %search
@@ -2081,6 +2171,14 @@ cont:
   %i_n = add i64 %i, 1
   br label %loop
 found:
+  %is_nat = call i64 @bif_is_native_override(i64 %mod_atom, i64 %fun_atom, i64 %arity)
+  %nat_nz = icmp ne i64 %is_nat, 0
+  br i1 %nat_nz, label %mark_bif, label %ret_ep
+mark_bif:
+  %ep_bp = getelementptr %struct.Export, ptr %ep, i32 0, i32 7
+  store ptr @bif_dispatch, ptr %ep_bp, align 8
+  br label %ret_ep
+ret_ep:
   ret ptr %ep
 not_found:
   ret ptr null

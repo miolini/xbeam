@@ -690,6 +690,9 @@ entry:
   br i1 %has_lbl, label %to_lbl, label %to_exit
 
 to_lbl:
+  call void @x64_emit_mov_imm64(ptr %jb, i32 1, i64 0)
+  call void @x64_emit_store(ptr %jb, i32 3, i32 128, i32 1)
+  call void @x64_emit_store(ptr %jb, i32 3, i32 136, i32 1)
   call void @x64_emit_jmp_label(ptr %jb, i64 %fail_label)
   ret void
 

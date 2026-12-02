@@ -3,6 +3,12 @@ build/
 examples/phoenix_hello/ebin/
 examples/openriak/ebin/
 examples/rabbitmq/ebin/
+examples/ra_raft/ebin/
+examples/emqx_mqtt/ebin/
+examples/cowboy_ws/ebin/
+examples/couchdb/ebin/
+examples/broadway_oban/ebin/
+examples/selfhost_compiler/ebin/
 benchmarks/*.beam
 *.o
 *.bc

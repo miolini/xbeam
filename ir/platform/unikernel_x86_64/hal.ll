@@ -816,8 +816,41 @@ done:
   ret ptr null
 }
 
-; ============================================================================
-; 6. ACPI Parser (PVH RSDP -> RSDT/XSDT -> MADT & SRAT for SMP + NUMA)
+; File I/O HAL stubs (bare-metal unikernel has no local filesystem yet)
+define i32 @hal_file_open(ptr %path, i64 %path_len, i32 %flags) {
+entry:
+  ret i32 -1
+}
+
+define void @hal_file_close(i32 %fd) {
+entry:
+  ret void
+}
+
+define i64 @hal_file_pread(i32 %fd, ptr %buf, i64 %len, i64 %offset) {
+entry:
+  ret i64 -1
+}
+
+define i64 @hal_file_pwrite(i32 %fd, ptr %buf, i64 %len, i64 %offset) {
+entry:
+  ret i64 -1
+}
+
+define i64 @hal_file_size(i32 %fd) {
+entry:
+  ret i64 -1
+}
+
+define i32 @hal_file_sync(i32 %fd) {
+entry:
+  ret i32 -1
+}
+
+define i32 @hal_file_delete(ptr %path, i64 %path_len) {
+entry:
+  ret i32 -1
+}
 ; ============================================================================
 
 define internal void @parse_madt(ptr %tbl) {

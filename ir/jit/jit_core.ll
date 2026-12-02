@@ -1019,6 +1019,44 @@ entry:
   ret i64 %res
 }
 
+; Returns 1 if proc->cp or any slot in [proc->stop, proc->hend) points into mod->jit_buf
+define internal i64 @jit_stack_has_jit_cp(ptr %proc, ptr %mod) {
+entry:
+  %cp_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 12
+  %cp = load ptr, ptr %cp_p, align 8
+  %cp_j = call i64 @jit_is_jit_ptr(ptr %mod, ptr %cp)
+  %cp_is_j = icmp ne i64 %cp_j, 0
+  br i1 %cp_is_j, label %ret_one, label %scan_init
+
+scan_init:
+  %st_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 6
+  %he_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 7
+  %st = load ptr, ptr %st_p, align 8
+  %he = load ptr, ptr %he_p, align 8
+  br label %scan_loop
+
+scan_loop:
+  %cur = phi ptr [ %st, %scan_init ], [ %nxt, %scan_next ]
+  %lt = icmp ult ptr %cur, %he
+  br i1 %lt, label %scan_body, label %ret_zero
+
+scan_body:
+  %w = load ptr, ptr %cur, align 8
+  %wj = call i64 @jit_is_jit_ptr(ptr %mod, ptr %w)
+  %w_is_j = icmp ne i64 %wj, 0
+  br i1 %w_is_j, label %ret_one, label %scan_next
+
+scan_next:
+  %nxt = getelementptr ptr, ptr %cur, i64 1
+  br label %scan_loop
+
+ret_one:
+  ret i64 1
+
+ret_zero:
+  ret i64 0
+}
+
 ; Call an external MFA (call_ext / call_ext_only / call_ext_last).
 ; %ret_bc_ip is the bytecode pointer right after call_ext in caller's module (or null for tail calls).
 ; Returns: 0 = returned normally (result in xregs[0], continue in JIT),
@@ -1074,11 +1112,24 @@ check_jit:
 
 run_ext_jit:
   store ptr null, ptr %cp_ptr, align 8
-  %rc_j = call i64 @jit_enter(ptr %proc, ptr %jp)
-  ; Only restore caller's current_mod & cp on normal return (rc_j == 2).
-  ; On YIELD (0) or WAIT (1), preserve callee's live state so scheduler resumes it!
+  br label %run_ext_jit_loop
+
+run_ext_jit_loop:
+  %rj_entry = phi ptr [ %jp, %run_ext_jit ], [ %rj_next_ip, %run_ext_jit_refill ]
+  %rc_j = call i64 @jit_enter(ptr %proc, ptr %rj_entry)
   %is_norm_ret = icmp eq i64 %rc_j, 2
-  br i1 %is_norm_ret, label %jit_norm_ret, label %propagate_status
+  br i1 %is_norm_ret, label %jit_norm_ret, label %run_ext_jit_chk_yield
+
+run_ext_jit_chk_yield:
+  %rj_is_yield = icmp eq i64 %rc_j, 0
+  br i1 %rj_is_yield, label %run_ext_jit_refill, label %propagate_status
+
+run_ext_jit_refill:
+  %rj_fc_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 2
+  store i64 4000, ptr %rj_fc_p, align 8
+  %rj_ip_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 13
+  %rj_next_ip = load ptr, ptr %rj_ip_p, align 8
+  br label %run_ext_jit_loop
 
 jit_norm_ret:
   store ptr %saved_mod, ptr %cmod_ptr, align 8
@@ -1089,18 +1140,87 @@ jit_norm_ret:
   br i1 %has_exc, label %ret_exit, label %ret_ok
 
 run_ext_interp:
-  ; Hand off to interpreter with proc->cp = ret_bc_ip so that if the interpreted
-  ; callee yields/waits (e.g. supervisor:start_link / gen_server:call), waking up
-  ; seamlessly returns to caller's bytecode continuation (%ret_bc_ip) in the interpreter!
-  store ptr %ret_bc_ip, ptr %cp_ptr, align 8
   %code_ptr_field = getelementptr %struct.Export, ptr %exp, i64 0, i32 5
   %code_ip = load ptr, ptr %code_ptr_field, align 8
   %ip_ptr = getelementptr %struct.Process, ptr %proc, i64 0, i32 13
   store ptr %code_ip, ptr %ip_ptr, align 8
-  %rc_i = call i64 @beam_interp_fallback(ptr %proc)
-  ; Return rc_i + 1 (0->1 YIELD, 1->2 WAIT, 2->3 EXIT) without clobbering proc state
-  %ret_code_i = add i64 %rc_i, 1
-  ret i64 %ret_code_i
+  ; Non-tail call_ext (%ret_bc_ip != null): hand off with proc->cp = %ret_bc_ip
+  %has_ret_bc = icmp ne ptr %ret_bc_ip, null
+  br i1 %has_ret_bc, label %ext_interp_nontail, label %ext_interp_tail
+
+ext_interp_nontail:
+  ; Check if caller has any native JIT return address on its BEAM stack!
+  ; If YES: run interpreted callee as a nested sub-call (cp = null, looping on YIELD)
+  ; and return to JIT so the interpreter never pops a native JIT CP from the BEAM stack.
+  ; If NO (e.g. top-level Endpoint:start/0 -> Supervisor:start_link/0): hand off with
+  ; proc->cp = %ret_bc_ip so WAIT/YIELD resumes cleanly in the interpreter!
+  %has_jcp = call i64 @jit_stack_has_jit_cp(ptr %proc, ptr %mod)
+  %must_nest = icmp ne i64 %has_jcp, 0
+  br i1 %must_nest, label %ext_interp_nested_start, label %ext_interp_handoff
+
+ext_interp_handoff:
+  store ptr %ret_bc_ip, ptr %cp_ptr, align 8
+  %rc_nt = call i64 @beam_interp_fallback(ptr %proc)
+  %ret_nt = add i64 %rc_nt, 1
+  ret i64 %ret_nt
+
+ext_interp_nested_start:
+  store ptr null, ptr %cp_ptr, align 8
+  br label %ext_interp_nested_loop
+
+ext_interp_nested_loop:
+  %rc_ns = call i64 @beam_interp_fallback(ptr %proc)
+  %ns_done = icmp eq i64 %rc_ns, 2
+  br i1 %ns_done, label %jit_norm_ret, label %ext_interp_nested_chk_yield
+
+ext_interp_nested_chk_yield:
+  %ns_yield = icmp eq i64 %rc_ns, 0
+  br i1 %ns_yield, label %ext_interp_nested_refill, label %ext_interp_nested_prop
+
+ext_interp_nested_refill:
+  %fc_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 2
+  store i64 4000, ptr %fc_p, align 8
+  br label %ext_interp_nested_loop
+
+ext_interp_nested_prop:
+  %ret_ns = add i64 %rc_ns, 1
+  ret i64 %ret_ns
+
+ext_interp_tail:
+  ; Tail call_ext_only / call_ext_last:
+  ; If saved_cp is a native JIT address in caller's module, run callee with cp=null
+  ; and on normal return restore saved_cp & return 0 so JIT executes beam_return!
+  ; Otherwise (saved_cp is null or an interpreted bytecode CP), PRESERVE proc->cp!
+  %cp_is_jit = call i64 @jit_is_jit_ptr(ptr %mod, ptr %saved_cp)
+  %cp_jit_bool = icmp ne i64 %cp_is_jit, 0
+  br i1 %cp_jit_bool, label %ext_interp_tail_jitcp, label %ext_interp_tail_bccp
+
+ext_interp_tail_bccp:
+  %rc_tb = call i64 @beam_interp_fallback(ptr %proc)
+  %ret_tb = add i64 %rc_tb, 1
+  ret i64 %ret_tb
+
+ext_interp_tail_jitcp:
+  store ptr null, ptr %cp_ptr, align 8
+  br label %ext_interp_tail_jitcp_loop
+
+ext_interp_tail_jitcp_loop:
+  %rc_tj = call i64 @beam_interp_fallback(ptr %proc)
+  %tj_norm = icmp eq i64 %rc_tj, 2
+  br i1 %tj_norm, label %jit_norm_ret, label %ext_interp_tail_jitcp_chk_y
+
+ext_interp_tail_jitcp_chk_y:
+  %tj_yield = icmp eq i64 %rc_tj, 0
+  br i1 %tj_yield, label %ext_interp_tail_jitcp_refill, label %ext_interp_tail_jitcp_prop
+
+ext_interp_tail_jitcp_refill:
+  %tj_fc_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 2
+  store i64 4000, ptr %tj_fc_p, align 8
+  br label %ext_interp_tail_jitcp_loop
+
+ext_interp_tail_jitcp_prop:
+  %ret_tj = add i64 %rc_tj, 1
+  ret i64 %ret_tj
 
 ret_ok:
   ret i64 0

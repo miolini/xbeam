@@ -13,9 +13,10 @@ QEMU_X86   := /opt/homebrew/bin/qemu-system-x86_64
 ERLC       := /Users/mio/.asdf/shims/erlc
 ELIXIRC    := /Users/mio/.asdf/shims/elixirc
 
-OTP_KERNEL_EBIN := /Users/mio/.asdf/installs/erlang/28.0/lib/kernel-10.3/ebin
-OTP_STDLIB_EBIN := /Users/mio/.asdf/installs/erlang/28.0/lib/stdlib-7.0/ebin
-ELIXIR_EBIN     := /Users/mio/.asdf/installs/elixir/1.19/lib/elixir/ebin
+OTP_KERNEL_EBIN   := /Users/mio/.asdf/installs/erlang/28.0/lib/kernel-10.3/ebin
+OTP_STDLIB_EBIN   := /Users/mio/.asdf/installs/erlang/28.0/lib/stdlib-7.0/ebin
+OTP_COMPILER_EBIN := /Users/mio/.asdf/installs/erlang/28.0/lib/compiler-9.0/ebin
+ELIXIR_EBIN       := /Users/mio/.asdf/installs/elixir/1.19/lib/elixir/ebin
 
 OPT_LEVEL  ?= -O2
 BUILD_DIR  := build
@@ -53,7 +54,7 @@ QEMU_X86_FLAGS := -M q35 -smp 4,sockets=2,cores=2 -m 512M \
 	-numa node,nodeid=0,cpus=0-1,memdev=m0 -numa node,nodeid=1,cpus=2-3,memdev=m1 \
 	-nic none -nographic -monitor none
 
-.PHONY: all host unikernel-arm64 unikernel-x86_64 phoenix-hello openriak rabbitmq bench-1m test-host test-arm64 test-x86_64 test-phoenix test-openriak test-rabbitmq test-otp test-otp-suites verify-pure-ir clean
+.PHONY: all host unikernel-arm64 unikernel-x86_64 phoenix-hello openriak rabbitmq ra-raft emqx-mqtt cowboy-ws couchdb broadway-oban selfhost-compiler bench-1m test-host test-arm64 test-x86_64 test-phoenix test-openriak test-rabbitmq test-ra-raft test-emqx-mqtt test-cowboy-ws test-couchdb test-broadway-oban test-selfhost-compiler test-otp test-otp-suites verify-pure-ir clean
 
 all: verify-pure-ir host unikernel-arm64 unikernel-x86_64
 
@@ -235,6 +236,92 @@ bench-1m: host
 		ERLC=$(ERLC) XBEAM=$(HOST_BIN) tests/run_bench_1m.sh; \
 	else \
 		echo "tests/run_bench_1m.sh not found yet."; exit 1; \
+	fi
+
+# ---------------------------------------------------------------------------
+# OSS Ecosystem Examples (Ra Raft, EMQX MQTT, Cowboy WS, CouchDB, Broadway/Oban, Self-Hosting Compiler)
+# ---------------------------------------------------------------------------
+ra-raft: host
+	@mkdir -p examples/ra_raft/ebin
+	@echo "==> Compiling Ra Raft with erlc..."
+	$(ERLC) -o examples/ra_raft/ebin examples/ra_raft/src/*.erl
+
+test-ra-raft: ra-raft
+	@if [ -x tests/run_ra_raft_test.sh ]; then \
+		OTP_KERNEL_EBIN=$(OTP_KERNEL_EBIN) OTP_STDLIB_EBIN=$(OTP_STDLIB_EBIN) \
+		ERLC=$(ERLC) XBEAM=$(HOST_BIN) tests/run_ra_raft_test.sh; \
+	else \
+		echo "tests/run_ra_raft_test.sh not found yet."; exit 1; \
+	fi
+
+emqx-mqtt: host
+	@mkdir -p examples/emqx_mqtt/ebin
+	@echo "==> Compiling EMQX MQTT broker with erlc..."
+	$(ERLC) -o examples/emqx_mqtt/ebin examples/emqx_mqtt/src/*.erl
+
+test-emqx-mqtt: emqx-mqtt
+	@if [ -x tests/run_emqx_mqtt_test.sh ]; then \
+		OTP_KERNEL_EBIN=$(OTP_KERNEL_EBIN) OTP_STDLIB_EBIN=$(OTP_STDLIB_EBIN) \
+		ERLC=$(ERLC) XBEAM=$(HOST_BIN) tests/run_emqx_mqtt_test.sh; \
+	else \
+		echo "tests/run_emqx_mqtt_test.sh not found yet."; exit 1; \
+	fi
+
+cowboy-ws: host
+	@mkdir -p examples/cowboy_ws/ebin
+	@echo "==> Compiling Cowboy HTTP/WebSocket server with erlc..."
+	$(ERLC) -o examples/cowboy_ws/ebin examples/cowboy_ws/src/*.erl
+
+test-cowboy-ws: cowboy-ws
+	@if [ -x tests/run_cowboy_ws_test.sh ]; then \
+		OTP_KERNEL_EBIN=$(OTP_KERNEL_EBIN) OTP_STDLIB_EBIN=$(OTP_STDLIB_EBIN) \
+		ERLC=$(ERLC) XBEAM=$(HOST_BIN) tests/run_cowboy_ws_test.sh; \
+	else \
+		echo "tests/run_cowboy_ws_test.sh not found yet."; exit 1; \
+	fi
+
+couchdb: host
+	@mkdir -p examples/couchdb/ebin
+	@echo "==> Compiling CouchDB document database with erlc..."
+	$(ERLC) -o examples/couchdb/ebin examples/couchdb/src/*.erl
+
+test-couchdb: couchdb
+	@if [ -x tests/run_couchdb_test.sh ]; then \
+		OTP_KERNEL_EBIN=$(OTP_KERNEL_EBIN) OTP_STDLIB_EBIN=$(OTP_STDLIB_EBIN) \
+		ERLC=$(ERLC) XBEAM=$(HOST_BIN) tests/run_couchdb_test.sh; \
+	else \
+		echo "tests/run_couchdb_test.sh not found yet."; exit 1; \
+	fi
+
+broadway-oban: host
+	@mkdir -p examples/broadway_oban/ebin
+	@echo "==> Compiling Broadway/Oban job pipeline with elixirc..."
+	$(ELIXIRC) -o examples/broadway_oban/ebin \
+		examples/broadway_oban/lib/broadway/stage.ex \
+		examples/broadway_oban/lib/broadway/pipeline.ex \
+		examples/broadway_oban/lib/oban/job.ex \
+		examples/broadway_oban/lib/oban/queue.ex \
+		examples/broadway_oban/lib/demo.ex
+
+test-broadway-oban: broadway-oban
+	@if [ -x tests/run_broadway_oban_test.sh ]; then \
+		OTP_KERNEL_EBIN=$(OTP_KERNEL_EBIN) OTP_STDLIB_EBIN=$(OTP_STDLIB_EBIN) ELIXIR_EBIN=$(ELIXIR_EBIN) \
+		ELIXIRC=$(ELIXIRC) XBEAM=$(HOST_BIN) tests/run_broadway_oban_test.sh; \
+	else \
+		echo "tests/run_broadway_oban_test.sh not found yet."; exit 1; \
+	fi
+
+selfhost-compiler: host
+	@mkdir -p examples/selfhost_compiler/ebin
+	@echo "==> Compiling Self-Hosting Compiler demo with erlc..."
+	$(ERLC) -o examples/selfhost_compiler/ebin examples/selfhost_compiler/src/*.erl
+
+test-selfhost-compiler: selfhost-compiler
+	@if [ -x tests/run_selfhost_compiler_test.sh ]; then \
+		OTP_KERNEL_EBIN=$(OTP_KERNEL_EBIN) OTP_STDLIB_EBIN=$(OTP_STDLIB_EBIN) OTP_COMPILER_EBIN=$(OTP_COMPILER_EBIN) \
+		ERLC=$(ERLC) XBEAM=$(HOST_BIN) tests/run_selfhost_compiler_test.sh; \
+	else \
+		echo "tests/run_selfhost_compiler_test.sh not found yet."; exit 1; \
 	fi
 
 clean:

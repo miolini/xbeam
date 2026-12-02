@@ -18,6 +18,10 @@ declare i32  @pthread_detach(ptr)
 declare i32  @sched_yield()
 declare i64  @write(i32, ptr, i64)
 declare i64  @read(i32, ptr, i64)
+declare i64  @pread(i32, ptr, i64, i64)
+declare i64  @pwrite(i32, ptr, i64, i64)
+declare i32  @fsync(i32)
+declare i32  @unlink(ptr)
 declare i32  @open(ptr, i32, ...)
 declare i32  @close(i32)
 declare i64  @lseek(i32, i64, i32)
@@ -511,6 +515,211 @@ timeout:
   ret i32 0
 
 err:
+  ret i32 -1
+}
+
+; ============================================================================
+; 4c. File I/O HAL (Darwin POSIX open/close/pread/pwrite/lseek/fsync/unlink)
+; ============================================================================
+
+; flags: bit 0=read, bit 1=write, bit 2=create(0x200), bit 3=trunc(0x400), bit 4=append(0x8)
+define i32 @hal_file_open(ptr %path, i64 %path_len, i32 %flags) {
+entry:
+  %bad_p = icmp eq ptr %path, null
+  %bad_l1 = icmp sle i64 %path_len, 0
+  %bad_l2 = icmp sgt i64 %path_len, 1020
+  %b1 = or i1 %bad_p, %bad_l1
+  %bad = or i1 %b1, %bad_l2
+  br i1 %bad, label %fail, label %prep
+
+prep:
+  %pbuf = alloca [1024 x i8], align 1
+  call void @host_memcpy(ptr %pbuf, ptr %path, i64 %path_len)
+  %nul_p = getelementptr i8, ptr %pbuf, i64 %path_len
+  store i8 0, ptr %nul_p, align 1
+
+  ; Translate portable flags -> Darwin O_* flags
+  %has_r = and i32 %flags, 1
+  %has_w = and i32 %flags, 2
+  %is_r = icmp ne i32 %has_r, 0
+  %is_w = icmp ne i32 %has_w, 0
+  %is_rw = and i1 %is_r, %is_w
+  %acc1 = select i1 %is_w, i32 1, i32 0       ; O_WRONLY=1, O_RDONLY=0
+  %acc = select i1 %is_rw, i32 2, i32 %acc1   ; O_RDWR=2
+
+  %has_c = and i32 %flags, 4
+  %is_c = icmp ne i32 %has_c, 0
+  %fc = select i1 %is_c, i32 512, i32 0       ; O_CREAT = 0x0200 (512)
+
+  %has_t = and i32 %flags, 8
+  %is_t = icmp ne i32 %has_t, 0
+  %ft = select i1 %is_t, i32 1024, i32 0      ; O_TRUNC = 0x0400 (1024)
+
+  %has_a = and i32 %flags, 16
+  %is_a = icmp ne i32 %has_a, 0
+  %fa = select i1 %is_a, i32 8, i32 0         ; O_APPEND = 0x0008 (8)
+
+  %o1 = or i32 %acc, %fc
+  %o2 = or i32 %o1, %ft
+  %oflags = or i32 %o2, %fa
+  br label %retry
+
+retry:
+  %fd = call i32 (ptr, i32, ...) @open(ptr %pbuf, i32 %oflags, i32 420) ; mode 0644
+  %ok = icmp sge i32 %fd, 0
+  br i1 %ok, label %done, label %chk_eintr
+
+chk_eintr:
+  %eintr = call i1 @host_is_eintr()
+  br i1 %eintr, label %retry, label %fail
+
+done:
+  ret i32 %fd
+
+fail:
+  ret i32 -1
+}
+
+define void @hal_file_close(i32 %fd) {
+entry:
+  %ok = icmp sge i32 %fd, 0
+  br i1 %ok, label %do_close, label %done
+
+do_close:
+  %rc = call i32 @close(i32 %fd)
+  br label %done
+
+done:
+  ret void
+}
+
+define i64 @hal_file_pread(i32 %fd, ptr %buf, i64 %len, i64 %offset) {
+entry:
+  %bad_fd = icmp slt i32 %fd, 0
+  %bad_buf = icmp eq ptr %buf, null
+  %bad_off = icmp slt i64 %offset, 0
+  %b1 = or i1 %bad_fd, %bad_buf
+  %bad = or i1 %b1, %bad_off
+  br i1 %bad, label %fail, label %chk_len
+
+chk_len:
+  %nonpos = icmp sle i64 %len, 0
+  br i1 %nonpos, label %ret0, label %retry
+
+ret0:
+  ret i64 0
+
+retry:
+  %n = call i64 @pread(i32 %fd, ptr %buf, i64 %len, i64 %offset)
+  %is_err = icmp slt i64 %n, 0
+  br i1 %is_err, label %chk_eintr, label %done
+
+chk_eintr:
+  %eintr = call i1 @host_is_eintr()
+  br i1 %eintr, label %retry, label %fail
+
+done:
+  ret i64 %n
+
+fail:
+  ret i64 -1
+}
+
+define i64 @hal_file_pwrite(i32 %fd, ptr %buf, i64 %len, i64 %offset) {
+entry:
+  %bad_fd = icmp slt i32 %fd, 0
+  %bad_off = icmp slt i64 %offset, 0
+  %bad1 = or i1 %bad_fd, %bad_off
+  br i1 %bad1, label %fail, label %chk_len
+
+chk_len:
+  %nonpos = icmp sle i64 %len, 0
+  br i1 %nonpos, label %ret0, label %chk_buf
+
+chk_buf:
+  %is_null = icmp eq ptr %buf, null
+  br i1 %is_null, label %fail, label %loop
+
+ret0:
+  ret i64 0
+
+loop:
+  %written = phi i64 [ 0, %chk_buf ], [ %written2, %cont ], [ %written, %eintr_retry ]
+  %rem = sub i64 %len, %written
+  %p = getelementptr i8, ptr %buf, i64 %written
+  %cur_off = add i64 %offset, %written
+  %n = call i64 @pwrite(i32 %fd, ptr %p, i64 %rem, i64 %cur_off)
+  %is_err = icmp slt i64 %n, 0
+  br i1 %is_err, label %chk_eintr, label %chk_zero
+
+chk_eintr:
+  %eintr = call i1 @host_is_eintr()
+  br i1 %eintr, label %eintr_retry, label %fail
+
+eintr_retry:
+  br label %loop
+
+chk_zero:
+  %is0 = icmp eq i64 %n, 0
+  br i1 %is0, label %fail, label %cont
+
+cont:
+  %written2 = add i64 %written, %n
+  %more = icmp slt i64 %written2, %len
+  br i1 %more, label %loop, label %done
+
+done:
+  ret i64 %written2
+
+fail:
+  ret i64 -1
+}
+
+define i64 @hal_file_size(i32 %fd) {
+entry:
+  %bad = icmp slt i32 %fd, 0
+  br i1 %bad, label %fail, label %do_seek
+
+do_seek:
+  ; SEEK_END = 2 (pread/pwrite do not depend on current file offset)
+  %sz = call i64 @lseek(i32 %fd, i64 0, i32 2)
+  ret i64 %sz
+
+fail:
+  ret i64 -1
+}
+
+define i32 @hal_file_sync(i32 %fd) {
+entry:
+  %bad = icmp slt i32 %fd, 0
+  br i1 %bad, label %fail, label %do_sync
+
+do_sync:
+  %rc = call i32 @fsync(i32 %fd)
+  ret i32 %rc
+
+fail:
+  ret i32 -1
+}
+
+define i32 @hal_file_delete(ptr %path, i64 %path_len) {
+entry:
+  %bad_p = icmp eq ptr %path, null
+  %bad_l1 = icmp sle i64 %path_len, 0
+  %bad_l2 = icmp sgt i64 %path_len, 1020
+  %b1 = or i1 %bad_p, %bad_l1
+  %bad = or i1 %b1, %bad_l2
+  br i1 %bad, label %fail, label %do_unlink
+
+do_unlink:
+  %pbuf = alloca [1024 x i8], align 1
+  call void @host_memcpy(ptr %pbuf, ptr %path, i64 %path_len)
+  %nul_p = getelementptr i8, ptr %pbuf, i64 %path_len
+  store i8 0, ptr %nul_p, align 1
+  %rc = call i32 @unlink(ptr %pbuf)
+  ret i32 %rc
+
+fail:
   ret i32 -1
 }
 

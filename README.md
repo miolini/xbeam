@@ -57,11 +57,25 @@ make test-rabbitmq
 
 # Run 1,000,000 (1M) concurrent live Erlang processes benchmark (xbeam vs OTP 28 erl)
 make bench-1m
+
+# Run all 6 additional OSS ecosystem examples natively on xbeam
+make test-selfhost-compiler   # Real OTP 28 erl_scan + erl_parse + compile:forms/2 + hot reload
+make test-broadway-oban       # Elixir Broadway backpressure pipeline + Oban job queue
+make test-ra-raft             # 3-node Raft consensus + leader re-election + on-disk WAL
+make test-couchdb             # Append-only .couch DB (:5984) + MVCC _rev + MapReduce _view
+make test-emqx-mqtt           # MQTT 3.1.1 binary broker (:1883) + QoS 0/1 + wildcards + RETAIN
+make test-cowboy-ws           # HTTP/1.1 + RFC 6455 WebSockets + SHA-1 handshake + rooms
 ```
 
 ## Verified Results
 
-- **100% Pure LLVM IR**: 14 `.ll` files (~25,854 lines) + 2 linker scripts (`.ld`), zero C/C++/Rust/Zig/.s files (`make verify-pure-ir` & `./tests/audit.sh` pass).
+- **100% Pure LLVM IR**: 15 `.ll` files (~28,749 lines) + 2 linker scripts (`.ld`), zero C/C++/Rust/Zig/.s files (`make verify-pure-ir` & `./tests/audit.sh` pass).
+- **Self-Hosting OTP 28 Compiler (`make test-selfhost-compiler`)**: Runs real OTP 28 `erl_scan`, `erl_parse`, `compile:forms/2`, and `code:load_binary/3` live hot code reload natively inside `xbeam` under full ARM64 JIT (`mods=8 funcs=69 entries=3042`; emitted `.beam` verified on real OTP 28 `erl`).
+- **Elixir Broadway + Oban (`make test-broadway-oban`)**: Demand-driven GenStage pipeline (`Producer` -> 4 `Processors` -> `Batcher`, 100 events / 10 batches) + Oban job queue (delayed `send_after` jobs, backoff retries, dead-letter `discarded`).
+- **Ra / Khepri Raft Consensus (`make test-ra-raft`)**: 3-node Raft cluster with on-disk WAL (`file:*` + ETF `term_to_binary`/`binary_to_term`), leader election, quorum replication, leader kill + automatic re-election, and WAL recovery.
+- **CouchDB Document DB (`make test-couchdb`)**: Append-only `.couch` storage on `:5984`, MVCC `_rev`, `409 Conflict`, `_all_docs`, MapReduce `_view`, and full server restart disk recovery.
+- **EMQX MQTT 3.1.1 Broker (`make test-emqx-mqtt`)**: Binary MQTT 3.1.1 on `:1883` (`QoS 0/1`, `PUBACK`, `+`/`#` wildcards, `RETAIN`, 15 parallel clients).
+- **Cowboy HTTP/1.1 + RFC 6455 WebSockets (`make test-cowboy-ws`)**: Pure LLVM IR SHA-1/Base64 upgrade handshake, masked text/binary frames, Ping/Pong, and `/ws/:room` pubsub broadcast.
 - **1,000,000 Concurrent Live Processes (`make bench-1m`)**: Spawns **1,000,000** live Erlang processes simultaneously in **~559 ms** (**1.79M procs/s**, **0.56 µs/proc**), exchanges **2,000,000** ping/pong messages in **~672 ms** (**~3.0M msgs/s**), total **~1.23–1.25 s** across 4 balanced SMP schedulers / 2 NUMA nodes (`remote_alloc=0`, ~4.48 KB/live proc).
 - **RabbitMQ AMQP 0-9-1 Broker (`make test-rabbitmq`)**: Real AMQP 0-9-1 binary wire protocol on port `5672` (`direct`, `fanout`, `topic` `*`/`#` exchanges, `Basic.Consume` push delivery, `Basic.Get`, `Basic.Ack`, `Basic.Nack` requeue) + Management HTTP API on port `15672` (`/api/overview`, `/api/exchanges`, `/api/queues`, publish/get) backed by OTP 28 `supervisor`, `gen_server`, `queue.beam`, and `ets` — passing 20/20 concurrent AMQP publishers/consumers natively on `xbeam --smp 4 --numa 2`.
 - **OpenRiak Distributed KV Store (`make test-openriak`)**: 16 OTP 28 `gen_server` vnodes supervised by `openriak_sup` (`one_for_one`), per-vnode `:ets` backends, Dynamo `N=3/R=2/W=2` quorum reads/writes, vector clocks (`X-Riak-Vclock`), async read-repair, and Riak HTTP/1.1 REST API on port `8098` — passing CRUD + 20 parallel PUTs / 20 parallel GETs natively on `xbeam --smp 4 --numa 2`.
