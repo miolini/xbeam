@@ -237,3 +237,21 @@
 - **Verified (ALL 15 Targets Passing — 100%)**:
   - **Pure-IR & Docs Audit** (`make verify-pure-ir`, `./tests/audit.sh`): **PASS** — 15 `.ll` files (28,749 lines) + 2 `.ld` linker scripts (96 lines) in `ir/`, 0 forbidden files.
   - All 6 new OSS targets (`test-selfhost-compiler`, `test-broadway-oban`, `test-ra-raft`, `test-couchdb`, `test-emqx-mqtt`, `test-cowboy-ws`) + all 9 existing targets (`test-host` 16/16, `test-otp`, `test-otp-suites` 50/50, `test-phoenix`, `test-openriak`, `test-rabbitmq`, `test-arm64`, `test-x86_64`, `verify-pure-ir`): **ALL PASS**.
+
+---
+
+## 2026-12-01 — Milestone 11: Membrane Multimedia Framework Pipeline & Little-Endian/Signed Bitstring Support
+
+- **Core VM Binary/Bitstring & File I/O Fixes (`ir/core/interp.ll`, `ir/core/sys_bifs.ll`)**:
+  - Added `@bs_parse_flags` (handling OTP 28 literal flag atom lists `[signed, little]`, `[little]`, `[native]`, `[]` as well as raw bitmasks) and `@bs_read_bits_le` to `bs_match` (op 182) and `bs_create_bin` (op 177, 64 KB scratch buffer).
+  - Implemented `132: bs_match_string` for multi-byte binary prefix matching (e.g. 44-byte RIFF/WAVE headers).
+  - Added `@sys_ok_bin` single-`@heap_alloc` allocation for `{ok, Bin}` in `file:read_file/1` and `file:pread/3` (preventing GC invalidation of large binaries during tuple allocation).
+- **Membrane Framework Audio Pipeline (`examples/membrane/`, `Makefile`, `.gitignore`, `tests/run_membrane_test.sh`)**:
+  - `lib/membrane/buffer.ex`: `Membrane.Buffer` & `Membrane.StreamFormat.RawAudio` (`s16le`, 8 kHz mono).
+  - `lib/membrane/pipeline.ex`: `Membrane.Element` pad-linked `:gen_server` demand-driven runtime & `Membrane.Pipeline` OTP `:supervisor` (`one_for_one`).
+  - `lib/membrane/audio.ex`: `ToneSource` (20 buffers × 200 `s16le` samples = 4,000 samples, peak `20000`) -> `GainFilter` (`1/2` gain with `-32768..32767` clamping, peak `10000`) -> `MeterFilter` -> `WavSink` (writes valid 8,044-byte RIFF/WAVE `.wav` file to `/tmp/xbeam_membrane_out.wav`).
+  - `lib/membrane/demo.ex`, `examples/membrane/run.sh`, `Makefile` (`membrane`, `test-membrane`), `.gitignore` (`examples/membrane/ebin/`).
+- **Verified (All Targets & Zero Regressions)**:
+  - **`make test-membrane`**: **6/6 consecutive PASS** on `build/host/xbeam --smp 4 --numa 2` (full ARM64 JIT, 4/4 schedulers, 2 NUMA nodes) -> `{ok,membrane_verified,20,4000,10000,8044}`; Python `wave` stdlib validates `/tmp/xbeam_membrane_out.wav` as a real 8000 Hz 16-bit mono WAV with 4,000 frames and peak `10000`.
+  - **Pure-IR & Docs Audit** (`make verify-pure-ir`, `./tests/audit.sh`): **PASS** — 15 `.ll` files (28,919 lines) + 2 `.ld` linker scripts (96 lines) in `ir/`, 0 forbidden files.
+  - **Zero regressions**: `make test-host`, `make test-otp-suites`, `make test-selfhost-compiler`, `make test-arm64`, `make test-x86_64` ALL PASS.

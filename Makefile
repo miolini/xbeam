@@ -54,7 +54,7 @@ QEMU_X86_FLAGS := -M q35 -smp 4,sockets=2,cores=2 -m 512M \
 	-numa node,nodeid=0,cpus=0-1,memdev=m0 -numa node,nodeid=1,cpus=2-3,memdev=m1 \
 	-nic none -nographic -monitor none
 
-.PHONY: all host unikernel-arm64 unikernel-x86_64 phoenix-hello openriak rabbitmq ra-raft emqx-mqtt cowboy-ws couchdb broadway-oban selfhost-compiler bench-1m test-host test-arm64 test-x86_64 test-phoenix test-openriak test-rabbitmq test-ra-raft test-emqx-mqtt test-cowboy-ws test-couchdb test-broadway-oban test-selfhost-compiler test-otp test-otp-suites verify-pure-ir clean
+.PHONY: all host unikernel-arm64 unikernel-x86_64 phoenix-hello openriak rabbitmq ra-raft emqx-mqtt cowboy-ws couchdb broadway-oban selfhost-compiler membrane bench-1m test-host test-arm64 test-x86_64 test-phoenix test-openriak test-rabbitmq test-ra-raft test-emqx-mqtt test-cowboy-ws test-couchdb test-broadway-oban test-selfhost-compiler test-membrane test-otp test-otp-suites verify-pure-ir clean
 
 all: verify-pure-ir host unikernel-arm64 unikernel-x86_64
 
@@ -322,6 +322,23 @@ test-selfhost-compiler: selfhost-compiler
 		ERLC=$(ERLC) XBEAM=$(HOST_BIN) tests/run_selfhost_compiler_test.sh; \
 	else \
 		echo "tests/run_selfhost_compiler_test.sh not found yet."; exit 1; \
+	fi
+
+membrane: host
+	@mkdir -p examples/membrane/ebin
+	@echo "==> Compiling Membrane multimedia pipeline with elixirc..."
+	$(ELIXIRC) -o examples/membrane/ebin \
+		examples/membrane/lib/membrane/buffer.ex \
+		examples/membrane/lib/membrane/pipeline.ex \
+		examples/membrane/lib/membrane/audio.ex \
+		examples/membrane/lib/membrane/demo.ex
+
+test-membrane: membrane
+	@if [ -x tests/run_membrane_test.sh ]; then \
+		OTP_KERNEL_EBIN=$(OTP_KERNEL_EBIN) OTP_STDLIB_EBIN=$(OTP_STDLIB_EBIN) ELIXIR_EBIN=$(ELIXIR_EBIN) \
+		ELIXIRC=$(ELIXIRC) XBEAM=$(HOST_BIN) tests/run_membrane_test.sh; \
+	else \
+		echo "tests/run_membrane_test.sh not found yet."; exit 1; \
 	fi
 
 clean:

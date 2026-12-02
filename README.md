@@ -65,11 +65,13 @@ make test-ra-raft             # 3-node Raft consensus + leader re-election + on-
 make test-couchdb             # Append-only .couch DB (:5984) + MVCC _rev + MapReduce _view
 make test-emqx-mqtt           # MQTT 3.1.1 binary broker (:1883) + QoS 0/1 + wildcards + RETAIN
 make test-cowboy-ws           # HTTP/1.1 + RFC 6455 WebSockets + SHA-1 handshake + rooms
+make test-membrane            # Elixir Membrane audio DSP pipeline (Tone->Gain->Meter->WAV)
 ```
 
 ## Verified Results
 
-- **100% Pure LLVM IR**: 15 `.ll` files (~28,749 lines) + 2 linker scripts (`.ld`), zero C/C++/Rust/Zig/.s files (`make verify-pure-ir` & `./tests/audit.sh` pass).
+- **100% Pure LLVM IR**: 15 `.ll` files (~28,919 lines) + 2 linker scripts (`.ld`), zero C/C++/Rust/Zig/.s files (`make verify-pure-ir` & `./tests/audit.sh` pass).
+- **Membrane Multimedia Pipeline (`make test-membrane`)**: 4-stage Elixir demand-driven audio DSP pipeline (`ToneSource` -> `GainFilter` -> `MeterFilter` -> `WavSink`) processing 4,000 `s16le` PCM samples and writing a valid 8,044-byte RIFF/WAVE `.wav` file verified by Python `wave` stdlib natively on `xbeam --smp 4 --numa 2`.
 - **Self-Hosting OTP 28 Compiler (`make test-selfhost-compiler`)**: Runs real OTP 28 `erl_scan`, `erl_parse`, `compile:forms/2`, and `code:load_binary/3` live hot code reload natively inside `xbeam` under full ARM64 JIT (`mods=8 funcs=69 entries=3042`; emitted `.beam` verified on real OTP 28 `erl`).
 - **Elixir Broadway + Oban (`make test-broadway-oban`)**: Demand-driven GenStage pipeline (`Producer` -> 4 `Processors` -> `Batcher`, 100 events / 10 batches) + Oban job queue (delayed `send_after` jobs, backoff retries, dead-letter `discarded`).
 - **Ra / Khepri Raft Consensus (`make test-ra-raft`)**: 3-node Raft cluster with on-disk WAL (`file:*` + ETF `term_to_binary`/`binary_to_term`), leader election, quorum replication, leader kill + automatic re-election, and WAL recovery.

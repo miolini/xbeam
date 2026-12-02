@@ -125,6 +125,41 @@ done:
   ret i64 %t
 }
 
+; Atomically allocate {ok, Bin} in a single heap_alloc so GC cannot invalidate Bin
+define internal i64 @sys_ok_bin(ptr %proc, ptr %data, i64 %nbytes) {
+entry:
+  %dw0 = add i64 %nbytes, 7
+  %dw  = lshr i64 %dw0, 3
+  %tot = add i64 %dw, 2
+  %tot3 = add i64 %tot, 3
+  %obj = call ptr @heap_alloc(ptr %proc, i64 %tot3)
+  %har = add i64 %dw, 1
+  %hsh = shl i64 %har, 6
+  %hdr = or i64 %hsh, 32 ; SUBTAG_BINARY = 32
+  store i64 %hdr, ptr %obj, align 8
+  %nbits = shl i64 %nbytes, 3
+  %bp = getelementptr i64, ptr %obj, i64 1
+  store i64 %nbits, ptr %bp, align 8
+  %has = icmp sgt i64 %nbytes, 0
+  br i1 %has, label %cp, label %mk_tup
+cp:
+  %dst = getelementptr i64, ptr %obj, i64 2
+  call void @xbeam_memcpy(ptr %dst, ptr %data, i64 %nbytes)
+  br label %mk_tup
+mk_tup:
+  %bi = ptrtoint ptr %obj to i64
+  %bt = or i64 %bi, 2
+  %tup = getelementptr i64, ptr %obj, i64 %tot
+  store i64 128, ptr %tup, align 8
+  %tp1 = getelementptr i64, ptr %tup, i64 1
+  %tp2 = getelementptr i64, ptr %tup, i64 2
+  store i64 139, ptr %tp1, align 8 ; ok
+  store i64 %bt, ptr %tp2, align 8
+  %ti = ptrtoint ptr %tup to i64
+  %tt = or i64 %ti, 2
+  ret i64 %tt
+}
+
 ; Compute exact byte length of an iodata term (binary, small-int byte, or nested list)
 define internal i64 @sys_iolist_size(i64 %term) {
 entry:
@@ -373,8 +408,7 @@ f_pread:
   %pr_le0 = icmp sle i64 %pr_len, 0
   br i1 %pr_le0, label %f_pread_empty, label %f_pread_alloc
 f_pread_empty:
-  %eb = call i64 @sys_make_bin(ptr %proc, ptr %path_buf, i64 0)
-  %et = call i64 @sys_tuple2(ptr %proc, i64 139, i64 %eb)
+  %et = call i64 @sys_ok_bin(ptr %proc, ptr %path_buf, i64 0)
   ret i64 %et
 f_pread_alloc:
   %pr_pg0 = add i64 %pr_len, 4095
@@ -391,9 +425,8 @@ f_pread_chk:
   %pr_ok = icmp sgt i64 %pr_n, 0
   br i1 %pr_ok, label %f_pread_ok, label %f_pread_err
 f_pread_ok:
-  %pr_bin = call i64 @sys_make_bin(ptr %proc, ptr %pr_buf, i64 %pr_n)
+  %pr_res = call i64 @sys_ok_bin(ptr %proc, ptr %pr_buf, i64 %pr_n)
   call void @hal_free_pages(ptr %pr_buf, i64 %pr_pgs)
-  %pr_res = call i64 @sys_tuple2(ptr %proc, i64 139, i64 %pr_bin)
   ret i64 %pr_res
 f_pread_err:
   call void @hal_free_pages(ptr %pr_buf, i64 %pr_pgs)
@@ -464,8 +497,7 @@ f_rf_chk0:
   br i1 %rfsz_0, label %f_rf_empty, label %f_rf_read
 f_rf_empty:
   call void @hal_file_close(i32 %rfd)
-  %rf_eb = call i64 @sys_make_bin(ptr %proc, ptr %path_buf, i64 0)
-  %rf_et = call i64 @sys_tuple2(ptr %proc, i64 139, i64 %rf_eb)
+  %rf_et = call i64 @sys_ok_bin(ptr %proc, ptr %path_buf, i64 0)
   ret i64 %rf_et
 f_rf_read:
   %rf_pg0 = add i64 %rfsz, 4095
@@ -485,9 +517,8 @@ rf_step:
   br i1 %rf_gok, label %rf_loop, label %rf_done
 rf_done:
   call void @hal_file_close(i32 %rfd)
-  %rf_bin = call i64 @sys_make_bin(ptr %proc, ptr %rf_buf, i64 %rf_off)
+  %rf_res = call i64 @sys_ok_bin(ptr %proc, ptr %rf_buf, i64 %rf_off)
   call void @hal_free_pages(ptr %rf_buf, i64 %rf_pgs)
-  %rf_res = call i64 @sys_tuple2(ptr %proc, i64 139, i64 %rf_bin)
   ret i64 %rf_res
 
 c_wfile:
