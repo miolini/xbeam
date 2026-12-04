@@ -1071,15 +1071,17 @@ store_ud:
 
 st_slot:
   %up = getelementptr [1024 x i64], ptr @g_ep_udata, i64 0, i64 %fd64
-  store i64 %udata, ptr %up, align 8
+  store atomic i64 %udata, ptr %up release, align 8
   br label %do_ctl
 
 do_ctl:
   %ev = alloca [16 x i8], align 8
   ; EPOLLIN (1) | EPOLLONESHOT (0x40000000) = 1073741825
   store i32 1073741825, ptr %ev, align 4
+  %padp = getelementptr i8, ptr %ev, i64 4
+  store i32 0, ptr %padp, align 4
   %dp = getelementptr i8, ptr %ev, i64 8
-  store i64 %fd64, ptr %dp, align 4
+  store i64 %fd64, ptr %dp, align 8
   ; Try EPOLL_CTL_ADD (1); if EEXIST (already registered), fall back to EPOLL_CTL_MOD (3)
   %rc1 = call i32 @epoll_ctl(i32 %kq, i32 1, i32 %fd, ptr %ev)
   %ok1 = icmp eq i32 %rc1, 0
@@ -1164,7 +1166,7 @@ copy_body:
 
 ld_ud:
   %up = getelementptr [1024 x i64], ptr @g_ep_udata, i64 0, i64 %fd64
-  %udv = load i64, ptr %up, align 8
+  %udv = load atomic i64, ptr %up acquire, align 8
   br label %copy_cont
 
 zero_ud:

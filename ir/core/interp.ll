@@ -1461,13 +1461,30 @@ do_hibernate3:
   %hb_m   = load i64, ptr %hb_x0p, align 8
   %hb_f   = load i64, ptr %hb_x1p, align 8
   %hb_lst = load i64, ptr %hb_x2p, align 8
-  br label %hb_unpack
+  ; Validate Mod & Fun are atoms and Args is a list (or nil)
+  %hb_mim = and i64 %hb_m, 63
+  %hb_fim = and i64 %hb_f, 63
+  %hb_mok = icmp eq i64 %hb_mim, 11
+  %hb_fok = icmp eq i64 %hb_fim, 11
+  %hb_mfok = and i1 %hb_mok, %hb_fok
+  br i1 %hb_mfok, label %hb_unpack, label %hb_badarg
+hb_badarg:
+  %hb_cp = getelementptr %struct.Process, ptr %proc, i32 0, i32 16
+  %hb_rp = getelementptr %struct.Process, ptr %proc, i32 0, i32 17
+  store i64 203, ptr %hb_cp, align 8
+  store i64 331, ptr %hb_rp, align 8
+  br label %handle_exception
 hb_unpack:
   %hb_c = phi i64 [ %hb_lst, %do_hibernate3 ], [ %hb_tl, %hb_ubody ]
   %hb_n = phi i64 [ 0, %do_hibernate3 ], [ %hb_n1, %hb_ubody ]
   %hb_pt = and i64 %hb_c, 3
   %hb_isl = icmp eq i64 %hb_pt, 1
-  br i1 %hb_isl, label %hb_ubody, label %hb_udone
+  %hb_room = icmp slt i64 %hb_n, 255
+  %hb_go_u = and i1 %hb_isl, %hb_room
+  br i1 %hb_go_u, label %hb_ubody, label %hb_uchk
+hb_uchk:
+  %hb_end_nil = icmp eq i64 %hb_c, 59
+  br i1 %hb_end_nil, label %hb_udone, label %hb_badarg
 hb_ubody:
   %hb_la = and i64 %hb_c, -4
   %hb_lp = inttoptr i64 %hb_la to ptr
@@ -1632,11 +1649,11 @@ ap3_bok:
 
 chk_nat_bif:
   ; Check dynamic NIF registry first (loaded NIFs override Erlang stub functions!)
-  %nif_fnd_p = alloca i32, align 4
-  store i32 0, ptr %nif_fnd_p, align 4
+  %nif_fnd_p = alloca i64, align 8
+  store i64 0, ptr %nif_fnd_p, align 8
   %nif_res = call i64 @nif_dispatch(ptr %proc, i64 %im_atom, i64 %if_atom, i64 %ia_val, ptr %nif_fnd_p)
-  %nif_fnd = load i32, ptr %nif_fnd_p, align 4
-  %is_nif = icmp ne i32 %nif_fnd, 0
+  %nif_fnd = load i64, ptr %nif_fnd_p, align 8
+  %is_nif = icmp ne i64 %nif_fnd, 0
   br i1 %is_nif, label %ext_nif_done, label %chk_nat_bif2
 ext_nif_done:
   %nif_excp = getelementptr %struct.Process, ptr %proc, i32 0, i32 16

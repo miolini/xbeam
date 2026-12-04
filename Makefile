@@ -61,7 +61,7 @@ QEMU_X86_FLAGS := -M q35 -smp 4,sockets=2,cores=2 -m 512M \
 	-numa node,nodeid=0,cpus=0-1,memdev=m0 -numa node,nodeid=1,cpus=2-3,memdev=m1 \
 	-nic none -nographic -monitor none
 
-.PHONY: all host linux-x86_64 linux-arm64 windows-x86_64 unikernel-arm64 unikernel-x86_64 phoenix-hello openriak rabbitmq ra-raft emqx-mqtt cowboy-ws couchdb broadway-oban selfhost-compiler membrane dist-erlang repl otp-dist-wire tls13-https bench-1m test-host test-cross-platform test-arm64 test-x86_64 test-phoenix test-openriak test-rabbitmq test-ra-raft test-emqx-mqtt test-cowboy-ws test-couchdb test-broadway-oban test-selfhost-compiler test-membrane test-roadmap test-dist test-repl test-unikernel-net test-otp-dist-wire test-prod-gaps test-unikernel-blk test-tls13 test-final-tier test-final-gaps test-otp test-otp-suites verify-pure-ir clean
+.PHONY: all host linux-x86_64 linux-arm64 windows-x86_64 unikernel-arm64 unikernel-x86_64 phoenix-hello openriak rabbitmq ra-raft emqx-mqtt cowboy-ws couchdb broadway-oban selfhost-compiler membrane dist-erlang repl otp-dist-wire tls13-https bench-1m test-host test-cross-platform test-linux-docker test-arm64 test-x86_64 test-phoenix test-openriak test-rabbitmq test-ra-raft test-emqx-mqtt test-cowboy-ws test-couchdb test-broadway-oban test-selfhost-compiler test-membrane test-roadmap test-dist test-repl test-unikernel-net test-otp-dist-wire test-prod-gaps test-unikernel-blk test-tls13 test-final-tier test-final-gaps test-otp test-otp-suites verify-pure-ir clean
 
 all: verify-pure-ir host unikernel-arm64 unikernel-x86_64
 
@@ -512,6 +512,13 @@ test-final-gaps: host
 		ERLC=$(ERLC) XBEAM=$(HOST_BIN) CLANG=$(CLANG) tests/run_final_gaps_test.sh; \
 	else \
 		echo "tests/run_final_gaps_test.sh not found yet."; exit 1; \
+	fi
+
+test-linux-docker: linux-arm64 linux-x86_64
+	@if [ -x tests/run_linux_docker_test.sh ]; then \
+		ERLC=$(ERLC) tests/run_linux_docker_test.sh; \
+	else \
+		echo "tests/run_linux_docker_test.sh not found yet."; exit 1; \
 	fi
 
 clean:

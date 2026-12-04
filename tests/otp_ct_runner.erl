@@ -1,14 +1,13 @@
 -module(otp_ct_runner).
--export([run_suite/1, run_cases/2, run_all/0, run_one_proc/3]).
+-export([run_suite/1, run_cases/2, run_all/0,
+         run_batch1/0, run_batch2/0, run_batch3/0, run_batch4/0,
+         run_one_proc/3]).
 
-%% Entry point invoked by `make test-otp-suites`:
-%%   build/host/xbeam --smp 4 --numa 2 -pa build/tests/otp_suites \
-%%       -pa $OTP_STDLIB_EBIN -pa $OTP_KERNEL_EBIN -s otp_ct_runner run_all
-%%
-%% Runs 133 unmodified official Erlang/OTP 28 BEAM emulator testcases across
-%% 31 suites from reference/otp/erts/emulator/test/*_SUITE.erl.
-run_all() ->
-    Suites = [
+%% Entry points invoked by `make test-otp-suites`:
+%%   run_batch1/0 + run_batch2/0 across 50 unmodified official Erlang/OTP 28
+%%   BEAM emulator suites from reference/otp/erts/emulator/test/*_SUITE.erl.
+batch1_suites() ->
+    [
         {nested_SUITE, [
             case_in_case, case_in_after, catch_in_catch, bif_in_bif
         ]},
@@ -20,7 +19,9 @@ run_all() ->
         {tuple_SUITE, [
             build_and_match, t_size, t_tuple_size,
             t_list_to_upper_boundry_tuple, t_tuple_to_list,
-            t_element, t_setelement, tuple_with_case,
+            t_element, t_setelement, t_make_upper_boundry_tuple_2,
+            t_append_element, t_append_element_upper_boundry,
+            t_insert_element, t_delete_element, tuple_with_case,
             tuple_in_guard, record_update, bad_tuple_match
         ]},
         {map_SUITE, [
@@ -30,9 +31,9 @@ run_all() ->
             t_update_map_expressions, t_update_assoc, t_update_assoc_large,
             t_guard_bifs, t_guard_sequence, t_guard_sequence_large,
             t_guard_update, t_guard_update_large, t_guard_receive,
-            t_list_comprehension, t_map_equal, t_bif_map_get,
-            t_bif_map_new, t_bif_map_take_large, t_bif_map_to_list,
-            t_has_map_fields
+            t_guard_receive_large, t_list_comprehension, t_map_equal,
+            t_bif_map_get, t_bif_map_new, t_bif_map_take_large,
+            t_bif_map_to_list, t_has_map_fields
         ]},
         {list_bif_SUITE, [
             hd_test, tl_test, t_length
@@ -53,7 +54,8 @@ run_all() ->
             bad_fun_call, bad_arglist, t_is_function2
         ]},
         {monitor_SUITE, [
-            case_1, case_1a, case_2, case_2a, demon_1, demon_2, large_exit
+            case_1, case_1a, case_2, case_2a, demon_1, demon_2, large_exit,
+            unexpected_alias_at_demonitor_gh5310
         ]},
         {bs_match_int_SUITE, [
             mml, unit, signed_integer
@@ -63,12 +65,15 @@ run_all() ->
             writable_binary_matched, otp_7198, unordered_bindings
         ]},
         {binary_SUITE, [
-            t_iolist_size_huge_list, t_iolist_size_huge_bad_arg_list,
-            t_iolist_size_shallow_trapping, t_iolist_size_shallow_short_lists,
-            t_iolist_size_shallow_tiny_lists
+            bad_split, t_iolist_size_huge_list,
+            t_iolist_size_huge_bad_arg_list, t_iolist_size_shallow_trapping,
+            t_iolist_size_shallow_short_lists, t_iolist_size_shallow_tiny_lists,
+            t_iolist_size_deep_trapping, t_iolist_size_deep_short_lists,
+            t_iolist_size_deep_tiny_lists, bad_size, big_binary_to_term,
+            sub_bin_copy, unsorted_map_in_map, otp_5484, otp_5933, otp_6817
         ]},
         {big_SUITE, [
-            t_div, bxor_2pow, band_2pow, powmod
+            t_div, bxor_2pow, band_2pow, powmod, otp_6692
         ]},
         {float_SUITE, [
             denormalized, match, write, t_mul_add_ops
@@ -99,7 +104,11 @@ run_all() ->
         ]},
         {bs_bincomp_SUITE, [
             byte_aligned, extended_byte_aligned, mixed
-        ]},
+        ]}
+    ].
+
+batch2_suites() ->
+    [
         {hash_SUITE, [
             test_phash2_4GB_plus_bin, test_iovblockhash
         ]},
@@ -119,7 +128,84 @@ run_all() ->
         {signal_SUITE, [
             monitor_order
         ]}
-    ],
+    ].
+
+batch3_suites() ->
+    [
+        {beam_SUITE, [
+            apply_last_bif, big_lists, fconv, swap_temp_apply,
+            put_list_dealloc
+        ]},
+        {distribution_SUITE, [
+            local_send_small, local_send_big, local_send_legal,
+            trap_bif_3, hopeful_export_fun_bug
+        ]},
+        {evil_SUITE, [
+            heap_frag, encode_decode_ext, decode_integer_ext,
+            decode_small_big_ext, decode_large_big_ext_neg, decode_too_small
+        ]},
+        {statistics_SUITE, [
+            wall_clock_zero_diff, runtime_zero_diff, runtime_diff, badarg
+        ]},
+        {system_info_SUITE, [
+            system_version, procs_bug
+        ]},
+        {receive_SUITE, [
+            receive_in_between, receive_opt_exception, receive_opt_recursion
+        ]},
+        {a_SUITE, [
+            leaked_processes, used_thread_specific_events
+        ]},
+        {bs_construct_SUITE, [
+            many_segments
+        ]},
+        {efile_SUITE, [
+            proc_zero_sized_files
+        ]}
+    ].
+
+batch4_suites() ->
+    [
+        {nif_SUITE, [
+            consume_timeslice
+        ]},
+        {prim_eval_SUITE, [
+            'ERL-365'
+        ]},
+        {trace_session_SUITE, [
+            end_of_list
+        ]},
+        {crypto_SUITE, [
+            error
+        ]}
+    ].
+
+run_batch1() ->
+    Suites = batch1_suites(),
+    {P, F} = run_suites(Suites, 0, 0),
+    io:format("OTP_BATCH_SUMMARY batch=1 suites=~p pass=~p fail=~p~n", [length(Suites), P, F]),
+    {ok, P, F}.
+
+run_batch2() ->
+    Suites = batch2_suites(),
+    {P, F} = run_suites(Suites, 0, 0),
+    io:format("OTP_BATCH_SUMMARY batch=2 suites=~p pass=~p fail=~p~n", [length(Suites), P, F]),
+    {ok, P, F}.
+
+run_batch3() ->
+    Suites = batch3_suites(),
+    {P, F} = run_suites(Suites, 0, 0),
+    io:format("OTP_BATCH_SUMMARY batch=3 suites=~p pass=~p fail=~p~n", [length(Suites), P, F]),
+    {ok, P, F}.
+
+run_batch4() ->
+    Suites = batch4_suites(),
+    {P, F} = run_suites(Suites, 0, 0),
+    io:format("OTP_BATCH_SUMMARY batch=4 suites=~p pass=~p fail=~p~n", [length(Suites), P, F]),
+    {ok, P, F}.
+
+run_all() ->
+    Suites = batch1_suites() ++ batch2_suites() ++ batch3_suites() ++ batch4_suites(),
     {P, F} = run_suites(Suites, 0, 0),
     io:format("OTP_SUITES_SUMMARY suites=~p pass=~p fail=~p~n", [length(Suites), P, F]),
     {ok, P, F}.
@@ -185,7 +271,7 @@ run_cases_acc(Mod, [Case | Rest], P, F) ->
 
 run_one_proc(Parent, Mod, Case) ->
     try
-        _ = Mod:Case([]),
+        _ = Mod:Case([{priv_dir, "/tmp/"}, {test_group, default}]),
         Parent ! {case_ok, self()}
     catch
         Class:Reason ->

@@ -84,6 +84,11 @@ declare i64  @sys_statistics(ptr, i64)
 declare i64  @sys_system_monitor(ptr, i64, i64, i64)
 declare void @xbeam_write_crash_dump(ptr, i64)
 declare i64  @nif_dispatch(ptr, i64, i64, i64, ptr)
+declare i64  @sys_crc32(ptr, i64, i64, i64)
+declare i64  @sys_adler32(ptr, i64, i64, i64)
+declare i64  @sys_md5_update(ptr, i64, i64)
+declare i64  @sys_term_type(i64)
+declare i64  @sys_process_info_1(ptr, ptr)
 declare i64  @gc_reclaim_copy(ptr, i64, i64)
 declare i64  @sched_dirty_cpu_count()
 declare i64  @sched_dirty_io_count()
@@ -188,6 +193,14 @@ declare i64  @beam_call_mfa_sync(ptr, i64, i64, i64)
 @.f_memory  = private unnamed_addr constant [6 x i8]  c"memory"
 @.f_stats   = private unnamed_addr constant [10 x i8] c"statistics"
 @.f_sysmon  = private unnamed_addr constant [14 x i8] c"system_monitor"
+@.f_crc32   = private unnamed_addr constant [5 x i8]  c"crc32"
+@.f_adler32 = private unnamed_addr constant [7 x i8]  c"adler32"
+@.f_md5i    = private unnamed_addr constant [8 x i8]  c"md5_init"
+@.f_md5u    = private unnamed_addr constant [10 x i8] c"md5_update"
+@.f_md5f    = private unnamed_addr constant [9 x i8]  c"md5_final"
+@.f_isalive = private unnamed_addr constant [8 x i8]  c"is_alive"
+@.f_phash   = private unnamed_addr constant [5 x i8]  c"phash"
+@.f_ttype   = private unnamed_addr constant [9 x i8]  c"term_type"
 @.s_dcpu    = private unnamed_addr constant [20 x i8] c"dirty_cpu_schedulers"
 @.s_dcpuo   = private unnamed_addr constant [27 x i8] c"dirty_cpu_schedulers_online"
 @.s_dio     = private unnamed_addr constant [19 x i8] c"dirty_io_schedulers"
@@ -1077,11 +1090,11 @@ done:
 
 define i64 @bif_dispatch(ptr %proc, i64 %mod_atom, i64 %fun_atom, i64 %arity) {
 entry:
-  %bd_nfnd = alloca i32, align 4
-  store i32 0, ptr %bd_nfnd, align 4
+  %bd_nfnd = alloca i64, align 8
+  store i64 0, ptr %bd_nfnd, align 8
   %bd_nres = call i64 @nif_dispatch(ptr %proc, i64 %mod_atom, i64 %fun_atom, i64 %arity, ptr %bd_nfnd)
-  %bd_nfv = load i32, ptr %bd_nfnd, align 4
-  %bd_isnif = icmp ne i32 %bd_nfv, 0
+  %bd_nfv = load i64, ptr %bd_nfnd, align 8
+  %bd_isnif = icmp ne i64 %bd_nfv, 0
   br i1 %bd_isnif, label %ret_nif_res, label %bd_normal
 ret_nif_res:
   ret i64 %bd_nres
@@ -3181,9 +3194,15 @@ c_otp_pinfo:
 b_pinfo:
   %pi_target = call ptr @proc_lookup(i64 %a0)
   %pi_alive = icmp ne ptr %pi_target, null
-  br i1 %pi_alive, label %b_pinfo_go, label %b_pinfo_undef
+  br i1 %pi_alive, label %b_pinfo_ar, label %b_pinfo_undef
 b_pinfo_undef:
   ret i64 267 ; undefined
+b_pinfo_ar:
+  %pi_is1 = icmp eq i64 %arity, 1
+  br i1 %pi_is1, label %b_pinfo_1, label %b_pinfo_go
+b_pinfo_1:
+  %pi1_r = call i64 @sys_process_info_1(ptr %proc, ptr %pi_target)
+  ret i64 %pi1_r
 b_pinfo_go:
   %pi_kl = alloca i64, align 8
   %pi_kn = call ptr @atom_name(i64 %a1, ptr %pi_kl)
@@ -3392,7 +3411,7 @@ b_float:
 b_float_go:
   %flt_d = call double @term_to_double(i64 %a0)
   %flt_fin = call i1 @bif_is_finite(double %flt_d)
-  br i1 %flt_fin, label %b_float_mk, label %badarith
+  br i1 %flt_fin, label %b_float_mk, label %badarg
 b_float_mk:
   %flt_r = call i64 @term_make_float(ptr %proc, double %flt_d)
   ret i64 %flt_r
@@ -3468,10 +3487,72 @@ b_stats:
 
 c_otp_sysmon:
   %is_sysm = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_sysmon, i64 14)
-  br i1 %is_sysm, label %b_sysmon, label %c_otp_sublst
+  br i1 %is_sysm, label %b_sysmon, label %c_otp_crc32
 b_sysmon:
   %sysm_r = call i64 @sys_system_monitor(ptr %proc, i64 %arity, i64 %a0, i64 %a1)
   ret i64 %sysm_r
+
+c_otp_crc32:
+  %is_crc = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_crc32, i64 5)
+  br i1 %is_crc, label %b_crc32, label %c_otp_adler32
+b_crc32:
+  %crc_r = call i64 @sys_crc32(ptr %proc, i64 %arity, i64 %a0, i64 %a1)
+  ret i64 %crc_r
+
+c_otp_adler32:
+  %is_adl = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_adler32, i64 7)
+  br i1 %is_adl, label %b_adler32, label %c_otp_md5i
+b_adler32:
+  %adl_r = call i64 @sys_adler32(ptr %proc, i64 %arity, i64 %a0, i64 %a1)
+  ret i64 %adl_r
+
+c_otp_md5i:
+  %is_md5i = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_md5i, i64 8)
+  br i1 %is_md5i, label %b_md5i, label %c_otp_md5u
+b_md5i:
+  %md5i_r = call i64 @term_make_bin(ptr %proc, ptr null, i64 0)
+  ret i64 %md5i_r
+
+c_otp_md5u:
+  %is_md5u = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_md5u, i64 10)
+  br i1 %is_md5u, label %b_md5u, label %c_otp_md5f
+b_md5u:
+  %md5u_r = call i64 @sys_md5_update(ptr %proc, i64 %a0, i64 %a1)
+  ret i64 %md5u_r
+
+c_otp_md5f:
+  %is_md5f = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_md5f, i64 9)
+  br i1 %is_md5f, label %b_md5f, label %c_otp_isalive
+b_md5f:
+  %md5f_r = call i64 @sys_md5(ptr %proc, i64 %a0)
+  ret i64 %md5f_r
+
+c_otp_isalive:
+  %is_alv = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_isalive, i64 8)
+  br i1 %is_alv, label %b_isalive, label %c_otp_phash
+b_isalive:
+  ret i64 11 ; false
+
+c_otp_phash:
+  %is_ph = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_phash, i64 5)
+  br i1 %is_ph, label %b_phash, label %c_otp_sublst
+b_phash:
+  %ph_im = and i64 %a1, 15
+  %ph_isi = icmp eq i64 %ph_im, 15
+  br i1 %ph_isi, label %b_phash_chk, label %badarg
+b_phash_chk:
+  %ph_rng = ashr i64 %a1, 4
+  %ph_pos = icmp sgt i64 %ph_rng, 0
+  br i1 %ph_pos, label %b_phash_go, label %badarg
+b_phash_go:
+  %ph_etf = call i64 @etf_term_to_binary(ptr %proc, i64 %a0)
+  %ph_crc_t = call i64 @sys_crc32(ptr %proc, i64 1, i64 %ph_etf, i64 0)
+  %ph_h = ashr i64 %ph_crc_t, 4
+  %ph_m = urem i64 %ph_h, %ph_rng
+  %ph_1 = add i64 %ph_m, 1
+  %ph_sh = shl i64 %ph_1, 4
+  %ph_t = or i64 %ph_sh, 15
+  ret i64 %ph_t
 
 c_otp_sublst:
   %is_sl = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_sublst, i64 2)
@@ -4961,6 +5042,12 @@ b_bin_match_miss:
 ; Module: erts_internal
 ; =============================================================================
 mod_ertsi:
+  %is_ttype = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_ttype, i64 9)
+  br i1 %is_ttype, label %b_ei_ttype, label %c_ei_cmpt
+b_ei_ttype:
+  %eitt_r = call i64 @sys_term_type(i64 %a0)
+  ret i64 %eitt_r
+c_ei_cmpt:
   %is_cmpt = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_cmpterm, i64 8)
   br i1 %is_cmpt, label %b_ei_cmp, label %c_ei_mapnxt
 b_ei_cmp:

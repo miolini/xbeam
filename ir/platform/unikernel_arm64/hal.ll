@@ -169,6 +169,7 @@ module asm "  mrs  x2, cntfrq_el0"
 module asm "  movz x3, #1000"
 module asm "  udiv x2, x2, x3"              ; 1ms tick
 module asm "  msr  cntv_tval_el0, x2"
+module asm "  isb"                          ; ensure timer deasserts before GICC_EOIR
 module asm "1:"
 module asm "  and  w2, w1, #0x3ff"
 module asm "  cmp  w2, #1020"               ; skip EOI for spurious (1020..1023)

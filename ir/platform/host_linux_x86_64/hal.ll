@@ -1026,7 +1026,7 @@ store_ud:
 
 st_slot:
   %up = getelementptr [1024 x i64], ptr @g_ep_udata, i64 0, i64 %fd64
-  store i64 %udata, ptr %up, align 8
+  store atomic i64 %udata, ptr %up release, align 8
   br label %do_ctl
 
 do_ctl:
@@ -1119,7 +1119,7 @@ copy_body:
 
 ld_ud:
   %up = getelementptr [1024 x i64], ptr @g_ep_udata, i64 0, i64 %fd64
-  %udv = load i64, ptr %up, align 8
+  %udv = load atomic i64, ptr %up acquire, align 8
   br label %copy_cont
 
 zero_ud:

@@ -33,7 +33,8 @@
   i32,    ; 7: ngroups (starts at 1 for group 0, max 10)
   i32,    ; 8: nguards (max 32)
   i32,    ; 9: caseless
-  i32     ; 10: err (0 = ok, 1 = syntax error)
+  i32,    ; 10: err (0 = ok, 1 = syntax error)
+  i32     ; 11: depth (recursion depth guard, max 64)
 }
 
 ; =============================================================================
@@ -50,7 +51,7 @@ entry:
   ret i8 %r
 }
 
-define internal void @re_cls_zero(ptr %cls32) {
+define internal void @re_cls_zero(ptr %cls32) "no-builtin-memset" {
 entry:
   br label %loop
 loop:
@@ -557,13 +558,13 @@ done:
   ret void
 }
 
-; Parse decimal integer in {n,m}; returns value >= 0 or -1 if no digits
+; Parse decimal integer in {n,m}; returns value in [0..512] or -1 if no digits / overflow
 define internal i32 @re_parse_uint(ptr %comp) {
 entry:
   br label %loop
 loop:
-  %val = phi i32 [ 0, %entry ], [ %nval, %body ]
-  %got = phi i1  [ false, %entry ], [ true, %body ]
+  %val = phi i32 [ 0, %entry ], [ %nval, %body_ok ]
+  %got = phi i1  [ false, %entry ], [ true, %body_ok ]
   %pk  = call i32 @re_peek(ptr %comp)
   %ge0 = icmp sge i32 %pk, 48
   %le9 = icmp sle i32 %pk, 57
@@ -574,7 +575,13 @@ body:
   %d = sub i32 %pk, 48
   %m = mul i32 %val, 10
   %nval = add i32 %m, %d
+  %too_big = icmp sgt i32 %nval, 512
+  br i1 %too_big, label %ovf, label %body_ok
+body_ok:
   br label %loop
+ovf:
+  call void @re_set_err(ptr %comp)
+  ret i32 -1
 done:
   %r = select i1 %got, i32 %val, i32 -1
   ret i32 %r
@@ -874,7 +881,11 @@ br_req_loop_init:
 req_loop:
   %ri = phi i32 [ 1, %br_req_loop_init ], [ %nri, %req_body ]
   %rc = icmp slt i32 %ri, %min_n
-  br i1 %rc, label %req_body, label %after_req
+  br i1 %rc, label %req_chk_err, label %after_req
+req_chk_err:
+  %r_ev = load i32, ptr %ep
+  %r_err = icmp ne i32 %r_ev, 0
+  br i1 %r_err, label %ret0, label %req_body
 req_body:
   call void @re_clone_range(ptr %comp, i32 %atom_start, i32 %atom_end)
   %nri = add i32 %ri, 1
@@ -909,7 +920,11 @@ opt_loop:
   %osrc_s = phi i32 [ %src_s0, %br_min0_fin ], [ %atom_start, %chk_opt_r ], [ %osrc_s, %opt_body ]
   %osrc_e = phi i32 [ %src_e0, %br_min0_fin ], [ %atom_end, %chk_opt_r ], [ %osrc_e, %opt_body ]
   %oc = icmp slt i32 %oi, %ocnt
-  br i1 %oc, label %opt_body, label %ret1
+  br i1 %oc, label %opt_chk_err, label %ret1
+opt_chk_err:
+  %o_ev = load i32, ptr %ep
+  %o_err = icmp ne i32 %o_ev, 0
+  br i1 %o_err, label %ret0, label %opt_body
 opt_body:
   %osp = load i32, ptr %np
   %obody = add i32 %osp, 1
@@ -950,6 +965,16 @@ done:
 
 define internal void @re_parse_alt(ptr %comp) {
 entry:
+  %dp = getelementptr %struct.ReComp, ptr %comp, i32 0, i32 11
+  %d0 = load i32, ptr %dp
+  %too_deep = icmp sge i32 %d0, 64
+  br i1 %too_deep, label %err_depth, label %enter_alt
+err_depth:
+  call void @re_set_err(ptr %comp)
+  ret void
+enter_alt:
+  %d1 = add i32 %d0, 1
+  store i32 %d1, ptr %dp
   %np = getelementptr %struct.ReComp, ptr %comp, i32 0, i32 4
   %start = load i32, ptr %np
   call void @re_parse_seq(ptr %comp)
@@ -980,6 +1005,7 @@ do_alt:
   store i32 %after, ptr %ja
   br label %done
 done:
+  store i32 %d0, ptr %dp
   ret void
 }
 
@@ -988,13 +1014,14 @@ done:
 ; =============================================================================
 
 define internal i1 @re_exec(ptr %insts, ptr %classes, ptr %subj, i64 %slen,
-                            i64 %start_pos, i32 %caseless, ptr %slots20) {
+                            i64 %start_pos, i32 %caseless, ptr %slots20, ptr %total_steps) {
 entry:
   %ch_pc    = alloca [512 x i32], align 4
   %ch_pos   = alloca [512 x i64], align 8
   %ch_tr    = alloca [512 x i32], align 4
   %tr_slot  = alloca [2048 x i32], align 4
   %tr_val   = alloca [2048 x i64], align 8
+  %init_steps = load i32, ptr %total_steps
   br label %step
 
 step:
@@ -1002,8 +1029,8 @@ step:
   %pos   = phi i64 [ %start_pos, %entry ], [ %npos, %next ], [ %bt_pos, %bt_done ]
   %ctop  = phi i32 [ 0, %entry ], [ %nctop, %next ], [ %bt_ctop, %bt_done ]
   %ttop  = phi i32 [ 0, %entry ], [ %nttop, %next ], [ %bt_ttop, %bt_done ]
-  %steps = phi i32 [ 0, %entry ], [ %nsteps, %next ], [ %bt_steps, %bt_done ]
-  %too_many = icmp sgt i32 %steps, 200000
+  %steps = phi i32 [ %init_steps, %entry ], [ %nsteps, %next ], [ %bt_steps, %bt_done ]
+  %too_many = icmp sge i32 %steps, 1000000
   br i1 %too_many, label %ret_false, label %fetch
 
 fetch:
@@ -1028,6 +1055,7 @@ fetch:
   ]
 
 op_match:
+  store i32 %nsteps0, ptr %total_steps
   ret i1 true
 
 op_char:
@@ -1165,6 +1193,8 @@ bt_done:
   br label %step
 
 ret_false:
+  %end_steps = phi i32 [ %steps, %step ], [ %nsteps0, %backtrack ]
+  store i32 %end_steps, ptr %total_steps
   ret i1 false
 }
 
@@ -1173,12 +1203,20 @@ ret_false:
 ; =============================================================================
 
 define i64 @re_match_nfa(ptr %pat, i64 %plen, ptr %subj, i64 %slen, i64 %start_pos,
-                         ptr %out_starts, ptr %out_ends, i64 %max_caps, i32 %caseless) {
+                         ptr %out_starts, ptr %out_ends, i64 %max_caps, i32 %caseless) "no-builtin-memset" {
 entry:
   %bad_p = icmp slt i64 %plen, 0
   %bad_s = icmp slt i64 %slen, 0
+  %pat_null = icmp eq ptr %pat, null
+  %pat_pos  = icmp sgt i64 %plen, 0
+  %bad_pn   = and i1 %pat_null, %pat_pos
+  %subj_null = icmp eq ptr %subj, null
+  %subj_pos  = icmp sgt i64 %slen, 0
+  %bad_sn    = and i1 %subj_null, %subj_pos
   %bad_0 = or i1 %bad_p, %bad_s
-  br i1 %bad_0, label %ret_err, label %init_comp
+  %bad_1 = or i1 %bad_pn, %bad_sn
+  %bad_any = or i1 %bad_0, %bad_1
+  br i1 %bad_any, label %ret_err, label %init_comp
 ret_err:
   ret i64 -1
 
@@ -1187,6 +1225,8 @@ init_comp:
   %classes = alloca [64 x [32 x i8]], align 1
   %comp    = alloca %struct.ReComp, align 8
   %slots   = alloca [20 x i64], align 8
+  %total_steps = alloca i32, align 4
+  store i32 0, ptr %total_steps
   %f0 = getelementptr %struct.ReComp, ptr %comp, i32 0, i32 0
   %f1 = getelementptr %struct.ReComp, ptr %comp, i32 0, i32 1
   %f2 = getelementptr %struct.ReComp, ptr %comp, i32 0, i32 2
@@ -1198,6 +1238,7 @@ init_comp:
   %f8 = getelementptr %struct.ReComp, ptr %comp, i32 0, i32 8
   %f9 = getelementptr %struct.ReComp, ptr %comp, i32 0, i32 9
   %f10 = getelementptr %struct.ReComp, ptr %comp, i32 0, i32 10
+  %f11 = getelementptr %struct.ReComp, ptr %comp, i32 0, i32 11
   store ptr %pat,      ptr %f0
   store i64 %plen,     ptr %f1
   store i64 0,         ptr %f2
@@ -1209,6 +1250,7 @@ init_comp:
   store i32 0,         ptr %f8
   store i32 %caseless, ptr %f9
   store i32 0,         ptr %f10
+  store i32 0,         ptr %f11
   ; Emit SAVE(0), parse pattern, emit SAVE(1), emit MATCH
   call i32 @re_emit(ptr %comp, i32 8, i32 0, i32 0)
   call void @re_parse_alt(ptr %comp)
@@ -1250,8 +1292,13 @@ sl_body:
 
 run_vm:
   %matched = call i1 @re_exec(ptr %insts, ptr %classes, ptr %subj, i64 %slen,
-                              i64 %tpos, i32 %caseless, ptr %slots)
-  br i1 %matched, label %copy_caps, label %search_next
+                              i64 %tpos, i32 %caseless, ptr %slots, ptr %total_steps)
+  br i1 %matched, label %copy_caps, label %chk_budget
+
+chk_budget:
+  %cur_steps = load i32, ptr %total_steps
+  %budget_out = icmp sge i32 %cur_steps, 1000000
+  br i1 %budget_out, label %ret_nomatch, label %search_next
 
 search_next:
   %ntpos = add i64 %tpos, 1
@@ -1260,11 +1307,18 @@ search_next:
 copy_caps:
   %ng32 = load i32, ptr %f7
   %ng64 = zext i32 %ng32 to i64
+  %cap_le0 = icmp sle i64 %max_caps, 0
+  %os_null = icmp eq ptr %out_starts, null
+  %oe_null = icmp eq ptr %out_ends, null
+  %no_out0 = or i1 %cap_le0, %os_null
+  %no_out  = or i1 %no_out0, %oe_null
+  br i1 %no_out, label %ret_ok, label %do_copy_caps
+do_copy_caps:
   %lt_cap = icmp slt i64 %ng64, %max_caps
   %ncopy  = select i1 %lt_cap, i64 %ng64, i64 %max_caps
   br label %cloop
 cloop:
-  %gi = phi i64 [ 0, %copy_caps ], [ %ngi, %cbody ]
+  %gi = phi i64 [ 0, %do_copy_caps ], [ %ngi, %cbody ]
   %gc = icmp slt i64 %gi, %ncopy
   br i1 %gc, label %cbody, label %ret_ok
 cbody:

@@ -395,3 +395,21 @@
   - `make verify-pure-ir` & `./tests/audit.sh`: **PASS** — **28 `.ll` files (61,656 lines) + 2 `.ld` linker scripts (96 lines)** in `ir/`, 0 forbidden files.
   - `make test-final-gaps` (`tests/t13_final_gaps.erl`): **PASS** in both JIT and `--no-jit` (live compiled `.dylib` NIF via `erlang:load_nif/2`, `file:list_dir/1`, `file:read_file_info/1`, `erlang:hibernate/3`, `erlang:memory/0,1`, `erlang:statistics/1`, `erlang:system_monitor/0,1,2`).
   - `make test-cross-platform` (**6/6 targets PASS**), `make test-otp-suites` (**133/133 PASS across 31 suites**), `make test-host` (**18/18 PASS**), `make test-arm64` (GICv2 timer IRQ + `wfi`), `make test-x86_64` (IDT `0x20` LAPIC timer IRQ + `hlt`), `make test-unikernel-net`, `make test-unikernel-blk`: **ALL PASS**.
+
+---
+
+## 2026-12-03 — Milestone 19: Live Linux Docker Execution, Round 3 Bug Hunt & 185/185 Official OTP 28 Emulator Suites
+
+- **Live Linux ARM64 Execution in Docker (`tests/run_linux_docker_test.sh`, `Makefile`, `ir/platform/host_linux_{arm64,x86_64}/hal.ll`)**:
+  - Added `make test-linux-docker` linking `build/linux-arm64/xbeam.o` natively inside Linux Docker (`Linux 6.15.10 aarch64`) and running 6 full test suites live (`t01_arith`, `t02_tailrec`, `t05_concurrency --smp 4 --numa 2`, `t06_jit_bench` [native Linux ARM64 JIT speedup], `t11_prod_gaps` [UDP + `popen` + `getrandom` + TLS 1.3 + `atomics` + `counters`], and `t12_final_tier` [Linux `epoll`-backed `{active, once|true}` sockets + `re` + `ets:ordered_set`]).
+  - Live Linux ARM64 execution uncovered and fixed a critical stack-smashing bug between `bif_dispatch`/`interp.ll` (`alloca i32`) and `@nif_dispatch` (`store i64` -> changed callers to `alloca i64, align 8`).
+  - Hardened Linux `epoll` udata atomics (`release`/`acquire`) & ARM64 `epoll_event` padding, plus added `isb` after `msr cntv_tval_el0` before `GICC_EOIR` in `ir/platform/unikernel_arm64/hal.ll`.
+- **Round 3 Bug Hunt & OTP 28 BIF Expansion (`ir/core/{bifs,sys_bifs,interp,nif,regex}.ll`)**:
+  - Added `erlang:crc32/1,2` (IEEE 802.3), `erlang:adler32/1,2` (RFC 1950), `erlang:md5_init/0`, `md5_update/2`, `md5_final/1` (with strict byte-alignment iodata validation), `erlang:is_alive/0`, `erlang:process_info/1`, `erlang:phash/2`, `erts_internal:term_type/1`, 64-bit signed/unsigned bignum limits in `atomics:info/1` & `atomics:*`, and bignum overflow `badarg` in `erlang:float/1`.
+  - Hardened `ir/core/nif.ll` (null/negative/overflow guards, `SUB_BITS` support in `enif_inspect_binary`, `"NIRT"`/`"NIRR"` magic + atomic `cmpxchg` refcount underflow guard in `enif_release_resource`).
+  - Hardened `ir/core/regex.ll` (shared 1,000,000 global backtracking step budget preventing ReDoS on `(a+)+b`, recursion depth cap `<= 64`, quantifier cap `<= 512`, `no-builtin-memset`).
+- **Expanded Official OTP 28 BEAM Emulator Test Suites (`tests/otp_ct_runner.erl`, `tests/run_otp_beam_suites.sh`)**:
+  - Expanded from **133/133 across 31 suites** to **185/185 PASS across 44 unmodified official `erts/emulator/test/*_SUITE.erl` suites** (`fail=0`, +52 cases / +13 suites; **3.7×** over Milestone 12).
+- **Verified (9/9 Milestone 19 Targets PASS — 100%)**:
+  - `make verify-pure-ir` & `./tests/audit.sh`: **PASS** — **28 `.ll` files (62,532 lines) + 2 `.ld` linker scripts (96 lines)** in `ir/`, 0 forbidden files.
+  - `make test-otp-suites`: **185/185 PASS across 44 suites** (`fail=0`); `make test-linux-docker`: **6/6 PASS LIVE on Linux ARM64**; `make test-host`: **18/18 PASS** (**28.58x** ARM64 JIT speedup); `make test-final-gaps`, `make test-cross-platform` (6/6), `make test-arm64`, `make test-x86_64`: **ALL PASS**.

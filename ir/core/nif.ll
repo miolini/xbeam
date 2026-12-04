@@ -130,6 +130,15 @@ parse:
   %nfun32  = load i32, ptr %p_nfun, align 4
   %funcs   = load ptr, ptr %p_funcs, align 8
   %load_fn = load ptr, ptr %p_load, align 8
+  %bad_nm  = icmp eq ptr %mod_str, null
+  %bad_nf  = icmp slt i32 %nfun32, 0
+  %has_f   = icmp sgt i32 %nfun32, 0
+  %null_f  = icmp eq ptr %funcs, null
+  %bad_fp  = and i1 %has_f, %null_f
+  %b0 = or i1 %bad_nm, %bad_nf
+  %b1 = or i1 %b0, %bad_fp
+  br i1 %b1, label %err, label %do_intern
+do_intern:
   %mlen    = call i64 @nif_strlen(ptr %mod_str)
   %mod_at  = call i64 @atom_intern(ptr %mod_str, i64 %mlen)
   ; Call load(env, &priv_data, load_info) if present
@@ -164,6 +173,11 @@ fbody:
   %fn_str = load ptr, ptr %fp_nm, align 8
   %ar32   = load i32, ptr %fp_ar, align 4
   %fptr   = load ptr, ptr %fp_fn, align 8
+  %skip_fn0 = icmp eq ptr %fn_str, null
+  %skip_fn1 = icmp eq ptr %fptr, null
+  %skip_fn  = or i1 %skip_fn0, %skip_fn1
+  br i1 %skip_fn, label %fnext, label %fbody_ok
+fbody_ok:
   %ar64   = zext i32 %ar32 to i64
   %flen   = call i64 @nif_strlen(ptr %fn_str)
   %fun_at = call i64 @atom_intern(ptr %fn_str, i64 %flen)
@@ -171,7 +185,7 @@ fbody:
   %cnt = load i64, ptr @g_nif_count, align 8
   br label %sloop
 sloop:
-  %si = phi i64 [ 0, %fbody ], [ %nsi, %snext ]
+  %si = phi i64 [ 0, %fbody_ok ], [ %nsi, %snext ]
   %sc = icmp slt i64 %si, %cnt
   br i1 %sc, label %sbody, label %append_slot
 sbody:
@@ -220,11 +234,19 @@ fdone:
 
 define i64 @nif_dispatch(ptr %proc, i64 %mod_atom, i64 %fun_atom, i64 %arity, ptr %out_found) {
 entry:
+  %has_of = icmp ne ptr %out_found, null
+  br i1 %has_of, label %zero_of, label %chk_proc
+zero_of:
   store i64 0, ptr %out_found, align 8
+  br label %chk_proc
+chk_proc:
+  %bad_p = icmp eq ptr %proc, null
+  br i1 %bad_p, label %not_found, label %start_scan
+start_scan:
   %cnt = load atomic i64, ptr @g_nif_count acquire, align 8
   br label %loop
 loop:
-  %i = phi i64 [ 0, %entry ], [ %ni, %next ]
+  %i = phi i64 [ 0, %start_scan ], [ %ni, %next ]
   %c = icmp slt i64 %i, %cnt
   br i1 %c, label %body, label %not_found
 body:
@@ -244,7 +266,11 @@ next:
   %ni = add i64 %i, 1
   br label %loop
 invoke:
+  br i1 %has_of, label %set_of, label %do_invoke
+set_of:
   store i64 1, ptr %out_found, align 8
+  br label %do_invoke
+do_invoke:
   %pp = getelementptr [512 x %struct.NifSlot], ptr @g_nif_table, i64 0, i64 %i, i32 3
   %pd = getelementptr [512 x %struct.NifSlot], ptr @g_nif_table, i64 0, i64 %i, i32 4
   %fptr = load ptr, ptr %pp, align 8
@@ -513,12 +539,18 @@ no:
 
 define i32 @enif_get_atom_length(ptr %env, i64 %term, ptr %out_len, i32 %enc) {
 entry:
+  %null_o = icmp eq ptr %out_len, null
   %t = and i64 %term, 63
-  %ok = icmp eq i64 %t, 11
+  %is_at = icmp eq i64 %t, 11
+  %not_n = xor i1 %null_o, true
+  %ok = and i1 %is_at, %not_n
   br i1 %ok, label %go, label %no
 go:
   %len_p = alloca i64, align 8
-  call ptr @atom_name(i64 %term, ptr %len_p)
+  %np = call ptr @atom_name(i64 %term, ptr %len_p)
+  %bad_np = icmp eq ptr %np, null
+  br i1 %bad_np, label %no, label %ok_len
+ok_len:
   %len64 = load i64, ptr %len_p, align 8
   %len32 = trunc i64 %len64 to i32
   store i32 %len32, ptr %out_len, align 4
@@ -529,12 +561,19 @@ no:
 
 define i32 @enif_get_atom(ptr %env, i64 %term, ptr %buf, i32 %size, i32 %enc) {
 entry:
+  %bad_b = icmp eq ptr %buf, null
+  %bad_s = icmp sle i32 %size, 0
   %t = and i64 %term, 63
-  %ok = icmp eq i64 %t, 11
-  br i1 %ok, label %go, label %no
+  %not_at = icmp ne i64 %t, 11
+  %b0 = or i1 %bad_b, %bad_s
+  %b1 = or i1 %b0, %not_at
+  br i1 %b1, label %no, label %go
 go:
   %len_p = alloca i64, align 8
   %np = call ptr @atom_name(i64 %term, ptr %len_p)
+  %bad_np = icmp eq ptr %np, null
+  br i1 %bad_np, label %no, label %chk_fit
+chk_fit:
   %len64 = load i64, ptr %len_p, align 8
   %sz64 = sext i32 %size to i64
   %need = add i64 %len64, 1
@@ -619,9 +658,11 @@ no:
 
 define i32 @enif_inspect_binary(ptr %env, i64 %term, ptr %out_bin) {
 entry:
+  %null_o = icmp eq ptr %out_bin, null
   %t2 = and i64 %term, 3
-  %is_box = icmp eq i64 %t2, 2
-  br i1 %is_box, label %chk, label %no
+  %not_box = icmp ne i64 %t2, 2
+  %bad0 = or i1 %null_o, %not_box
+  br i1 %bad0, label %no, label %chk
 chk:
   %raw = sub i64 %term, 2
   %p = inttoptr i64 %raw to ptr
@@ -641,13 +682,50 @@ do_hb:
   br label %emit
 chk_rb:
   %is_rb = icmp eq i64 %sub, 40 ; TAG_HEADER_BIN_REF
-  br i1 %is_rb, label %do_rb, label %no
+  br i1 %is_rb, label %do_rb, label %chk_sb
 do_rb:
   %dp = getelementptr i64, ptr %p, i64 2
   %data_rb = load ptr, ptr %dp, align 8
   br label %emit
+chk_sb:
+  %is_sb = icmp eq i64 %sub, 36 ; TAG_HEADER_SUB_BITS (0x24)
+  br i1 %is_sb, label %do_sb, label %no
+do_sb:
+  %bo_p = getelementptr i64, ptr %p, i64 2
+  %bit_off = load i64, ptr %bo_p
+  %bo_rem = and i64 %bit_off, 7
+  %bo_ok = icmp eq i64 %bo_rem, 0
+  br i1 %bo_ok, label %sb_orig, label %no
+sb_orig:
+  %orig_p = getelementptr i64, ptr %p, i64 3
+  %orig_t = load i64, ptr %orig_p
+  %ot2 = and i64 %orig_t, 3
+  %obox = icmp eq i64 %ot2, 2
+  br i1 %obox, label %sb_deref, label %no
+sb_deref:
+  %oraw = sub i64 %orig_t, 2
+  %op = inttoptr i64 %oraw to ptr
+  %ohdr = load i64, ptr %op
+  %osub = and i64 %ohdr, 63
+  %ois_hb = icmp eq i64 %osub, 32
+  br i1 %ois_hb, label %sb_hb, label %sb_chk_rb
+sb_hb:
+  %obase_hb = getelementptr i64, ptr %op, i64 2
+  br label %sb_off
+sb_chk_rb:
+  %ois_rb = icmp eq i64 %osub, 40
+  br i1 %ois_rb, label %sb_rb, label %no
+sb_rb:
+  %odp = getelementptr i64, ptr %op, i64 2
+  %obase_rb = load ptr, ptr %odp, align 8
+  br label %sb_off
+sb_off:
+  %obase = phi ptr [ %obase_hb, %sb_hb ], [ %obase_rb, %sb_rb ]
+  %byte_off = lshr i64 %bit_off, 3
+  %data_sb = getelementptr i8, ptr %obase, i64 %byte_off
+  br label %emit
 emit:
-  %data = phi ptr [ %data_hb, %do_hb ], [ %data_rb, %do_rb ]
+  %data = phi ptr [ %data_hb, %do_hb ], [ %data_rb, %do_rb ], [ %data_sb, %sb_off ]
   %o0 = getelementptr %struct.ErlNifBinary, ptr %out_bin, i32 0, i32 0
   %o1 = getelementptr %struct.ErlNifBinary, ptr %out_bin, i32 0, i32 1
   store i64 %bytes, ptr %o0, align 8
@@ -744,15 +822,26 @@ entry:
 
 define i64 @enif_make_tuple_from_array(ptr %env, ptr %arr, i32 %cnt) {
 entry:
-  %proc = call ptr @nif_env_proc(ptr %env)
+  %bad_e = icmp eq ptr %env, null
   %n = zext i32 %cnt to i64
+  %too_big = icmp ugt i64 %n, 65536
+  %need_a = icmp ugt i64 %n, 0
+  %null_a = icmp eq ptr %arr, null
+  %bad_a = and i1 %need_a, %null_a
+  %b0 = or i1 %bad_e, %too_big
+  %b1 = or i1 %b0, %bad_a
+  br i1 %b1, label %ret_err, label %go
+ret_err:
+  ret i64 0
+go:
+  %proc = call ptr @nif_env_proc(ptr %env)
   %words = add i64 %n, 1
   %hp = call ptr @heap_alloc(ptr %proc, i64 %words)
   %hdr = shl i64 %n, 6 ; TAG_HEADER_ARITYVAL = 0
   store i64 %hdr, ptr %hp
   br label %loop
 loop:
-  %i = phi i64 [ 0, %entry ], [ %ni, %body ]
+  %i = phi i64 [ 0, %go ], [ %ni, %body ]
   %c = icmp slt i64 %i, %n
   br i1 %c, label %body, label %done
 body:
@@ -840,6 +929,17 @@ entry:
 
 define ptr @enif_make_new_binary(ptr %env, i64 %size, ptr %out_term) {
 entry:
+  %bad_e = icmp eq ptr %env, null
+  %bad_o = icmp eq ptr %out_term, null
+  %neg_s = icmp slt i64 %size, 0
+  %big_s = icmp sgt i64 %size, 67108864 ; 64 MB cap
+  %b0 = or i1 %bad_e, %bad_o
+  %b1 = or i1 %neg_s, %big_s
+  %bad = or i1 %b0, %b1
+  br i1 %bad, label %ret_null, label %go
+ret_null:
+  ret ptr null
+go:
   %proc = call ptr @nif_env_proc(ptr %env)
   %s7 = add i64 %size, 7
   %dwords = lshr i64 %s7, 3
@@ -880,6 +980,11 @@ done:
 
 define ptr @enif_alloc(i64 %size) {
 entry:
+  %neg = icmp slt i64 %size, 0
+  %big = icmp sgt i64 %size, 1073741824 ; 1 GiB cap (prevents overflow)
+  %bad_s = or i1 %neg, %big
+  br i1 %bad_s, label %ret_null, label %go
+go:
   %tot = add i64 %size, 16
   %p0  = add i64 %tot, 4095
   %pages = lshr i64 %p0, 12
@@ -942,6 +1047,18 @@ init_rt:
 
 define ptr @enif_alloc_resource(ptr %rtype, i64 %size) {
 entry:
+  %null_r = icmp eq ptr %rtype, null
+  %neg_s  = icmp slt i64 %size, 0
+  %big_s  = icmp sgt i64 %size, 1073741824
+  %b0 = or i1 %null_r, %neg_s
+  %b1 = or i1 %b0, %big_s
+  br i1 %b1, label %ret_null, label %chk_magic
+chk_magic:
+  %mp = getelementptr %struct.NifResType, ptr %rtype, i32 0, i32 1
+  %mv = load i64, ptr %mp, align 8
+  %m_ok = icmp eq i64 %mv, 1313425748 ; "NIRT"
+  br i1 %m_ok, label %do_alloc, label %ret_null
+do_alloc:
   %tot = add i64 %size, 32
   %p0  = add i64 %tot, 4095
   %pages = lshr i64 %p0, 12
@@ -965,6 +1082,13 @@ ok:
 
 define i64 @enif_make_resource(ptr %env, ptr %obj) {
 entry:
+  %null_e = icmp eq ptr %env, null
+  %null_o = icmp eq ptr %obj, null
+  %bad = or i1 %null_e, %null_o
+  br i1 %bad, label %ret0, label %go
+ret0:
+  ret i64 0
+go:
   %raw = getelementptr i8, ptr %obj, i64 -32
   %h1  = getelementptr %struct.NifResHdr, ptr %raw, i32 0, i32 1
   atomicrmw add ptr %h1, i64 1 acq_rel
@@ -981,9 +1105,13 @@ entry:
 
 define i32 @enif_get_resource(ptr %env, i64 %term, ptr %rtype, ptr %out_obj) {
 entry:
+  %null_r = icmp eq ptr %rtype, null
+  %null_o = icmp eq ptr %out_obj, null
   %t2 = and i64 %term, 3
-  %is_box = icmp eq i64 %t2, 2
-  br i1 %is_box, label %chk_hdr, label %no
+  %not_box = icmp ne i64 %t2, 2
+  %b0 = or i1 %null_r, %null_o
+  %b1 = or i1 %b0, %not_box
+  br i1 %b1, label %no, label %chk_hdr
 chk_hdr:
   %raw_t = sub i64 %term, 2
   %p = inttoptr i64 %raw_t to ptr
@@ -1017,15 +1145,27 @@ no:
 define void @enif_release_resource(ptr %obj) {
 entry:
   %is_null = icmp eq ptr %obj, null
-  br i1 %is_null, label %done, label %dec
-dec:
+  br i1 %is_null, label %done, label %chk_magic
+chk_magic:
   %raw = getelementptr i8, ptr %obj, i64 -32
   %h0  = getelementptr %struct.NifResHdr, ptr %raw, i32 0, i32 0
   %h1  = getelementptr %struct.NifResHdr, ptr %raw, i32 0, i32 1
   %h2  = getelementptr %struct.NifResHdr, ptr %raw, i32 0, i32 2
   %h3  = getelementptr %struct.NifResHdr, ptr %raw, i32 0, i32 3
-  %old = atomicrmw sub ptr %h1, i64 1 acq_rel
-  %is_last = icmp eq i64 %old, 1
+  %magic = load atomic i64, ptr %h3 acquire, align 8
+  %m_ok = icmp eq i64 %magic, 1313425746
+  br i1 %m_ok, label %cas_loop, label %done
+cas_loop:
+  %cur = load atomic i64, ptr %h1 acquire, align 8
+  %gt0 = icmp sgt i64 %cur, 0
+  br i1 %gt0, label %try_dec, label %done
+try_dec:
+  %nxt = sub i64 %cur, 1
+  %res = cmpxchg ptr %h1, i64 %cur, i64 %nxt acq_rel acquire
+  %ok  = extractvalue { i64, i1 } %res, 1
+  br i1 %ok, label %dec_ok, label %cas_loop
+dec_ok:
+  %is_last = icmp eq i64 %nxt, 0
   br i1 %is_last, label %destroy, label %done
 destroy:
   %rt   = load ptr, ptr %h0, align 8
@@ -1038,7 +1178,7 @@ call_dtor:
   br label %free_res
 free_res:
   %pages = load i64, ptr %h2, align 8
-  store i64 0, ptr %h3, align 8
+  store atomic i64 0, ptr %h3 release, align 8
   call void @hal_free_pages(ptr %raw, i64 %pages)
   br label %done
 done:

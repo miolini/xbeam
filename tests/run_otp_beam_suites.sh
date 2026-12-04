@@ -50,29 +50,83 @@ SUITES=(
     process_SUITE
     time_SUITE
     signal_SUITE
+    beam_SUITE
+    distribution_SUITE
+    evil_SUITE
+    statistics_SUITE
+    system_info_SUITE
+    receive_SUITE
+    a_SUITE
+    bs_construct_SUITE
+    efile_SUITE
+    nif_SUITE
+    prim_eval_SUITE
+    trace_session_SUITE
+    crypto_SUITE
 )
 
-EXPECTED_SUITES=31
-EXPECTED_PASS=133
+EXPECTED_SUITES=44
+EXPECTED_PASS=185
 
 echo "=== Compiling CT shims + ${EXPECTED_SUITES} unmodified official Erlang/OTP 28 BEAM suites ==="
 "$ERLC" -o "$OUT_DIR" tests/ct.erl tests/test_server.erl tests/otp_ct_runner.erl
 for s in "${SUITES[@]}"; do
-    "$ERLC" -o "$OUT_DIR" -I "$OTP_TEST_DIR" "$OTP_TEST_DIR/$s.erl" 2>/dev/null
+    if [ ! -f "$OUT_DIR/$s.beam" ] || [ "$OTP_TEST_DIR/$s.erl" -nt "$OUT_DIR/$s.beam" ]; then
+        "$ERLC" -o "$OUT_DIR" -I "$OTP_TEST_DIR" "$OTP_TEST_DIR/$s.erl" 2>/dev/null
+    fi
 done
 
 echo "=== Running ${EXPECTED_PASS} official OTP 28 BEAM emulator testcases in xbeam (--smp 4 --numa 2) ==="
-OUTPUT=$("$XBEAM" --smp 4 --numa 2 \
+OUT1=$("$XBEAM" --smp 4 --numa 2 \
     -pa "$OUT_DIR" \
     -pa "$OTP_STDLIB_EBIN" \
     -pa "$OTP_KERNEL_EBIN" \
-    -s otp_ct_runner run_all 2>&1)
+    -s otp_ct_runner run_batch1 2>&1)
+echo "$OUT1"
 
-echo "$OUTPUT"
+OUT2=$("$XBEAM" --smp 4 --numa 2 \
+    -pa "$OUT_DIR" \
+    -pa "$OTP_STDLIB_EBIN" \
+    -pa "$OTP_KERNEL_EBIN" \
+    -s otp_ct_runner run_batch2 2>&1)
+echo "$OUT2"
 
-if echo "$OUTPUT" | grep -Fq "OTP_SUITES_SUMMARY suites=${EXPECTED_SUITES} pass=${EXPECTED_PASS} fail=0"; then
+OUT3=$("$XBEAM" --smp 4 --numa 2 \
+    -pa "$OUT_DIR" \
+    -pa "$OTP_STDLIB_EBIN" \
+    -pa "$OTP_KERNEL_EBIN" \
+    -s otp_ct_runner run_batch3 2>&1)
+echo "$OUT3"
+
+OUT4=$("$XBEAM" --smp 4 --numa 2 \
+    -pa "$OUT_DIR" \
+    -pa "$OTP_STDLIB_EBIN" \
+    -pa "$OTP_KERNEL_EBIN" \
+    -s otp_ct_runner run_batch4 2>&1)
+echo "$OUT4"
+
+S1=$(echo "$OUT1" | sed -n 's/.*OTP_BATCH_SUMMARY batch=1 suites=\([0-9]*\) pass=\([0-9]*\) fail=\([0-9]*\).*/\1/p')
+P1=$(echo "$OUT1" | sed -n 's/.*OTP_BATCH_SUMMARY batch=1 suites=\([0-9]*\) pass=\([0-9]*\) fail=\([0-9]*\).*/\2/p')
+F1=$(echo "$OUT1" | sed -n 's/.*OTP_BATCH_SUMMARY batch=1 suites=\([0-9]*\) pass=\([0-9]*\) fail=\([0-9]*\).*/\3/p')
+S2=$(echo "$OUT2" | sed -n 's/.*OTP_BATCH_SUMMARY batch=2 suites=\([0-9]*\) pass=\([0-9]*\) fail=\([0-9]*\).*/\1/p')
+P2=$(echo "$OUT2" | sed -n 's/.*OTP_BATCH_SUMMARY batch=2 suites=\([0-9]*\) pass=\([0-9]*\) fail=\([0-9]*\).*/\2/p')
+F2=$(echo "$OUT2" | sed -n 's/.*OTP_BATCH_SUMMARY batch=2 suites=\([0-9]*\) pass=\([0-9]*\) fail=\([0-9]*\).*/\3/p')
+S3=$(echo "$OUT3" | sed -n 's/.*OTP_BATCH_SUMMARY batch=3 suites=\([0-9]*\) pass=\([0-9]*\) fail=\([0-9]*\).*/\1/p')
+P3=$(echo "$OUT3" | sed -n 's/.*OTP_BATCH_SUMMARY batch=3 suites=\([0-9]*\) pass=\([0-9]*\) fail=\([0-9]*\).*/\2/p')
+F3=$(echo "$OUT3" | sed -n 's/.*OTP_BATCH_SUMMARY batch=3 suites=\([0-9]*\) pass=\([0-9]*\) fail=\([0-9]*\).*/\3/p')
+S4=$(echo "$OUT4" | sed -n 's/.*OTP_BATCH_SUMMARY batch=4 suites=\([0-9]*\) pass=\([0-9]*\) fail=\([0-9]*\).*/\1/p')
+P4=$(echo "$OUT4" | sed -n 's/.*OTP_BATCH_SUMMARY batch=4 suites=\([0-9]*\) pass=\([0-9]*\) fail=\([0-9]*\).*/\2/p')
+F4=$(echo "$OUT4" | sed -n 's/.*OTP_BATCH_SUMMARY batch=4 suites=\([0-9]*\) pass=\([0-9]*\) fail=\([0-9]*\).*/\3/p')
+
+TOT_S=$(( ${S1:-0} + ${S2:-0} + ${S3:-0} + ${S4:-0} ))
+TOT_P=$(( ${P1:-0} + ${P2:-0} + ${P3:-0} + ${P4:-0} ))
+TOT_F=$(( ${F1:-0} + ${F2:-0} + ${F3:-0} + ${F4:-0} ))
+
+echo "OTP_SUITES_SUMMARY suites=${TOT_S} pass=${TOT_P} fail=${TOT_F}"
+
+if [ "$TOT_S" -eq "$EXPECTED_SUITES" ] && [ "$TOT_P" -eq "$EXPECTED_PASS" ] && [ "$TOT_F" -eq 0 ]; then
     echo "PASS [Official OTP 28 BEAM Emulator Suites] ${EXPECTED_PASS}/${EXPECTED_PASS} testcases across ${EXPECTED_SUITES} unmodified suites PASSED!"
 else
-    echo "FAIL [Official OTP 28 BEAM Emulator Suites] expected suites=${EXPECTED_SUITES} pass=${EXPECTED_PASS} fail=0"
+    echo "FAIL [Official OTP 28 BEAM Emulator Suites] expected suites=${EXPECTED_SUITES} pass=${EXPECTED_PASS} fail=0, got suites=${TOT_S} pass=${TOT_P} fail=${TOT_F}"
     exit 1
 fi
