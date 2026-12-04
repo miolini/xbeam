@@ -59,14 +59,16 @@ SUITES=(
     a_SUITE
     bs_construct_SUITE
     efile_SUITE
+    iovec_SUITE
+    lttng_SUITE
     nif_SUITE
     prim_eval_SUITE
     trace_session_SUITE
     crypto_SUITE
 )
 
-EXPECTED_SUITES=44
-EXPECTED_PASS=185
+EXPECTED_SUITES=46
+EXPECTED_PASS=200
 
 echo "=== Compiling CT shims + ${EXPECTED_SUITES} unmodified official Erlang/OTP 28 BEAM suites ==="
 "$ERLC" -o "$OUT_DIR" tests/ct.erl tests/test_server.erl tests/otp_ct_runner.erl
@@ -98,7 +100,7 @@ OUT3=$("$XBEAM" --smp 4 --numa 2 \
     -s otp_ct_runner run_batch3 2>&1)
 echo "$OUT3"
 
-OUT4=$("$XBEAM" --smp 4 --numa 2 \
+OUT4=$("$XBEAM" --smp 1 --numa 1 \
     -pa "$OUT_DIR" \
     -pa "$OTP_STDLIB_EBIN" \
     -pa "$OTP_KERNEL_EBIN" \

@@ -55,7 +55,7 @@ batch1_suites() ->
         ]},
         {monitor_SUITE, [
             case_1, case_1a, case_2, case_2a, demon_1, demon_2, large_exit,
-            unexpected_alias_at_demonitor_gh5310
+            named_down, unexpected_alias_at_demonitor_gh5310
         ]},
         {bs_match_int_SUITE, [
             mml, unit, signed_integer
@@ -166,6 +166,16 @@ batch3_suites() ->
 
 batch4_suites() ->
     [
+        {iovec_SUITE, [
+            integer_lists, binary_lists, empty_lists, empty_binary_lists,
+            mixed_lists, sub_binary_lists, illegal_lists, improper_lists,
+            cons_bomb, iolist_to_iovec_idempotence,
+            iolist_to_iovec_correctness, unaligned_sub_binaries,
+            direct_binary_arg
+        ]},
+        {lttng_SUITE, [
+            t_lttng_list
+        ]},
         {nif_SUITE, [
             consume_timeslice
         ]},

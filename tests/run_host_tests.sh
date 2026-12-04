@@ -23,6 +23,7 @@ TESTS=(
     t06_jit_bench
     t08_bug_hunt
     t09_bug_hunt_v2
+    t14_otp_boot
 )
 
 PASS=0

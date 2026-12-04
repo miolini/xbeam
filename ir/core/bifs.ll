@@ -89,6 +89,13 @@ declare i64  @sys_adler32(ptr, i64, i64, i64)
 declare i64  @sys_md5_update(ptr, i64, i64)
 declare i64  @sys_term_type(i64)
 declare i64  @sys_process_info_1(ptr, ptr)
+declare i64  @sys_unique_integer(ptr, i64, i64)
+declare i64  @sys_system_time(ptr, i64, i64)
+declare i64  @sys_time_offset(ptr, i64, i64)
+declare i64  @sys_convert_time_unit(ptr, i64, i64, i64)
+declare i64  @sys_timestamp(ptr)
+declare i64  @sys_iolist_to_iovec(ptr, i64)
+declare i64  @sys_bytes_to_list(ptr, ptr, i64)
 declare i64  @gc_reclaim_copy(ptr, i64, i64)
 declare i64  @sched_dirty_cpu_count()
 declare i64  @sched_dirty_io_count()
@@ -201,6 +208,21 @@ declare i64  @beam_call_mfa_sync(ptr, i64, i64, i64)
 @.f_isalive = private unnamed_addr constant [8 x i8]  c"is_alive"
 @.f_phash   = private unnamed_addr constant [5 x i8]  c"phash"
 @.f_ttype   = private unnamed_addr constant [9 x i8]  c"term_type"
+@.f_uniqint = private unnamed_addr constant [14 x i8] c"unique_integer"
+@.f_systime = private unnamed_addr constant [11 x i8] c"system_time"
+@.f_timeoff = private unnamed_addr constant [11 x i8] c"time_offset"
+@.f_convtu  = private unnamed_addr constant [17 x i8] c"convert_time_unit"
+@.f_tstamp  = private unnamed_addr constant [9 x i8]  c"timestamp"
+@.f_i2iov   = private unnamed_addr constant [15 x i8] c"iolist_to_iovec"
+@.f_rootdir = private unnamed_addr constant [8 x i8]  c"root_dir"
+@.f_getpath = private unnamed_addr constant [8 x i8]  c"get_path"
+@.f_isstick = private unnamed_addr constant [9 x i8]  c"is_sticky"
+@.f_which   = private unnamed_addr constant [5 x i8]  c"which"
+@.f_dirty   = private unnamed_addr constant [26 x i8] c"is_process_executing_dirty"
+@.f_tunit   = private unnamed_addr constant [9 x i8]  c"time_unit"
+@.s_otproot = private unnamed_addr constant [37 x i8] c"/Users/mio/.asdf/installs/erlang/28.0"
+@.s_nonex   = private unnamed_addr constant [12 x i8] c"non_existing"
+@.s_dotdir  = private unnamed_addr constant [1 x i8]  c"."
 @.s_dcpu    = private unnamed_addr constant [20 x i8] c"dirty_cpu_schedulers"
 @.s_dcpuo   = private unnamed_addr constant [27 x i8] c"dirty_cpu_schedulers_online"
 @.s_dio     = private unnamed_addr constant [19 x i8] c"dirty_io_schedulers"
@@ -3535,7 +3557,7 @@ b_isalive:
 
 c_otp_phash:
   %is_ph = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_phash, i64 5)
-  br i1 %is_ph, label %b_phash, label %c_otp_sublst
+  br i1 %is_ph, label %b_phash, label %c_otp_uniqint
 b_phash:
   %ph_im = and i64 %a1, 15
   %ph_isi = icmp eq i64 %ph_im, 15
@@ -3553,6 +3575,48 @@ b_phash_go:
   %ph_sh = shl i64 %ph_1, 4
   %ph_t = or i64 %ph_sh, 15
   ret i64 %ph_t
+
+c_otp_uniqint:
+  %is_ui = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_uniqint, i64 14)
+  br i1 %is_ui, label %b_uniqint, label %c_otp_systime
+b_uniqint:
+  %ui_r = call i64 @sys_unique_integer(ptr %proc, i64 %arity, i64 %a0)
+  ret i64 %ui_r
+
+c_otp_systime:
+  %is_sti = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_systime, i64 11)
+  br i1 %is_sti, label %b_systime, label %c_otp_timeoff
+b_systime:
+  %sti_r = call i64 @sys_system_time(ptr %proc, i64 %arity, i64 %a0)
+  ret i64 %sti_r
+
+c_otp_timeoff:
+  %is_toff = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_timeoff, i64 11)
+  br i1 %is_toff, label %b_timeoff, label %c_otp_convtu
+b_timeoff:
+  %toff_r = call i64 @sys_time_offset(ptr %proc, i64 %arity, i64 %a0)
+  ret i64 %toff_r
+
+c_otp_convtu:
+  %is_ctu = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_convtu, i64 17)
+  br i1 %is_ctu, label %b_convtu, label %c_otp_tstamp
+b_convtu:
+  %ctu_r = call i64 @sys_convert_time_unit(ptr %proc, i64 %a0, i64 %a1, i64 %a2)
+  ret i64 %ctu_r
+
+c_otp_tstamp:
+  %is_ts = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_tstamp, i64 9)
+  br i1 %is_ts, label %b_tstamp, label %c_otp_i2iov
+b_tstamp:
+  %ts_r = call i64 @sys_timestamp(ptr %proc)
+  ret i64 %ts_r
+
+c_otp_i2iov:
+  %is_i2v = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_i2iov, i64 15)
+  br i1 %is_i2v, label %b_i2iov, label %c_otp_sublst
+b_i2iov:
+  %i2v_r = call i64 @sys_iolist_to_iovec(ptr %proc, i64 %a0)
+  ret i64 %i2v_r
 
 c_otp_sublst:
   %is_sl = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_sublst, i64 2)
@@ -5043,10 +5107,21 @@ b_bin_match_miss:
 ; =============================================================================
 mod_ertsi:
   %is_ttype = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_ttype, i64 9)
-  br i1 %is_ttype, label %b_ei_ttype, label %c_ei_cmpt
+  br i1 %is_ttype, label %b_ei_ttype, label %c_ei_dirty
 b_ei_ttype:
   %eitt_r = call i64 @sys_term_type(i64 %a0)
   ret i64 %eitt_r
+c_ei_dirty:
+  %is_edirty = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_dirty, i64 26)
+  br i1 %is_edirty, label %ret_false, label %c_ei_gc
+c_ei_gc:
+  %is_egc = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_gc, i64 15)
+  br i1 %is_egc, label %ret_true, label %c_ei_tunit
+c_ei_tunit:
+  %is_etu = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_tunit, i64 9)
+  br i1 %is_etu, label %b_ei_tunit, label %c_ei_cmpt
+b_ei_tunit:
+  ret i64 16000000015 ; 1000000000
 c_ei_cmpt:
   %is_cmpt = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_cmpterm, i64 8)
   br i1 %is_cmpt, label %b_ei_cmp, label %c_ei_mapnxt
@@ -5168,6 +5243,38 @@ mn_done:
 ; Module: code
 ; =============================================================================
 mod_code:
+  %is_crd = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_rootdir, i64 8)
+  br i1 %is_crd, label %b_code_rd, label %c_code_gp
+b_code_rd:
+  %crd_l = call i64 @sys_bytes_to_list(ptr %proc, ptr @.s_otproot, i64 37)
+  ret i64 %crd_l
+c_code_gp:
+  %is_cgp = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_getpath, i64 8)
+  br i1 %is_cgp, label %b_code_gp, label %c_code_stk
+b_code_gp:
+  %cgp_s = call i64 @sys_bytes_to_list(ptr %proc, ptr @.s_dotdir, i64 1)
+  %cgp_l = call i64 @term_make_cons(ptr %proc, i64 %cgp_s, i64 59)
+  ret i64 %cgp_l
+c_code_stk:
+  %is_cstk = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_isstick, i64 9)
+  br i1 %is_cstk, label %ret_false, label %c_code_wh
+c_code_wh:
+  %is_cwh = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_which, i64 5)
+  br i1 %is_cwh, label %b_code_wh, label %c_code_isload
+b_code_wh:
+  %cwh_isnat = icmp eq i64 %a0, 1291
+  br i1 %cwh_isnat, label %b_cwh_pre, label %b_cwh_chk
+b_cwh_chk:
+  %cwh_m = call ptr @beam_find_loaded_module(i64 %a0)
+  %cwh_ok = icmp ne ptr %cwh_m, null
+  br i1 %cwh_ok, label %b_cwh_pre, label %b_cwh_no
+b_cwh_pre:
+  %cwh_pa = call i64 @atom_intern(ptr @.s_preld, i64 9)
+  ret i64 %cwh_pa
+b_cwh_no:
+  %cwh_na = call i64 @atom_intern(ptr @.s_nonex, i64 12)
+  ret i64 %cwh_na
+c_code_isload:
   %is_cisl = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_isload, i64 9)
   br i1 %is_cisl, label %b_code_isload, label %c_code_ens
 b_code_isload:

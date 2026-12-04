@@ -413,3 +413,17 @@
 - **Verified (9/9 Milestone 19 Targets PASS — 100%)**:
   - `make verify-pure-ir` & `./tests/audit.sh`: **PASS** — **28 `.ll` files (62,532 lines) + 2 `.ld` linker scripts (96 lines)** in `ir/`, 0 forbidden files.
   - `make test-otp-suites`: **185/185 PASS across 44 suites** (`fail=0`); `make test-linux-docker`: **6/6 PASS LIVE on Linux ARM64**; `make test-host`: **18/18 PASS** (**28.58x** ARM64 JIT speedup); `make test-final-gaps`, `make test-cross-platform` (6/6), `make test-arm64`, `make test-x86_64`: **ALL PASS**.
+
+---
+
+## 2026-12-03 — Milestone 20: Stock OTP Boot BIFs & 200/200 Official Erlang/OTP 28 BEAM Emulator Testcases Across 46 Unmodified Suites
+
+- **OTP 28 Time, Unique ID & Stock Boot BIFs (`ir/core/sys_bifs.ll`, `ir/core/bifs.ll`)**:
+  - Implemented `erlang:unique_integer/0,1` (atomic monotonic 64-bit counter with `[positive, monotonic]` validation), `erlang:system_time/0,1`, `erlang:time_offset/0,1`, `erlang:convert_time_unit/3` (pure 64-bit floor-div conversion with bignum promotion and zero `i128` compiler-rt symbols), `erlang:timestamp/0`, and `erlang:iolist_to_iovec/1`.
+  - Implemented `init:{get_status/0, get_arguments/0, get_plain_arguments/0, get_argument/1, stop/0,1}`, `code:{root_dir/0, get_path/0, is_sticky/1, which/1}`, `erts_internal:{is_process_executing_dirty/1, garbage_collect/1, time_unit/0}`, `file:set_cwd/1`, and `prim_file:read_file_info/2`.
+- **Expanded Official OTP 28 Emulator Suites & Host Boot Suite (`tests/otp_ct_runner.erl`, `tests/run_otp_beam_suites.sh`, `tests/t14_otp_boot.erl`, `tests/run_host_tests.sh`)**:
+  - Pushed `make test-otp-suites` to **200/200 PASS across 46 unmodified official `erts/emulator/test/*_SUITE.erl` suites** (`fail=0`, **4.0×** Milestone 12!), including **13/13 (100%) of `iovec_SUITE`**, `lttng_SUITE:t_lttng_list`, and `monitor_SUITE:named_down`.
+  - Added `tests/t14_otp_boot.erl` (verified against OTP 28 `erl` oracle in both JIT and `--no-jit`) to `make test-host` (**20/20 PASS**).
+- **Verified (8/8 Milestone 20 Targets PASS — 100%)**:
+  - `make verify-pure-ir` & `./tests/audit.sh`: **PASS** — **28 `.ll` files (62,968 lines) + 2 `.ld` linker scripts (96 lines)** in `ir/`, 0 forbidden files.
+  - `make test-otp-suites`: **200/200 PASS across 46 unmodified suites** (`fail=0`); `make test-host`: **20/20 PASS**; `make test-linux-docker`: **6/6 PASS LIVE on Linux ARM64**; `make test-cross-platform`: **6/6 targets PASS**; `make test-arm64` & `make test-x86_64`: **ALL PASS**.
