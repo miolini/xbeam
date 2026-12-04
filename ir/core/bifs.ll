@@ -73,6 +73,15 @@ declare i64  @sys_float_to_str(ptr, i64, i64, i1)
 declare i64  @sys_str_to_float(ptr, i64)
 declare i64  @sys_os_cmd(ptr, i64)
 declare i64  @sys_open_port(ptr, i64, i64)
+declare i64  @sys_port_close(ptr, i64)
+declare i64  @sys_port_command(ptr, i64, i64)
+declare i64  @sys_port_control(ptr, i64, i64, i64)
+declare i64  @sys_port_info(ptr, i64, i64, i64)
+declare i64  @sys_ports(ptr)
+declare i64  @erl_ddll_dispatch(ptr, i64, i64)
+declare i64  @sys_io_get_line(ptr, i64)
+declare i64  @sys_io_get_chars(ptr, i64, i64)
+declare i64  @prim_tty_dispatch(ptr, i64, i64)
 declare i64  @inet_dispatch(ptr, i64, i64)
 declare i64  @re_dispatch(ptr, i64, i64)
 declare i64  @sys_load_nif(ptr, i64, i64)
@@ -195,6 +204,15 @@ declare i64  @beam_call_mfa_sync(ptr, i64, i64, i64)
 @.m_pnet    = private unnamed_addr constant [8 x i8]  c"prim_net"
 @.m_pinet   = private unnamed_addr constant [9 x i8]  c"prim_inet"
 @.m_cmod    = private unnamed_addr constant [1 x i8]  c"c"
+@.m_ptty    = private unnamed_addr constant [8 x i8]  c"prim_tty"
+@.m_udrv    = private unnamed_addr constant [8 x i8]  c"user_drv"
+@.m_ddll    = private unnamed_addr constant [8 x i8]  c"erl_ddll"
+@.f_pcmd    = private unnamed_addr constant [12 x i8] c"port_command"
+@.f_pctl    = private unnamed_addr constant [12 x i8] c"port_control"
+@.f_ptinfo  = private unnamed_addr constant [9 x i8]  c"port_info"
+@.f_ports   = private unnamed_addr constant [5 x i8]  c"ports"
+@.f_gline   = private unnamed_addr constant [8 x i8]  c"get_line"
+@.f_gchars  = private unnamed_addr constant [9 x i8]  c"get_chars"
 @.f_float   = private unnamed_addr constant [5 x i8]  c"float"
 @.f_splitb  = private unnamed_addr constant [12 x i8] c"split_binary"
 @.f_l2bs    = private unnamed_addr constant [17 x i8] c"list_to_bitstring"
@@ -1300,9 +1318,35 @@ chk_pinet:
   br i1 %is_mpinet, label %mod_genudp, label %chk_cmod
 chk_cmod:
   %is_mcmod = call i1 @streq(ptr %mname, i64 %mlen, ptr @.m_cmod, i64 1)
-  br i1 %is_mcmod, label %mod_cmod, label %undef_err
+  br i1 %is_mcmod, label %mod_cmod, label %chk_ptty
 mod_cmod:
   ret i64 139 ; c:erlangrc/0 -> ok
+chk_ptty:
+  %is_mptty = call i1 @streq(ptr %mname, i64 %mlen, ptr @.m_ptty, i64 8)
+  br i1 %is_mptty, label %mod_ptty, label %chk_udrv
+mod_ptty:
+  %mptty_r = call i64 @prim_tty_dispatch(ptr %proc, i64 %fun_atom, i64 %arity)
+  ret i64 %mptty_r
+chk_udrv:
+  %is_mudrv = call i1 @streq(ptr %mname, i64 %mlen, ptr @.m_udrv, i64 8)
+  br i1 %is_mudrv, label %mod_udrv, label %chk_ddll
+mod_udrv:
+  %ud_pid = load i64, ptr %proc, align 8
+  %ud_tup = call ptr @heap_alloc(ptr %proc, i64 3)
+  store i64 128, ptr %ud_tup, align 8 ; 2-tuple
+  %ud_p1 = getelementptr i64, ptr %ud_tup, i64 1
+  %ud_p2 = getelementptr i64, ptr %ud_tup, i64 2
+  store i64 139, ptr %ud_p1, align 8 ; ok
+  store i64 %ud_pid, ptr %ud_p2, align 8
+  %ud_ti = ptrtoint ptr %ud_tup to i64
+  %ud_res = or i64 %ud_ti, 2
+  ret i64 %ud_res
+chk_ddll:
+  %is_mddll = call i1 @streq(ptr %mname, i64 %mlen, ptr @.m_ddll, i64 8)
+  br i1 %is_mddll, label %mod_ddll, label %undef_err
+mod_ddll:
+  %mddll_r = call i64 @erl_ddll_dispatch(ptr %proc, i64 %fun_atom, i64 %arity)
+  ret i64 %mddll_r
 
 undef_err:
   %ur = call i64 @bif_raise(ptr %proc, i64 203, i64 715) ; error:undef
@@ -3422,9 +3466,38 @@ b_oport:
 
 c_otp_pclose:
   %is_pcl = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_pclose, i64 10)
-  br i1 %is_pcl, label %b_pclose, label %c_otp_loadnif
+  br i1 %is_pcl, label %b_pclose, label %c_otp_pcmd
 b_pclose:
-  ret i64 75 ; true
+  %pcl_r = call i64 @sys_port_close(ptr %proc, i64 %a0)
+  ret i64 %pcl_r
+
+c_otp_pcmd:
+  %is_pcmd = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_pcmd, i64 12)
+  br i1 %is_pcmd, label %b_pcmd, label %c_otp_pctl
+b_pcmd:
+  %pcmd_r = call i64 @sys_port_command(ptr %proc, i64 %a0, i64 %a1)
+  ret i64 %pcmd_r
+
+c_otp_pctl:
+  %is_pctl = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_pctl, i64 12)
+  br i1 %is_pctl, label %b_pctl, label %c_otp_ptinfo
+b_pctl:
+  %pctl_r = call i64 @sys_port_control(ptr %proc, i64 %a0, i64 %a1, i64 %a2)
+  ret i64 %pctl_r
+
+c_otp_ptinfo:
+  %is_ptinfo = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_ptinfo, i64 9)
+  br i1 %is_ptinfo, label %b_ptinfo, label %c_otp_ports
+b_ptinfo:
+  %ptinfo_r = call i64 @sys_port_info(ptr %proc, i64 %a0, i64 %a1, i64 %arity)
+  ret i64 %ptinfo_r
+
+c_otp_ports:
+  %is_ports = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_ports, i64 5)
+  br i1 %is_ports, label %b_ports, label %c_otp_loadnif
+b_ports:
+  %ports_r = call i64 @sys_ports(ptr %proc)
+  ret i64 %ports_r
 
 c_otp_loadnif:
   %is_lnif = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_loadnif, i64 8)
@@ -4160,10 +4233,27 @@ b_io_fmt2:
   ret i64 %fr
 c_io_nl:
   %is_nl = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_nl, i64 2)
-  br i1 %is_nl, label %b_io_nl, label %undef_err
+  br i1 %is_nl, label %b_io_nl, label %c_io_gline
 b_io_nl:
   call void @hal_putc(i8 10)
   ret i64 139
+c_io_gline:
+  %is_iogl = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_gline, i64 8)
+  br i1 %is_iogl, label %b_io_gline, label %c_io_gchars
+b_io_gline:
+  %gl_is2 = icmp sge i64 %arity, 2
+  %gl_pr = select i1 %gl_is2, i64 %a1, i64 %a0
+  %gl_r = call i64 @sys_io_get_line(ptr %proc, i64 %gl_pr)
+  ret i64 %gl_r
+c_io_gchars:
+  %is_iogc = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_gchars, i64 9)
+  br i1 %is_iogc, label %b_io_gchars, label %undef_err
+b_io_gchars:
+  %gc_is3 = icmp sge i64 %arity, 3
+  %gc_pr = select i1 %gc_is3, i64 %a1, i64 %a0
+  %gc_n  = select i1 %gc_is3, i64 %a2, i64 %a1
+  %gc_r = call i64 @sys_io_get_chars(ptr %proc, i64 %gc_pr, i64 %gc_n)
+  ret i64 %gc_r
 
 ; =============================================================================
 ; Module: lists

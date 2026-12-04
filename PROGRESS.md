@@ -443,3 +443,19 @@
 - **Verified (8/8 Milestone 21 Targets PASS — 100%)**:
   - `make verify-pure-ir` & `./tests/audit.sh`: **PASS** — **28 `.ll` files (63,112 lines) + 2 `.ld` linker scripts (96 lines)** in `ir/`, 0 forbidden files.
   - `make test-otp-suites`: **326/326 PASS across 59 suites** (`fail=0`); `make test-host`: **22/22 PASS**; `make test-linux-docker`: **11/11 PASS LIVE** (6/6 Linux ARM64 + 5/5 Linux x86_64); `make test-cross-platform`: **6/6 targets PASS**; `make test-arm64` & `make test-x86_64`: **ALL PASS**.
+
+---
+
+## 2026-12-04 — Milestone 22: Raw-TTY `prim_tty` / `user_drv`, Legacy Port Drivers & 470/470 Official Erlang/OTP 28 Suites
+
+- **Cross-Platform Stdin & Raw-TTY HAL (`docs/ABI.md`, all 6 `ir/platform/*/hal.ll`)**:
+  - Added `i64 @hal_stdin_read(ptr %buf, i64 %len)` and `i32 @hal_tty_raw(i32 %enable)` to `docs/ABI.md` and implemented across all 6 targets: macOS Darwin (`read` + `tcgetattr`/`tcsetattr` 72B `termios`), Linux x86_64 & ARM64 (`read` + 60B `termios`), Windows x86_64 (`GetStdHandle(-10)`/`ReadFile` + `GetConsoleMode`/`SetConsoleMode`), Bare-Metal ARM64 (PL011 UART RX `0x09000018`/`0x09000000`), and Bare-Metal x86_64 (COM1 UART RX `0x3FD`/`0x3F8`).
+- **Raw-TTY `prim_tty` / `user_drv` & Legacy Port Driver BIFs (`ir/core/{sys_bifs.ll,bifs.ll,loader.ll}`)**:
+  - Implemented `io:get_line/1,2`, `io:get_chars/2,3`, `prim_tty:{init/1, disable/1, close/1, write/2, read/1, isatty/1}`, and `user_drv:start/0`.
+  - Implemented 128-slot thread-safe port table backing `erlang:open_port/2` (`{spawn_driver, DriverName}`), `port_close/1`, `port_command/2,3`, `port_control/3`, `port_info/1,2`, `ports/0`, and `erl_ddll:{loaded_drivers/0, try_load/3}`.
+- **TTY/Port Suite & Massive Official OTP 28 Suite Expansion (`tests/t16_tty_ports.erl`, `tests/run_host_tests.sh`, `tests/otp_ct_runner.erl`, `tests/run_otp_beam_suites.sh`)**:
+  - Added `tests/t16_tty_ports.erl` (piped stdin `io:get_line/1`, `prim_tty`, `open_port({spawn_driver, "tty_sl"})`, `port_command`/`port_control`/`port_info`/`ports`/`port_close`, `erl_ddll:loaded_drivers/0`) to `make test-host` (**24/24 PASS**).
+  - Expanded `make test-otp-suites` from **326/326 across 59 suites** to **470/470 PASS across 73 unmodified official OTP 28 suites** (`fail=0`, **9.4×** Milestone 12!) adding `batch6` (+75 cases: `bs_match_SUITE` 38, `beam_validator_SUITE` 15, `record_SUITE` 12, `compilation_SUITE` 4, `apply_SUITE` 3, `mc_SUITE` 2, `overridden_bif_SUITE` 1) and `batch7` (+69 cases: compiler `map_SUITE` 39, `receive_SUITE` 14, `bif_SUITE` 6, `bs_bit_binaries_SUITE` 4, `bs_bincomp_SUITE` 2, `bs_utf_SUITE` 2, `float_SUITE` 2).
+- **Verified (8/8 Milestone 22 Targets PASS — 100%)**:
+  - `make verify-pure-ir` & `./tests/audit.sh`: **PASS** — **28 `.ll` files (64,285 lines) + 2 `.ld` linker scripts (96 lines)** in `ir/`, 0 forbidden files.
+  - `make test-otp-suites`: **470/470 PASS across 73 unmodified official OTP 28 suites** (`fail=0`); `make test-host`: **24/24 PASS** (**39.07×** ARM64 JIT speedup); `make test-linux-docker`: **11/11 PASS LIVE** (6/6 Linux ARM64 + 5/5 Linux x86_64); `make test-cross-platform`: **6/6 targets PASS**; `make test-arm64` & `make test-x86_64`: **ALL PASS**.

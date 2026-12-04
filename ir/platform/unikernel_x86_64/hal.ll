@@ -875,6 +875,44 @@ fail:
   ret i32 -1
 }
 
+; Non-blocking COM1 UART RX (0x3FD LSR bit 0 = DR, 0x3F8 RBR)
+define i64 @hal_stdin_read(ptr %buf, i64 %len) {
+entry:
+  %bad_b = icmp eq ptr %buf, null
+  %bad_l = icmp slt i64 %len, 0
+  %bad = or i1 %bad_b, %bad_l
+  br i1 %bad, label %fail, label %loop
+
+loop:
+  %i = phi i64 [ 0, %entry ], [ %inext, %got_byte ]
+  %more = icmp slt i64 %i, %len
+  br i1 %more, label %poll, label %done
+
+poll:
+  %lsr = call i8 @inb(i16 1021) ; 0x3FD COM1 LSR
+  %dr = and i8 %lsr, 1          ; bit 0 = Data Ready
+  %ready = icmp ne i8 %dr, 0
+  br i1 %ready, label %got_byte, label %done
+
+got_byte:
+  %ch = call i8 @inb(i16 1016)  ; 0x3F8 COM1 RBR
+  %dst = getelementptr i8, ptr %buf, i64 %i
+  store i8 %ch, ptr %dst, align 1
+  %inext = add i64 %i, 1
+  br label %loop
+
+done:
+  ret i64 %i
+
+fail:
+  ret i64 -1
+}
+
+define i32 @hal_tty_raw(i32 %enable) {
+entry:
+  ret i32 0
+}
+
 define i64 @hal_popen_cmd(ptr %cmd, i64 %cmd_len, ptr %out_buf, i64 %out_cap) {
 entry:
   ret i64 -1

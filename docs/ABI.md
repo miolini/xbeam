@@ -277,9 +277,11 @@ declare ptr  @hal_alloc_jit_pages(i64 %num_pages)
 declare void @hal_jit_write_protect(i64 %enable)          ; 0 = writable, 1 = executable
 declare void @hal_icache_invalidate(ptr %addr, i64 %len)
 
-; Console / Serial I/O
+; Console / Serial I/O & Raw TTY
 declare void @hal_putc(i8 %ch)
 declare i64  @hal_write(ptr %buf, i64 %len)
+declare i64  @hal_stdin_read(ptr %buf, i64 %len)          ; read up to %len bytes from stdin/UART; >0 bytes, 0=EOF, -1=error
+declare i32  @hal_tty_raw(i32 %enable)                    ; 1=raw TTY, 0=restore canonical; 0 on ok, -1 if not a TTY
 
 ; Monotonic time (nanoseconds)
 declare i64  @hal_time_ns()

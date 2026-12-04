@@ -1,6 +1,7 @@
 -module(otp_ct_runner).
 -export([run_suite/1, run_cases/2, run_all/0,
-         run_batch1/0, run_batch2/0, run_batch3/0, run_batch4/0, run_batch5/0,
+         run_batch1/0, run_batch2/0, run_batch3/0, run_batch4/0,
+         run_batch5/0, run_batch6/0, run_batch7/0,
          run_one_proc/3]).
 
 %% Entry points invoked by `make test-otp-suites`:
@@ -257,6 +258,93 @@ batch5_suites() ->
         ]}
     ].
 
+batch6_suites() ->
+    [
+        {apply_SUITE, [
+            mfa, fun_apply, involved
+        ]},
+        {beam_validator_SUITE, [
+            stupid_but_valid, failing_gc_guard_bif, val_dsetel,
+            aliased_types, type_conflict, infer_on_eq, infer_dead_value,
+            infer_on_ne, missing_return_type, will_succeed,
+            parent_container, container_performance, infer_relops,
+            not_equal_inference, inert_update_type
+        ]},
+        {bs_match_SUITE, [
+            verify_highest_opcode, null_fields, wiger, shared_sub_bins,
+            dec_subidentifiers, skip_optional_tag, wfbm, degenerated_match,
+            multiple_uses, zero_label, followed_by_catch,
+            matching_and_andalso, otp_7188, otp_7233, otp_7240, otp_7498,
+            zero_width, haystack, cover_beam_bool, no_partition,
+            binary_in_map, match_string_opt, select_on_integer,
+            map_and_binary, unsafe_branch_caching, constant_propagation,
+            get_payload, escape, num_slots_different, beam_bsm, guard,
+            non_opt_eq, expression_before_match, erl_689, restore_on_call,
+            big_positions, matching_meets_apply, bs_start_match2_defs
+        ]},
+        {compilation_SUITE, [
+            beam_compiler_7, redundant_case, otp_8949_a, split_cases
+        ]},
+        {mc_SUITE, [
+            duplicate_keys, shadow
+        ]},
+        {overridden_bif_SUITE, [
+            overridden_bif
+        ]},
+        {record_SUITE, [
+            errors, record_test_2, guard_opt, eval_once, foobar,
+            missing_test_heap, nested_access, coverage, grab_bag,
+            slow_compilation, record_updates, duplicate_update_record
+        ]}
+    ].
+
+%% Batch 7 runs against build/tests/otp_compiler_suites (lib/compiler/test
+%% suites whose names also exist in erts/emulator/test).
+batch7_suites() ->
+    [
+        {bif_SUITE, [
+            beam_validator, unsafe_get_list, cover_safe_and_pure_bifs,
+            cover_trim, head_tail, min_max
+        ]},
+        {bs_bincomp_SUITE, [
+            verify_highest_opcode, zero_pattern
+        ]},
+        {bs_bit_binaries_SUITE, [
+            horrid_match, test_bit_size, send_and_receive,
+            send_and_receive_alot
+        ]},
+        {bs_utf_SUITE, [
+            verify_highest_opcode, unused_utf_char
+        ]},
+        {float_SUITE, [
+            subtract_number_type, float_followed_by_guard
+        ]},
+        {map_SUITE, [
+            t_build_and_match_literals, t_build_and_match_literals_large,
+            t_update_literals, t_update_literals_large,
+            t_match_and_update_literals, t_match_and_update_literals_large,
+            t_update_map_expressions, t_update_assoc, t_update_assoc_large,
+            t_guard_sequence, t_guard_sequence_large, t_guard_update,
+            t_guard_update_large, t_guard_receive, t_list_comprehension,
+            t_map_get, t_is_map, t_build_and_match_variables,
+            t_update_assoc_variables, t_nested_pattern_expressions,
+            t_guard_update_variables, t_guard_sequence_variables,
+            t_guard_sequence_mixed, t_warn_useless_build,
+            t_build_and_match_over_alloc, t_build_and_match_empty_val,
+            t_build_and_match_val, t_build_and_match_nil,
+            t_build_and_match_structure, t_update_values,
+            t_expand_map_update, t_export, t_register_corruption,
+            t_bad_update, t_reused_key_variable, t_mixed_clause,
+            cover_beam_trim, t_duplicate_keys, t_key_expressions
+        ]},
+        {receive_SUITE, [
+            recv, otp_7980, export, recv_in_try, double_recv,
+            receive_var_zero, match_built_terms, elusive_common_exit,
+            return_before_receive, trapping, after_expression, in_after,
+            type_optimized_markers, bs_get_tail
+        ]}
+    ].
+
 run_batch1() ->
     Suites = batch1_suites(),
     {P, F} = run_suites(Suites, 0, 0),
@@ -287,8 +375,20 @@ run_batch5() ->
     io:format("OTP_BATCH_SUMMARY batch=5 suites=~p pass=~p fail=~p~n", [length(Suites), P, F]),
     {ok, P, F}.
 
+run_batch6() ->
+    Suites = batch6_suites(),
+    {P, F} = run_suites(Suites, 0, 0),
+    io:format("OTP_BATCH_SUMMARY batch=6 suites=~p pass=~p fail=~p~n", [length(Suites), P, F]),
+    {ok, P, F}.
+
+run_batch7() ->
+    Suites = batch7_suites(),
+    {P, F} = run_suites(Suites, 0, 0),
+    io:format("OTP_BATCH_SUMMARY batch=7 suites=~p pass=~p fail=~p~n", [length(Suites), P, F]),
+    {ok, P, F}.
+
 run_all() ->
-    Suites = batch1_suites() ++ batch2_suites() ++ batch3_suites() ++ batch4_suites() ++ batch5_suites(),
+    Suites = batch1_suites() ++ batch2_suites() ++ batch3_suites() ++ batch4_suites() ++ batch5_suites() ++ batch6_suites(),
     {P, F} = run_suites(Suites, 0, 0),
     io:format("OTP_SUITES_SUMMARY suites=~p pass=~p fail=~p~n", [length(Suites), P, F]),
     {ok, P, F}.

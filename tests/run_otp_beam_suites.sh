@@ -11,13 +11,14 @@ OTP_KERNEL_EBIN="${OTP_KERNEL_EBIN:-/Users/mio/.asdf/installs/erlang/28.0/lib/ke
 OTP_TEST_DIR="reference/otp/erts/emulator/test"
 OTP_COMP_TEST_DIR="reference/otp/lib/compiler/test"
 OUT_DIR="build/tests/otp_suites"
+COMP_OUT_DIR="build/tests/otp_compiler_suites"
 
 if [ ! -d "$OTP_TEST_DIR" ]; then
     echo "ERROR: $OTP_TEST_DIR not found. Run: git -C reference/otp sparse-checkout add erts/emulator/test"
     exit 1
 fi
 
-mkdir -p "$OUT_DIR"
+mkdir -p "$OUT_DIR" "$COMP_OUT_DIR"
 
 SUITES=(
     nested_SUITE
@@ -70,25 +71,49 @@ SUITES=(
 
 COMP_SUITES=(
     andor_SUITE
+    apply_SUITE
     beam_block_SUITE
     beam_except_SUITE
     beam_jump_SUITE
     beam_reorder_SUITE
     beam_type_SUITE
     beam_utils_SUITE
+    beam_validator_SUITE
+    bs_match_SUITE
+    compilation_SUITE
     core_alias_SUITE
     core_fold_SUITE
     match_SUITE
     maybe_SUITE
+    mc_SUITE
     misc_SUITE
+    overridden_bif_SUITE
+    record_SUITE
     trycatch_SUITE
 )
 
-EXPECTED_SUITES=59
-EXPECTED_PASS=326
+COMP_ONLY_SUITES=(
+    bif_SUITE
+    bs_bincomp_SUITE
+    bs_bit_binaries_SUITE
+    bs_utf_SUITE
+    float_SUITE
+    map_SUITE
+    receive_SUITE
+)
+
+EXPECTED_SUITES=73
+EXPECTED_PASS=470
 
 echo "=== Compiling CT shims + ${EXPECTED_SUITES} unmodified official Erlang/OTP 28 BEAM & compiler suites ==="
 "$ERLC" -o "$OUT_DIR" tests/ct.erl tests/test_server.erl tests/otp_ct_runner.erl
+"$ERLC" -o "$COMP_OUT_DIR" tests/ct.erl tests/test_server.erl tests/otp_ct_runner.erl
+if [ ! -f "$OUT_DIR/test_lib.beam" ] || [ "$OTP_COMP_TEST_DIR/test_lib.erl" -nt "$OUT_DIR/test_lib.beam" ]; then
+    "$ERLC" -o "$OUT_DIR" -I "$OTP_COMP_TEST_DIR" "$OTP_COMP_TEST_DIR/test_lib.erl" 2>/dev/null
+fi
+if [ ! -f "$COMP_OUT_DIR/test_lib.beam" ] || [ "$OTP_COMP_TEST_DIR/test_lib.erl" -nt "$COMP_OUT_DIR/test_lib.beam" ]; then
+    "$ERLC" -o "$COMP_OUT_DIR" -I "$OTP_COMP_TEST_DIR" "$OTP_COMP_TEST_DIR/test_lib.erl" 2>/dev/null
+fi
 for s in "${SUITES[@]}"; do
     if [ ! -f "$OUT_DIR/$s.beam" ] || [ "$OTP_TEST_DIR/$s.erl" -nt "$OUT_DIR/$s.beam" ]; then
         "$ERLC" -o "$OUT_DIR" -I "$OTP_TEST_DIR" "$OTP_TEST_DIR/$s.erl" 2>/dev/null
@@ -97,6 +122,11 @@ done
 for s in "${COMP_SUITES[@]}"; do
     if [ ! -f "$OUT_DIR/$s.beam" ] || [ "$OTP_COMP_TEST_DIR/$s.erl" -nt "$OUT_DIR/$s.beam" ]; then
         "$ERLC" -o "$OUT_DIR" -I "$OTP_COMP_TEST_DIR" "$OTP_COMP_TEST_DIR/$s.erl" 2>/dev/null
+    fi
+done
+for s in "${COMP_ONLY_SUITES[@]}"; do
+    if [ ! -f "$COMP_OUT_DIR/$s.beam" ] || [ "$OTP_COMP_TEST_DIR/$s.erl" -nt "$COMP_OUT_DIR/$s.beam" ]; then
+        "$ERLC" -o "$COMP_OUT_DIR" -I "$OTP_COMP_TEST_DIR" "$OTP_COMP_TEST_DIR/$s.erl" 2>/dev/null
     fi
 done
 
@@ -136,6 +166,20 @@ OUT5=$("$XBEAM" --smp 1 --numa 1 \
     -s otp_ct_runner run_batch5 2>&1)
 echo "$OUT5"
 
+OUT6=$("$XBEAM" --smp 1 --numa 1 \
+    -pa "$OUT_DIR" \
+    -pa "$OTP_STDLIB_EBIN" \
+    -pa "$OTP_KERNEL_EBIN" \
+    -s otp_ct_runner run_batch6 2>&1)
+echo "$OUT6"
+
+OUT7=$("$XBEAM" --smp 1 --numa 1 \
+    -pa "$COMP_OUT_DIR" \
+    -pa "$OTP_STDLIB_EBIN" \
+    -pa "$OTP_KERNEL_EBIN" \
+    -s otp_ct_runner run_batch7 2>&1)
+echo "$OUT7"
+
 S1=$(echo "$OUT1" | sed -n 's/.*OTP_BATCH_SUMMARY batch=1 suites=\([0-9]*\) pass=\([0-9]*\) fail=\([0-9]*\).*/\1/p')
 P1=$(echo "$OUT1" | sed -n 's/.*OTP_BATCH_SUMMARY batch=1 suites=\([0-9]*\) pass=\([0-9]*\) fail=\([0-9]*\).*/\2/p')
 F1=$(echo "$OUT1" | sed -n 's/.*OTP_BATCH_SUMMARY batch=1 suites=\([0-9]*\) pass=\([0-9]*\) fail=\([0-9]*\).*/\3/p')
@@ -151,10 +195,16 @@ F4=$(echo "$OUT4" | sed -n 's/.*OTP_BATCH_SUMMARY batch=4 suites=\([0-9]*\) pass
 S5=$(echo "$OUT5" | sed -n 's/.*OTP_BATCH_SUMMARY batch=5 suites=\([0-9]*\) pass=\([0-9]*\) fail=\([0-9]*\).*/\1/p')
 P5=$(echo "$OUT5" | sed -n 's/.*OTP_BATCH_SUMMARY batch=5 suites=\([0-9]*\) pass=\([0-9]*\) fail=\([0-9]*\).*/\2/p')
 F5=$(echo "$OUT5" | sed -n 's/.*OTP_BATCH_SUMMARY batch=5 suites=\([0-9]*\) pass=\([0-9]*\) fail=\([0-9]*\).*/\3/p')
+S6=$(echo "$OUT6" | sed -n 's/.*OTP_BATCH_SUMMARY batch=6 suites=\([0-9]*\) pass=\([0-9]*\) fail=\([0-9]*\).*/\1/p')
+P6=$(echo "$OUT6" | sed -n 's/.*OTP_BATCH_SUMMARY batch=6 suites=\([0-9]*\) pass=\([0-9]*\) fail=\([0-9]*\).*/\2/p')
+F6=$(echo "$OUT6" | sed -n 's/.*OTP_BATCH_SUMMARY batch=6 suites=\([0-9]*\) pass=\([0-9]*\) fail=\([0-9]*\).*/\3/p')
+S7=$(echo "$OUT7" | sed -n 's/.*OTP_BATCH_SUMMARY batch=7 suites=\([0-9]*\) pass=\([0-9]*\) fail=\([0-9]*\).*/\1/p')
+P7=$(echo "$OUT7" | sed -n 's/.*OTP_BATCH_SUMMARY batch=7 suites=\([0-9]*\) pass=\([0-9]*\) fail=\([0-9]*\).*/\2/p')
+F7=$(echo "$OUT7" | sed -n 's/.*OTP_BATCH_SUMMARY batch=7 suites=\([0-9]*\) pass=\([0-9]*\) fail=\([0-9]*\).*/\3/p')
 
-TOT_S=$(( ${S1:-0} + ${S2:-0} + ${S3:-0} + ${S4:-0} + ${S5:-0} ))
-TOT_P=$(( ${P1:-0} + ${P2:-0} + ${P3:-0} + ${P4:-0} + ${P5:-0} ))
-TOT_F=$(( ${F1:-0} + ${F2:-0} + ${F3:-0} + ${F4:-0} + ${F5:-0} ))
+TOT_S=$(( ${S1:-0} + ${S2:-0} + ${S3:-0} + ${S4:-0} + ${S5:-0} + ${S6:-0} + ${S7:-0} ))
+TOT_P=$(( ${P1:-0} + ${P2:-0} + ${P3:-0} + ${P4:-0} + ${P5:-0} + ${P6:-0} + ${P7:-0} ))
+TOT_F=$(( ${F1:-0} + ${F2:-0} + ${F3:-0} + ${F4:-0} + ${F5:-0} + ${F6:-0} + ${F7:-0} ))
 
 echo "OTP_SUITES_SUMMARY suites=${TOT_S} pass=${TOT_P} fail=${TOT_F}"
 

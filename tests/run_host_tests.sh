@@ -75,6 +75,15 @@ for mod in "${TESTS[@]}"; do
 done
 run_one unikernel_test "JIT" --smp 4 --numa 2 -- "$OUT_DIR/unikernel_math.beam"
 run_one t15_start_boot "JIT" --smp 4 --numa 2 -pa "$OTP_STDLIB_EBIN" -pa "$OTP_KERNEL_EBIN"
+TTY_OUT_JIT=$(printf "hello_xbeam\n" | "$XBEAM" --smp 4 --numa 2 "$OUT_DIR/t16_tty_ports.beam" 2>&1 || true)
+if echo "$TTY_OUT_JIT" | grep -Fq "{ok,tty_ok,ports_ok,ddll_ok}"; then
+    echo "PASS [JIT] t16_tty_ports => {ok,tty_ok,ports_ok,ddll_ok}"
+    PASS=$((PASS + 1))
+else
+    echo "FAIL [JIT] t16_tty_ports: expected '{ok,tty_ok,ports_ok,ddll_ok}'"
+    echo "$TTY_OUT_JIT" | sed 's/^/    /'
+    FAIL=$((FAIL + 1))
+fi
 
 echo "=== Running Host Tests (Interpreter-only, --no-jit --smp 4 --numa 2) ==="
 for mod in "${TESTS[@]}"; do
@@ -82,6 +91,15 @@ for mod in "${TESTS[@]}"; do
 done
 run_one unikernel_test "INTERP" --no-jit --smp 4 --numa 2 -- "$OUT_DIR/unikernel_math.beam"
 run_one t15_start_boot "INTERP" --no-jit --smp 4 --numa 2 -pa "$OTP_STDLIB_EBIN" -pa "$OTP_KERNEL_EBIN"
+TTY_OUT_INT=$(printf "hello_xbeam\n" | "$XBEAM" --no-jit --smp 4 --numa 2 "$OUT_DIR/t16_tty_ports.beam" 2>&1 || true)
+if echo "$TTY_OUT_INT" | grep -Fq "{ok,tty_ok,ports_ok,ddll_ok}"; then
+    echo "PASS [INTERP] t16_tty_ports => {ok,tty_ok,ports_ok,ddll_ok}"
+    PASS=$((PASS + 1))
+else
+    echo "FAIL [INTERP] t16_tty_ports: expected '{ok,tty_ok,ports_ok,ddll_ok}'"
+    echo "$TTY_OUT_INT" | sed 's/^/    /'
+    FAIL=$((FAIL + 1))
+fi
 
 echo "=== Verifying Multi-Core SMP & Multi-NUMA Stats (t05_concurrency) ==="
 CONC_OUT=$("$XBEAM" --smp 4 --numa 2 "$OUT_DIR/t05_concurrency.beam" 2>&1)

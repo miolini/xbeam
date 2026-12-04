@@ -16,6 +16,8 @@ declare i32  @pthread_detach(ptr)
 declare i32  @sched_yield()
 declare i64  @write(i32, ptr, i64)
 declare i64  @read(i32, ptr, i64)
+declare i32  @tcgetattr(i32, ptr)
+declare i32  @tcsetattr(i32, i32, ptr)
 declare i64  @pread(i32, ptr, i64, i64)
 declare i64  @pwrite(i32, ptr, i64, i64)
 declare i32  @fsync(i32)
@@ -945,6 +947,88 @@ cont:
 
 ok:
   ret i32 0
+
+fail:
+  ret i32 -1
+}
+
+@g_tty_saved    = internal global [64 x i8] zeroinitializer, align 8
+@g_tty_raw_on   = internal global i32 0, align 4
+
+define i64 @hal_stdin_read(ptr %buf, i64 %len) {
+entry:
+  %bad_b = icmp eq ptr %buf, null
+  %bad_l = icmp slt i64 %len, 0
+  %bad = or i1 %bad_b, %bad_l
+  br i1 %bad, label %fail, label %chk_zero
+
+chk_zero:
+  %is0 = icmp eq i64 %len, 0
+  br i1 %is0, label %ret0, label %do_read
+
+ret0:
+  ret i64 0
+
+do_read:
+  %rc = call i64 @read(i32 0, ptr %buf, i64 %len)
+  %is_err = icmp slt i64 %rc, 0
+  br i1 %is_err, label %chk_eintr, label %ret_ok
+
+chk_eintr:
+  %eintr = call i1 @host_is_eintr()
+  br i1 %eintr, label %do_read, label %fail
+
+ret_ok:
+  ret i64 %rc
+
+fail:
+  ret i64 -1
+}
+
+; Linux struct termios = 60 bytes, c_lflag (u32) at offset 12, ICANON=0x002, ECHO=0x008
+define i32 @hal_tty_raw(i32 %enable) {
+entry:
+  %en = icmp ne i32 %enable, 0
+  br i1 %en, label %do_enable, label %do_disable
+
+do_enable:
+  %rc1 = call i32 @tcgetattr(i32 0, ptr @g_tty_saved)
+  %ok1 = icmp eq i32 %rc1, 0
+  br i1 %ok1, label %apply_raw, label %fail
+
+apply_raw:
+  %tbuf = alloca [64 x i8], align 8
+  call void @host_memcpy(ptr %tbuf, ptr @g_tty_saved, i64 60)
+  %lfp = getelementptr i8, ptr %tbuf, i64 12
+  %lf = load i32, ptr %lfp, align 4
+  %lf2 = and i32 %lf, -11 ; ~(0x002 | 0x008)
+  store i32 %lf2, ptr %lfp, align 4
+  %rc2 = call i32 @tcsetattr(i32 0, i32 0, ptr %tbuf)
+  %ok2 = icmp eq i32 %rc2, 0
+  br i1 %ok2, label %mark_on, label %fail
+
+mark_on:
+  store i32 1, ptr @g_tty_raw_on, align 4
+  ret i32 0
+
+do_disable:
+  %was_on = load i32, ptr @g_tty_raw_on, align 4
+  %is_on = icmp ne i32 %was_on, 0
+  br i1 %is_on, label %restore, label %probe_tty
+
+restore:
+  %rc3 = call i32 @tcsetattr(i32 0, i32 0, ptr @g_tty_saved)
+  store i32 0, ptr @g_tty_raw_on, align 4
+  %ok3 = icmp eq i32 %rc3, 0
+  %res3 = select i1 %ok3, i32 0, i32 -1
+  ret i32 %res3
+
+probe_tty:
+  %tmp = alloca [64 x i8], align 8
+  %rc4 = call i32 @tcgetattr(i32 0, ptr %tmp)
+  %ok4 = icmp eq i32 %rc4, 0
+  %res4 = select i1 %ok4, i32 0, i32 -1
+  ret i32 %res4
 
 fail:
   ret i32 -1

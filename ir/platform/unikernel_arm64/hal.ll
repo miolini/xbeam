@@ -839,6 +839,47 @@ fail:
   ret i32 -1
 }
 
+; Non-blocking PL011 UART RX (0x09000000 data, 0x09000018 UARTFR bit 4 = RXFE)
+define i64 @hal_stdin_read(ptr %buf, i64 %len) {
+entry:
+  %bad_b = icmp eq ptr %buf, null
+  %bad_l = icmp slt i64 %len, 0
+  %bad = or i1 %bad_b, %bad_l
+  br i1 %bad, label %fail, label %loop
+
+loop:
+  %i = phi i64 [ 0, %entry ], [ %inext, %got_byte ]
+  %more = icmp slt i64 %i, %len
+  br i1 %more, label %poll, label %done
+
+poll:
+  %fr_p = inttoptr i64 150994968 to ptr ; 0x09000018 PL011 UARTFR
+  %fr = load volatile i32, ptr %fr_p, align 4
+  %rxfe = and i32 %fr, 16               ; bit 4 = RXFE (FIFO empty)
+  %empty = icmp ne i32 %rxfe, 0
+  br i1 %empty, label %done, label %got_byte
+
+got_byte:
+  %dr_p = inttoptr i64 150994944 to ptr ; 0x09000000 PL011 UARTDR
+  %dr = load volatile i32, ptr %dr_p, align 4
+  %ch = trunc i32 %dr to i8
+  %dst = getelementptr i8, ptr %buf, i64 %i
+  store i8 %ch, ptr %dst, align 1
+  %inext = add i64 %i, 1
+  br label %loop
+
+done:
+  ret i64 %i
+
+fail:
+  ret i64 -1
+}
+
+define i32 @hal_tty_raw(i32 %enable) {
+entry:
+  ret i32 0
+}
+
 define i64 @hal_popen_cmd(ptr %cmd, i64 %cmd_len, ptr %out_buf, i64 %out_cap) {
 entry:
   ret i64 -1

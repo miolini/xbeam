@@ -26,6 +26,8 @@ declare i32  @SwitchToThread()
 declare i32  @QueryPerformanceCounter(ptr)
 declare i32  @QueryPerformanceFrequency(ptr)
 declare ptr  @GetStdHandle(i32)
+declare i32  @GetConsoleMode(ptr, ptr)
+declare i32  @SetConsoleMode(ptr, i32)
 declare void @ExitProcess(i32)
 
 ; kernel32: File I/O, Directory Scan, Dynamic Libraries
@@ -1226,6 +1228,110 @@ go:
 ok:
   ret i32 0
 err:
+  ret i32 -1
+}
+
+@g_win_con_mode   = internal global i32 0, align 4
+@g_win_tty_raw_on = internal global i32 0, align 4
+
+define i64 @hal_stdin_read(ptr %buf, i64 %len) {
+entry:
+  %bad_b = icmp eq ptr %buf, null
+  %bad_l = icmp slt i64 %len, 0
+  %bad = or i1 %bad_b, %bad_l
+  br i1 %bad, label %fail, label %chk_zero
+
+chk_zero:
+  %is0 = icmp eq i64 %len, 0
+  br i1 %is0, label %ret0, label %do_read
+
+ret0:
+  ret i64 0
+
+do_read:
+  %h = call ptr @GetStdHandle(i32 -10) ; STD_INPUT_HANDLE
+  %inv = inttoptr i64 -1 to ptr
+  %b1 = icmp eq ptr %h, null
+  %b2 = icmp eq ptr %h, %inv
+  %bh = or i1 %b1, %b2
+  br i1 %bh, label %fail, label %read_go
+
+read_go:
+  %gt_max = icmp sgt i64 %len, 2147483647
+  %clamped = select i1 %gt_max, i64 2147483647, i64 %len
+  %len32 = trunc i64 %clamped to i32
+  %nread = alloca i32, align 4
+  store i32 0, ptr %nread, align 4
+  %ok = call i32 @ReadFile(ptr %h, ptr %buf, i32 %len32, ptr %nread, ptr null)
+  %got32 = load i32, ptr %nread, align 4
+  %got64 = zext i32 %got32 to i64
+  %is_ok = icmp ne i32 %ok, 0
+  br i1 %is_ok, label %ret_got, label %chk_eof
+
+chk_eof:
+  %zero_eof = icmp eq i32 %got32, 0
+  br i1 %zero_eof, label %ret0, label %fail
+
+ret_got:
+  ret i64 %got64
+
+fail:
+  ret i64 -1
+}
+
+; Win32 console raw mode: clear ENABLE_LINE_INPUT (2) | ENABLE_ECHO_INPUT (4) = 6
+define i32 @hal_tty_raw(i32 %enable) {
+entry:
+  %h = call ptr @GetStdHandle(i32 -10)
+  %inv = inttoptr i64 -1 to ptr
+  %b1 = icmp eq ptr %h, null
+  %b2 = icmp eq ptr %h, %inv
+  %bh = or i1 %b1, %b2
+  br i1 %bh, label %fail, label %chk_en
+
+chk_en:
+  %en = icmp ne i32 %enable, 0
+  br i1 %en, label %do_enable, label %do_disable
+
+do_enable:
+  %mode = alloca i32, align 4
+  %ok1 = call i32 @GetConsoleMode(ptr %h, ptr %mode)
+  %is_con = icmp ne i32 %ok1, 0
+  br i1 %is_con, label %apply_raw, label %fail
+
+apply_raw:
+  %m = load i32, ptr %mode, align 4
+  store i32 %m, ptr @g_win_con_mode, align 4
+  %m2 = and i32 %m, -7 ; ~(2 | 4)
+  %ok2 = call i32 @SetConsoleMode(ptr %h, i32 %m2)
+  %s_ok = icmp ne i32 %ok2, 0
+  br i1 %s_ok, label %mark_on, label %fail
+
+mark_on:
+  store i32 1, ptr @g_win_tty_raw_on, align 4
+  ret i32 0
+
+do_disable:
+  %was_on = load i32, ptr @g_win_tty_raw_on, align 4
+  %is_on = icmp ne i32 %was_on, 0
+  br i1 %is_on, label %restore, label %probe_con
+
+restore:
+  %saved = load i32, ptr @g_win_con_mode, align 4
+  %ok3 = call i32 @SetConsoleMode(ptr %h, i32 %saved)
+  store i32 0, ptr @g_win_tty_raw_on, align 4
+  %r_ok = icmp ne i32 %ok3, 0
+  %res3 = select i1 %r_ok, i32 0, i32 -1
+  ret i32 %res3
+
+probe_con:
+  %tmp = alloca i32, align 4
+  %ok4 = call i32 @GetConsoleMode(ptr %h, ptr %tmp)
+  %c_ok = icmp ne i32 %ok4, 0
+  %res4 = select i1 %c_ok, i32 0, i32 -1
+  ret i32 %res4
+
+fail:
   ret i32 -1
 }
 
