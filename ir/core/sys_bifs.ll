@@ -3162,6 +3162,10 @@ m_badarg:
 @g_app_env_key = internal global [256 x i64] zeroinitializer, align 8
 @g_app_env_val = internal global [256 x i64] zeroinitializer, align 8
 
+@.sa_sboot = private unnamed_addr constant [10 x i8] c"start_boot"
+@.sa_load  = private unnamed_addr constant [4 x i8]  c"load"
+@.sa_env   = private unnamed_addr constant [3 x i8]  c"env"
+
 define i64 @application_dispatch(ptr %proc, i64 %fun_atom, i64 %arity) {
 entry:
   %x0p = getelementptr %struct.Process, ptr %proc, i32 0, i32 30, i64 0
@@ -3171,11 +3175,125 @@ entry:
   %a1 = load i64, ptr %x1p, align 8
   %a2 = load i64, ptr %x2p, align 8
   %flen_s = alloca i64, align 8
+  %alen_s = alloca i64, align 8
   %fname = call ptr @atom_name(i64 %fun_atom, ptr %flen_s)
   %flen = load i64, ptr %flen_s, align 8
 
   %is_start = call i1 @sys_streq(ptr %fname, i64 %flen, ptr @.sa_start, i64 5)
-  br i1 %is_start, label %do_start, label %c_stop
+  %is_sboot = call i1 @sys_streq(ptr %fname, i64 %flen, ptr @.sa_sboot, i64 10)
+  %do_st_any = or i1 %is_start, %is_sboot
+  br i1 %do_st_any, label %do_start, label %c_load
+
+c_load:
+  %is_load = call i1 @sys_streq(ptr %fname, i64 %flen, ptr @.sa_load, i64 4)
+  br i1 %is_load, label %do_load, label %c_stop
+do_load:
+  ; {application, Name, Props} -> load {env, EnvList} into app env table
+  %ld_pt = and i64 %a0, 3
+  %ld_isb = icmp eq i64 %ld_pt, 2
+  br i1 %ld_isb, label %ld_tup, label %ld_ok
+ld_tup:
+  %ld_a = and i64 %a0, -4
+  %ld_p = inttoptr i64 %ld_a to ptr
+  %ld_h = load i64, ptr %ld_p, align 8
+  %ld_s = and i64 %ld_h, 63
+  %ld_ar = lshr i64 %ld_h, 6
+  %ld_ist3 = icmp eq i64 %ld_s, 0
+  %ld_ar3 = icmp eq i64 %ld_ar, 3
+  %ld_ok3 = and i1 %ld_ist3, %ld_ar3
+  br i1 %ld_ok3, label %ld_props, label %ld_ok
+ld_props:
+  %ld_nmp = getelementptr i64, ptr %ld_p, i64 2
+  %ld_prp = getelementptr i64, ptr %ld_p, i64 3
+  %ld_app = load i64, ptr %ld_nmp, align 8
+  %ld_plst = load i64, ptr %ld_prp, align 8
+  br label %ld_ploop
+ld_ploop:
+  %lp_c = phi i64 [ %ld_plst, %ld_props ], [ %lp_tl, %ld_pnext ]
+  %lp_pt = and i64 %lp_c, 3
+  %lp_isl = icmp eq i64 %lp_pt, 1
+  br i1 %lp_isl, label %ld_pstep, label %ld_ok
+ld_pstep:
+  %lp_la = and i64 %lp_c, -4
+  %lp_lp = inttoptr i64 %lp_la to ptr
+  %lp_hd = load i64, ptr %lp_lp, align 8
+  %lp_tlp = getelementptr i64, ptr %lp_lp, i64 1
+  %lp_tl = load i64, ptr %lp_tlp, align 8
+  %lp_hpt = and i64 %lp_hd, 3
+  %lp_hb = icmp eq i64 %lp_hpt, 2
+  br i1 %lp_hb, label %ld_ptup, label %ld_pnext
+ld_ptup:
+  %lp_ta = and i64 %lp_hd, -4
+  %lp_tp = inttoptr i64 %lp_ta to ptr
+  %lp_th = load i64, ptr %lp_tp, align 8
+  %lp_ts = and i64 %lp_th, 63
+  %lp_tar = lshr i64 %lp_th, 6
+  %lp_t2 = icmp eq i64 %lp_ts, 0
+  %lp_a2 = icmp eq i64 %lp_tar, 2
+  %lp_ok2 = and i1 %lp_t2, %lp_a2
+  br i1 %lp_ok2, label %ld_pchk, label %ld_pnext
+ld_pchk:
+  %lp_kp = getelementptr i64, ptr %lp_tp, i64 1
+  %lp_vp = getelementptr i64, ptr %lp_tp, i64 2
+  %lp_kv = load i64, ptr %lp_kp, align 8
+  %lp_vv = load i64, ptr %lp_vp, align 8
+  %lp_kim = and i64 %lp_kv, 63
+  %lp_ka = icmp eq i64 %lp_kim, 11
+  br i1 %lp_ka, label %ld_pnm, label %ld_pnext
+ld_pnm:
+  %lp_kn = call ptr @atom_name(i64 %lp_kv, ptr %alen_s)
+  %lp_kl = load i64, ptr %alen_s, align 8
+  %lp_isenv = call i1 @sys_streq(ptr %lp_kn, i64 %lp_kl, ptr @.sa_env, i64 3)
+  br i1 %lp_isenv, label %ld_env_loop, label %ld_pnext
+ld_env_loop:
+  %le_c = phi i64 [ %lp_vv, %ld_pnm ], [ %le_tl, %ld_enext ]
+  %le_pt = and i64 %le_c, 3
+  %le_isl = icmp eq i64 %le_pt, 1
+  br i1 %le_isl, label %ld_estep, label %ld_pnext
+ld_estep:
+  %le_la = and i64 %le_c, -4
+  %le_lp = inttoptr i64 %le_la to ptr
+  %le_hd = load i64, ptr %le_lp, align 8
+  %le_tlp = getelementptr i64, ptr %le_lp, i64 1
+  %le_tl = load i64, ptr %le_tlp, align 8
+  %le_hpt = and i64 %le_hd, 3
+  %le_hb = icmp eq i64 %le_hpt, 2
+  br i1 %le_hb, label %ld_etup, label %ld_enext
+ld_etup:
+  %le_ta = and i64 %le_hd, -4
+  %le_tp = inttoptr i64 %le_ta to ptr
+  %le_kp = getelementptr i64, ptr %le_tp, i64 1
+  %le_vp = getelementptr i64, ptr %le_tp, i64 2
+  %le_kv = load i64, ptr %le_kp, align 8
+  %le_vv = load i64, ptr %le_vp, align 8
+  br label %le_lk
+le_lk:
+  %le_old = atomicrmw xchg ptr @g_app_lock, i64 1 acquire, align 8
+  %le_got = icmp eq i64 %le_old, 0
+  br i1 %le_got, label %le_ins, label %le_lk
+le_ins:
+  %le_n = load i64, ptr @g_app_env_cnt, align 8
+  %le_room = icmp slt i64 %le_n, 256
+  br i1 %le_room, label %le_store, label %le_unlk
+le_store:
+  %le_da = getelementptr [256 x i64], ptr @g_app_env_app, i64 0, i64 %le_n
+  %le_dk = getelementptr [256 x i64], ptr @g_app_env_key, i64 0, i64 %le_n
+  %le_dv = getelementptr [256 x i64], ptr @g_app_env_val, i64 0, i64 %le_n
+  store i64 %ld_app, ptr %le_da, align 8
+  store i64 %le_kv, ptr %le_dk, align 8
+  store i64 %le_vv, ptr %le_dv, align 8
+  %le_n1 = add i64 %le_n, 1
+  store i64 %le_n1, ptr @g_app_env_cnt, align 8
+  br label %le_unlk
+le_unlk:
+  store atomic i64 0, ptr @g_app_lock release, align 8
+  br label %ld_enext
+ld_enext:
+  br label %ld_env_loop
+ld_pnext:
+  br label %ld_ploop
+ld_ok:
+  ret i64 139 ; ok
 
 do_start:
   br label %st_lk
@@ -3413,20 +3531,20 @@ ld_loop:
 ld_body:
   %ldi1 = sub i64 %ldi, 1
   %ld_ap = getelementptr [32 x i64], ptr @g_app_started, i64 0, i64 %ldi1
-  %ld_app = load i64, ptr %ld_ap, align 8
+  %ld_app2 = load i64, ptr %ld_ap, align 8
   ; Allocate 3-tuple {App, "", "1.0.0"} (4 words) + cons cell (2 words) = 6 words
   %ld_mem = call ptr @heap_alloc(ptr %proc, i64 6)
   store i64 192, ptr %ld_mem, align 8 ; 3-tuple (3<<6)|0
   %ld_t1 = getelementptr i64, ptr %ld_mem, i64 1
   %ld_t2 = getelementptr i64, ptr %ld_mem, i64 2
   %ld_t3 = getelementptr i64, ptr %ld_mem, i64 3
-  store i64 %ld_app, ptr %ld_t1, align 8
+  store i64 %ld_app2, ptr %ld_t1, align 8
   store i64 59, ptr %ld_t2, align 8
   store i64 %vsn_str, ptr %ld_t3, align 8
   %ld_ti = ptrtoint ptr %ld_mem to i64
-  %ld_tup = or i64 %ld_ti, 2
+  %ld_tup2 = or i64 %ld_ti, 2
   %ld_c = getelementptr i64, ptr %ld_mem, i64 4
-  store i64 %ld_tup, ptr %ld_c, align 8
+  store i64 %ld_tup2, ptr %ld_c, align 8
   %ld_ctl = getelementptr i64, ptr %ld_mem, i64 5
   store i64 %ld_acc, ptr %ld_ctl, align 8
   %ld_ci = ptrtoint ptr %ld_c to i64
@@ -3764,8 +3882,11 @@ entry:
   br i1 %is_open, label %u_open, label %c_send
 
 u_open:
+  %a0_tag = and i64 %a0, 15
+  %a0_is_smi = icmp eq i64 %a0_tag, 15
   %port64 = ashr i64 %a0, 4
-  %port32 = trunc i64 %port64 to i32
+  %raw_port32 = trunc i64 %port64 to i32
+  %port32 = select i1 %a0_is_smi, i32 %raw_port32, i32 0
   %fd = call i32 @hal_udp_open(i32 %port32)
   %ok_fd = icmp sge i32 %fd, 0
   br i1 %ok_fd, label %u_open_ok, label %u_open_err
@@ -5729,7 +5850,14 @@ entry:
   %fname = call ptr @atom_name(i64 %fun_atom, ptr %flen_s)
   %flen = load i64, ptr %flen_s, align 8
   %is_gf = call i1 @sys_streq(ptr %fname, i64 %flen, ptr @.epl_gf, i64 8)
-  br i1 %is_gf, label %do_gf, label %ret_err
+  br i1 %is_gf, label %do_gf, label %c_epl_st
+c_epl_st:
+  %is_est = call i1 @sys_streq(ptr %fname, i64 %flen, ptr @.sa_start, i64 5)
+  br i1 %is_est, label %do_epl_st, label %ret_err
+do_epl_st:
+  %epl_pid = load i64, ptr %proc, align 8
+  %epl_ok = call i64 @sys_tuple2(ptr %proc, i64 139, i64 %epl_pid)
+  ret i64 %epl_ok
 do_gf:
   %pbuf = alloca [1024 x i8], align 1
   %ppos = alloca i64, align 8

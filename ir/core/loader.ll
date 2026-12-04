@@ -108,6 +108,8 @@ declare i64  @bif_dispatch(ptr, i64, i64, i64)
 @.nl_re      = private unnamed_addr constant [2 x i8]  c"re"
 @.nl_epl     = private unnamed_addr constant [15 x i8] c"erl_prim_loader"
 @.nl_pnet    = private unnamed_addr constant [8 x i8]  c"prim_net"
+@.nl_pinet   = private unnamed_addr constant [9 x i8]  c"prim_inet"
+@.nl_cmod    = private unnamed_addr constant [1 x i8]  c"c"
 @.nl_lists   = private unnamed_addr constant [5 x i8]  c"lists"
 @.nl_maps    = private unnamed_addr constant [4 x i8]  c"maps"
 
@@ -2573,6 +2575,8 @@ chk_n2:
   %b24 = call i1 @ldr_streq(ptr %nptr, i64 %nlen, ptr @.nl_re, i64 2)
   %b25 = call i1 @ldr_streq(ptr %nptr, i64 %nlen, ptr @.nl_epl, i64 15)
   %b26 = call i1 @ldr_streq(ptr %nptr, i64 %nlen, ptr @.nl_pnet, i64 8)
+  %b27 = call i1 @ldr_streq(ptr %nptr, i64 %nlen, ptr @.nl_pinet, i64 9)
+  %b28 = call i1 @ldr_streq(ptr %nptr, i64 %nlen, ptr @.nl_cmod, i64 1)
   %o01 = or i1 %b0, %b1
   %o23 = or i1 %b2, %b3
   %o45 = or i1 %b4, %b5
@@ -2586,7 +2590,9 @@ chk_n2:
   %o2122 = or i1 %b21, %b22
   %o2324 = or i1 %b23, %b24
   %o2526 = or i1 %b25, %b26
-  %o2326 = or i1 %o2324, %o2526
+  %o2728 = or i1 %b27, %b28
+  %o2528 = or i1 %o2526, %o2728
+  %o2326 = or i1 %o2324, %o2528
   %o2126 = or i1 %o2122, %o2326
   %o1720 = or i1 %o1718, %o1920
   %o1722 = or i1 %o1720, %o2126

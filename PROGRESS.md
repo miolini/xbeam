@@ -427,3 +427,19 @@
 - **Verified (8/8 Milestone 20 Targets PASS — 100%)**:
   - `make verify-pure-ir` & `./tests/audit.sh`: **PASS** — **28 `.ll` files (62,968 lines) + 2 `.ld` linker scripts (96 lines)** in `ir/`, 0 forbidden files.
   - `make test-otp-suites`: **200/200 PASS across 46 unmodified suites** (`fail=0`); `make test-host`: **20/20 PASS**; `make test-linux-docker`: **6/6 PASS LIVE on Linux ARM64**; `make test-cross-platform`: **6/6 targets PASS**; `make test-arm64` & `make test-x86_64`: **ALL PASS**.
+
+---
+
+## 2026-12-04 — Milestone 21: Real OTP 28 `start.boot` Execution, Live Dual-Arch Linux Docker (ARM64 + x86_64) & 326/326 Official OTP 28 Suites
+
+- **Real OTP 28 `start.boot` Support (`ir/core/{sys_bifs.ll,loader.ll,bifs.ll}`, `tests/t15_start_boot.erl`, `tests/run_host_tests.sh`)**:
+  - Implemented `application:load/1` (extracting `{env, EnvList}` from `{application, Name, Props}`), `application:start_boot/2`, `erl_prim_loader:start/0`, `prim_inet:{open/2, close/1}`, and `c:erlangrc/0`.
+  - Added `tests/t15_start_boot.erl` reading and executing real `/Users/mio/.asdf/installs/erlang/28.0/releases/28/start.boot` (`{script, {"Erlang/OTP", "28"}, Insts}`) natively inside `xbeam` (`{ok,start_boot_otp28,started,15,42}` matching OTP 28 `erl` oracle in both JIT and `--no-jit`).
+- **Live Dual-Arch Linux Execution in Docker (`tests/run_linux_docker_test.sh`) & Windows PE/COFF Verification**:
+  - Added live **Linux `x86_64`** execution (`--platform linux/amd64`, 5/5 suites PASS including ~11.8× Linux `x86_64` JIT speedup and 12-byte packed `epoll_event`) alongside **Linux `ARM64`** (6/6 PASS) -> **11/11 PASS LIVE on Linux**.
+  - Verified `build/windows-x86_64/xbeam.obj` (`coff-x86-64`) via `llvm-objdump -h` and `llvm-nm` (clean Win32/Winsock2/BCrypt/UCRT imports).
+- **Official Erlang/OTP 28 Suite Expansion (`tests/otp_ct_runner.erl`, `tests/run_otp_beam_suites.sh`)**:
+  - Expanded from **200/200 across 46 suites** to **326/326 PASS across 59 unmodified official OTP 28 suites** (`fail=0`, **6.5×** Milestone 12!): 46 `erts/emulator/test/*_SUITE.erl` suites (201 cases) + 13 `lib/compiler/test/*_SUITE.erl` suites (125 cases: `beam_type_SUITE`, `match_SUITE`, `core_fold_SUITE`, `beam_utils_SUITE`, `trycatch_SUITE`, `beam_block_SUITE`, `andor_SUITE`, `beam_jump_SUITE`, `beam_except_SUITE`, `misc_SUITE`, `beam_reorder_SUITE`, `core_alias_SUITE`, and OTP 25+ `maybe_SUITE`).
+- **Verified (8/8 Milestone 21 Targets PASS — 100%)**:
+  - `make verify-pure-ir` & `./tests/audit.sh`: **PASS** — **28 `.ll` files (63,112 lines) + 2 `.ld` linker scripts (96 lines)** in `ir/`, 0 forbidden files.
+  - `make test-otp-suites`: **326/326 PASS across 59 suites** (`fail=0`); `make test-host`: **22/22 PASS**; `make test-linux-docker`: **11/11 PASS LIVE** (6/6 Linux ARM64 + 5/5 Linux x86_64); `make test-cross-platform`: **6/6 targets PASS**; `make test-arm64` & `make test-x86_64`: **ALL PASS**.

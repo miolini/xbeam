@@ -7,6 +7,8 @@ cd "$ROOT_DIR"
 ERLC="${ERLC:-/Users/mio/.asdf/shims/erlc}"
 ERL="${ERL:-/Users/mio/.asdf/shims/erl}"
 XBEAM="${XBEAM:-build/host/xbeam}"
+OTP_STDLIB_EBIN="${OTP_STDLIB_EBIN:-/Users/mio/.asdf/installs/erlang/28.0/lib/stdlib-7.0/ebin}"
+OTP_KERNEL_EBIN="${OTP_KERNEL_EBIN:-/Users/mio/.asdf/installs/erlang/28.0/lib/kernel-10.3/ebin}"
 OUT_DIR="build/tests"
 
 mkdir -p "$OUT_DIR"
@@ -72,12 +74,14 @@ for mod in "${TESTS[@]}"; do
     run_one "$mod" "JIT" --smp 4 --numa 2
 done
 run_one unikernel_test "JIT" --smp 4 --numa 2 -- "$OUT_DIR/unikernel_math.beam"
+run_one t15_start_boot "JIT" --smp 4 --numa 2 -pa "$OTP_STDLIB_EBIN" -pa "$OTP_KERNEL_EBIN"
 
 echo "=== Running Host Tests (Interpreter-only, --no-jit --smp 4 --numa 2) ==="
 for mod in "${TESTS[@]}"; do
     run_one "$mod" "INTERP" --no-jit --smp 4 --numa 2
 done
 run_one unikernel_test "INTERP" --no-jit --smp 4 --numa 2 -- "$OUT_DIR/unikernel_math.beam"
+run_one t15_start_boot "INTERP" --no-jit --smp 4 --numa 2 -pa "$OTP_STDLIB_EBIN" -pa "$OTP_KERNEL_EBIN"
 
 echo "=== Verifying Multi-Core SMP & Multi-NUMA Stats (t05_concurrency) ==="
 CONC_OUT=$("$XBEAM" --smp 4 --numa 2 "$OUT_DIR/t05_concurrency.beam" 2>&1)

@@ -193,6 +193,8 @@ declare i64  @beam_call_mfa_sync(ptr, i64, i64, i64)
 @.m_re      = private unnamed_addr constant [2 x i8]  c"re"
 @.m_epl     = private unnamed_addr constant [15 x i8] c"erl_prim_loader"
 @.m_pnet    = private unnamed_addr constant [8 x i8]  c"prim_net"
+@.m_pinet   = private unnamed_addr constant [9 x i8]  c"prim_inet"
+@.m_cmod    = private unnamed_addr constant [1 x i8]  c"c"
 @.f_float   = private unnamed_addr constant [5 x i8]  c"float"
 @.f_splitb  = private unnamed_addr constant [12 x i8] c"split_binary"
 @.f_l2bs    = private unnamed_addr constant [17 x i8] c"list_to_bitstring"
@@ -1289,10 +1291,18 @@ mod_epl:
   ret i64 %mepl_r
 chk_pnet:
   %is_mpnet = call i1 @streq(ptr %mname, i64 %mlen, ptr @.m_pnet, i64 8)
-  br i1 %is_mpnet, label %mod_pnet, label %undef_err
+  br i1 %is_mpnet, label %mod_pnet, label %chk_pinet
 mod_pnet:
   %mpnet_r = call i64 @prim_net_dispatch(ptr %proc, i64 %fun_atom, i64 %arity)
   ret i64 %mpnet_r
+chk_pinet:
+  %is_mpinet = call i1 @streq(ptr %mname, i64 %mlen, ptr @.m_pinet, i64 9)
+  br i1 %is_mpinet, label %mod_genudp, label %chk_cmod
+chk_cmod:
+  %is_mcmod = call i1 @streq(ptr %mname, i64 %mlen, ptr @.m_cmod, i64 1)
+  br i1 %is_mcmod, label %mod_cmod, label %undef_err
+mod_cmod:
+  ret i64 139 ; c:erlangrc/0 -> ok
 
 undef_err:
   %ur = call i64 @bif_raise(ptr %proc, i64 203, i64 715) ; error:undef

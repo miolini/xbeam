@@ -1,6 +1,6 @@
 -module(otp_ct_runner).
 -export([run_suite/1, run_cases/2, run_all/0,
-         run_batch1/0, run_batch2/0, run_batch3/0, run_batch4/0,
+         run_batch1/0, run_batch2/0, run_batch3/0, run_batch4/0, run_batch5/0,
          run_one_proc/3]).
 
 %% Entry points invoked by `make test-otp-suites`:
@@ -51,7 +51,7 @@ batch1_suites() ->
             badmatch, per
         ]},
         {fun_SUITE, [
-            bad_fun_call, bad_arglist, t_is_function2
+            bad_fun_call, bad_arglist, md5, t_is_function2
         ]},
         {monitor_SUITE, [
             case_1, case_1a, case_2, case_2a, demon_1, demon_2, large_exit,
@@ -190,6 +190,73 @@ batch4_suites() ->
         ]}
     ].
 
+batch5_suites() ->
+    [
+        {andor_SUITE, [
+            t_case, t_and_or, overlap, combined, slow_compilation
+        ]},
+        {beam_block_SUITE, [
+            get_map_elements, otp_7345, move_opt_across_gc_bif, erl_202,
+            repro, second_block_pass, coverage
+        ]},
+        {beam_except_SUITE, [
+            multiple_allocs, binary_construction_allocation, unfold_literals
+        ]},
+        {beam_jump_SUITE, [
+            undefined_label, ambiguous_catch_try_state,
+            unsafe_move_elimination, coverage, call_sharing
+        ]},
+        {beam_reorder_SUITE, [
+            alloc, confused_beam_validator
+        ]},
+        {beam_type_SUITE, [
+            numbers, booleans, setelement, cons, tuple, record_float,
+            float_compare, arity_checks, elixir_binaries, find_best,
+            test_size, list_append, lists_mapfold, bad_binary_unit,
+            none_argument, success_type_oscillation, container_subtraction,
+            is_list_opt, connected_tuple_elements, switch_fail_inference,
+            failures, min_max_mixed_types, not_equal, infer_relops,
+            binary_unit, premature_concretization, will_succeed,
+            float_confusion
+        ]},
+        {beam_utils_SUITE, [
+            apply_fun, apply_mf, bs_save, is_not_killed, is_not_used_at,
+            select, y_catch, otp_8949_b, liveopt, coverage, y_registers,
+            user_predef, scan_f, read_size_file_version, not_used,
+            is_used_fr, unsafe_is_function
+        ]},
+        {core_alias_SUITE, [
+            coverage
+        ]},
+        {core_fold_SUITE, [
+            t_element, t_length, t_apply, bifs, guard_try_catch,
+            unused_multiple_values, multiple_aliases,
+            redundant_boolean_clauses, mixed_matching_clauses, no_no_file,
+            configuration, supplies, redundant_stack_frame,
+            export_from_case, empty_values, cover_letrec_effect,
+            receive_effect, map_effect
+        ]},
+        {match_SUITE, [
+            pmatch, mixed, aliases, non_matching_aliases, match_in_call,
+            untuplify, shortcut_boolean, letify_guard, selectify,
+            deselectify, underscore, match_map, map_vars_used, coverage,
+            grab_bag, literal_binary, unary_op, eq_types,
+            match_after_return, match_right_tuple, tuple_size_in_try,
+            match_boolean_list, heisen_variables, mutable_variables
+        ]},
+        {maybe_SUITE, [
+            nested
+        ]},
+        {misc_SUITE, [
+            tobias, empty_string, confused_literals
+        ]},
+        {trycatch_SUITE, [
+            try_of, catch_oops, nested_horrid, bool, andalso_orelse,
+            get_in_try, handle_info, catch_in_catch,
+            no_return_in_try_block, throw_opt_crash, throw_opt_funs
+        ]}
+    ].
+
 run_batch1() ->
     Suites = batch1_suites(),
     {P, F} = run_suites(Suites, 0, 0),
@@ -214,8 +281,14 @@ run_batch4() ->
     io:format("OTP_BATCH_SUMMARY batch=4 suites=~p pass=~p fail=~p~n", [length(Suites), P, F]),
     {ok, P, F}.
 
+run_batch5() ->
+    Suites = batch5_suites(),
+    {P, F} = run_suites(Suites, 0, 0),
+    io:format("OTP_BATCH_SUMMARY batch=5 suites=~p pass=~p fail=~p~n", [length(Suites), P, F]),
+    {ok, P, F}.
+
 run_all() ->
-    Suites = batch1_suites() ++ batch2_suites() ++ batch3_suites() ++ batch4_suites(),
+    Suites = batch1_suites() ++ batch2_suites() ++ batch3_suites() ++ batch4_suites() ++ batch5_suites(),
     {P, F} = run_suites(Suites, 0, 0),
     io:format("OTP_SUITES_SUMMARY suites=~p pass=~p fail=~p~n", [length(Suites), P, F]),
     {ok, P, F}.
