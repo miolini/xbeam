@@ -31,15 +31,37 @@ SUITES=(
     fun_SUITE
     monitor_SUITE
     bs_match_int_SUITE
+    bs_match_misc_SUITE
+    binary_SUITE
+    big_SUITE
+    float_SUITE
+    bs_match_bin_SUITE
+    bs_bit_binaries_SUITE
+    num_bif_SUITE
+    bs_match_tail_SUITE
+    bs_utf_SUITE
+    small_SUITE
+    gc_SUITE
+    atomics_SUITE
+    bs_bincomp_SUITE
+    hash_SUITE
+    timer_bif_SUITE
+    persistent_term_SUITE
+    process_SUITE
+    time_SUITE
+    signal_SUITE
 )
 
-echo "=== Compiling CT shims + 12 unmodified official Erlang/OTP 28 BEAM suites ==="
+EXPECTED_SUITES=31
+EXPECTED_PASS=133
+
+echo "=== Compiling CT shims + ${EXPECTED_SUITES} unmodified official Erlang/OTP 28 BEAM suites ==="
 "$ERLC" -o "$OUT_DIR" tests/ct.erl tests/test_server.erl tests/otp_ct_runner.erl
 for s in "${SUITES[@]}"; do
-    "$ERLC" -o "$OUT_DIR" "$OTP_TEST_DIR/$s.erl" 2>/dev/null
+    "$ERLC" -o "$OUT_DIR" -I "$OTP_TEST_DIR" "$OTP_TEST_DIR/$s.erl" 2>/dev/null
 done
 
-echo "=== Running 50 official OTP 28 BEAM emulator testcases in xbeam (--smp 4 --numa 2) ==="
+echo "=== Running ${EXPECTED_PASS} official OTP 28 BEAM emulator testcases in xbeam (--smp 4 --numa 2) ==="
 OUTPUT=$("$XBEAM" --smp 4 --numa 2 \
     -pa "$OUT_DIR" \
     -pa "$OTP_STDLIB_EBIN" \
@@ -48,9 +70,9 @@ OUTPUT=$("$XBEAM" --smp 4 --numa 2 \
 
 echo "$OUTPUT"
 
-if echo "$OUTPUT" | grep -Fq "OTP_SUITES_SUMMARY suites=12 pass=50 fail=0"; then
-    echo "PASS [Official OTP 28 BEAM Emulator Suites] 50/50 testcases across 12 unmodified suites PASSED!"
+if echo "$OUTPUT" | grep -Fq "OTP_SUITES_SUMMARY suites=${EXPECTED_SUITES} pass=${EXPECTED_PASS} fail=0"; then
+    echo "PASS [Official OTP 28 BEAM Emulator Suites] ${EXPECTED_PASS}/${EXPECTED_PASS} testcases across ${EXPECTED_SUITES} unmodified suites PASSED!"
 else
-    echo "FAIL [Official OTP 28 BEAM Emulator Suites] expected pass=50 fail=0"
+    echo "FAIL [Official OTP 28 BEAM Emulator Suites] expected suites=${EXPECTED_SUITES} pass=${EXPECTED_PASS} fail=0"
     exit 1
 fi

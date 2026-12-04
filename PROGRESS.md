@@ -358,3 +358,19 @@
   - `make verify-pure-ir` & `./tests/audit.sh`: **PASS** — **27 `.ll` files (58,550 lines) + 2 `.ld` linker scripts (96 lines)** in `ir/`, 0 forbidden files.
   - `make test-cross-platform`: **PASS** — zero unresolved internal `xbeam` symbols across all 6 compiled objects (`Mach-O arm64`, `ELF64 x86-64`, `ELF64 aarch64`, `PE/COFF amd64`, `Bare-Metal ELF64 aarch64`, `Bare-Metal ELF64 x86-64`).
   - `make test-host` (**18/18 PASS**, **23.05x** ARM64 JIT speedup), `make test-arm64` (**PASS**, 4/4 HVF scheds, 2 NUMA), `make test-x86_64` (**PASS**, QEMU q35, 2 NUMA): **ALL PASS**.
+
+---
+
+## 2026-12-03 — Milestone 17: Expanded Official Erlang/OTP 28 BEAM Emulator Test Suite Coverage (133/133 PASS Across 31 Unmodified Suites)
+
+- **Core VM BIF Additions (`ir/core/bifs.ll`, `ir/core/sys_bifs.ll`)**:
+  - Implemented `atomics:info/1` and `counters:info/1` (`#{size => Size, memory => Size * 8 + 32}`), plus `erlang:system_info({wordsize, _}) -> 8` and `erlang:system_info(ethread_info) -> []`.
+  - Implemented `erlang:float/1` (small-int / bignum / float -> boxed float with `badarg`/`badarith` validation), `erlang:split_binary/2`, and `erlang:list_to_bitstring/1` (nested byte lists + unaligned bitstrings).
+- **Expanded Official OTP 28 Emulator Test Runner (`tests/otp_ct_runner.erl`, `tests/run_otp_beam_suites.sh`, `tests/test_server.erl`)**:
+  - Expanded coverage from **50/50 across 12 suites** to **133/133 PASS across 31 unmodified official OTP 28 `erts/emulator/test/*_SUITE.erl` suites** (+83 testcases, +19 suites, 2.66x):
+    - **Existing 12 suites expanded (74 cases)**: `nested_SUITE` (4), `beam_literals_SUITE` (11), `tuple_SUITE` (11), `map_SUITE` (22), `list_bif_SUITE` (3), `after_SUITE` (3), `op_SUITE` (3), `guard_SUITE` (2), `exception_SUITE` (2), `fun_SUITE` (3), `monitor_SUITE` (7), `bs_match_int_SUITE` (3).
+    - **19 brand-new unmodified suites (59 cases)**: `bs_match_misc_SUITE` (9), `binary_SUITE` (5), `process_SUITE` (5), `big_SUITE` (4), `float_SUITE` (4), `bs_bit_binaries_SUITE` (4), `bs_match_bin_SUITE` (3), `bs_bincomp_SUITE` (3), `timer_bif_SUITE` (3), `persistent_term_SUITE` (3), `atomics_SUITE` (2), `num_bif_SUITE` (2), `bs_match_tail_SUITE` (2), `bs_utf_SUITE` (2), `small_SUITE` (2), `hash_SUITE` (2), `time_SUITE` (2), `gc_SUITE` (1), `signal_SUITE` (1).
+- **Verified**:
+  - `make verify-pure-ir` & `./tests/audit.sh`: **PASS** — **27 `.ll` files (58,834 lines) + 2 `.ld` linker scripts (96 lines)** in `ir/`, 0 forbidden files.
+  - `make test-otp-suites` (2x consecutive): **133/133 PASS across 31 suites** (`OTP_SUITES_SUMMARY suites=31 pass=133 fail=0`).
+  - `make test-host` (**18/18 PASS**, **22.19x** ARM64 JIT speedup), `make test-arm64` (**PASS**, 4/4 HVF scheds, 2 NUMA), `make test-x86_64` (**PASS**, QEMU q35, 2 NUMA): **ALL PASS**.

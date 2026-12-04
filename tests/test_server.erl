@@ -1,6 +1,6 @@
 -module(test_server).
 -export([fail/0, fail/1, comment/1, timetrap/1, timetrap_cancel/1,
-         lookup_config/2, do_times/2, do_times/3, minutes/1, seconds/1]).
+         lookup_config/2, do_times/2, do_times/3, minutes/1, seconds/1, sleep/1]).
 
 fail() ->
     exit(test_server_fail).
@@ -31,3 +31,6 @@ do_times(N, M, F) when N > 0 ->
 
 minutes(N) -> N * 60000.
 seconds(N) -> N * 1000.
+sleep(Ms) when is_integer(Ms), Ms >= 0 ->
+    receive after Ms -> ok end;
+sleep(_) -> ok.

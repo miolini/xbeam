@@ -39,6 +39,7 @@ declare i32  @iopoll_watch(i32, i64, i32)
 declare void @iopoll_unwatch(i32)
 declare i64  @re_match_nfa(ptr, i64, ptr, i64, i64, ptr, ptr, i64, i32)
 declare ptr  @atomics_new(i64, i32)
+declare i64  @atomics_size(ptr)
 declare i64  @atomics_get(ptr, i64)
 declare void @atomics_put(ptr, i64, i64)
 declare i64  @atomics_add_get(ptr, i64, i64)
@@ -58,6 +59,7 @@ declare i64  @term_is_number(i64)
 declare double @term_to_double(i64)
 declare i64  @term_make_float(ptr, double)
 declare i64  @term_make_bin(ptr, ptr, i64)
+declare i64  @term_make_bitstring(ptr, ptr, i64)
 declare ptr  @term_bin_data(i64)
 declare i64  @term_eq_exact(i64, i64)
 declare void @crypto_sha256(ptr, i64, ptr)
@@ -3722,6 +3724,9 @@ u_badarg:
 @.at_subg = private unnamed_addr constant [7 x i8]  c"sub_get"
 @.at_xchg = private unnamed_addr constant [8 x i8]  c"exchange"
 @.at_cas  = private unnamed_addr constant [16 x i8] c"compare_exchange"
+@.at_info = private unnamed_addr constant [4 x i8]  c"info"
+@.at_size = private unnamed_addr constant [4 x i8]  c"size"
+@.at_mem  = private unnamed_addr constant [6 x i8]  c"memory"
 
 define internal ptr @atomics_unwrap(i64 %ref) {
 entry:
@@ -3875,7 +3880,7 @@ at_xchg_go:
 
 c_cas:
   %is_cas = call i1 @sys_streq(ptr %fname, i64 %flen, ptr @.at_cas, i64 16)
-  br i1 %is_cas, label %at_cas, label %at_badarg
+  br i1 %is_cas, label %at_cas, label %c_info
 at_cas:
   %ca = call ptr @atomics_unwrap(i64 %a0)
   %cok = icmp ne ptr %ca, null
@@ -3895,6 +3900,40 @@ cas_fail:
   %csh = shl i64 %cact, 4
   %ct = or i64 %csh, 15
   ret i64 %ct
+
+c_info:
+  %is_inf = call i1 @sys_streq(ptr %fname, i64 %flen, ptr @.at_info, i64 4)
+  br i1 %is_inf, label %at_info, label %at_badarg
+at_info:
+  %ia = call ptr @atomics_unwrap(i64 %a0)
+  %iok = icmp ne ptr %ia, null
+  br i1 %iok, label %at_info_go, label %at_badarg
+at_info_go:
+  %isz = call i64 @atomics_size(ptr %ia)
+  %imem0 = shl i64 %isz, 3
+  %imem = add i64 %imem0, 32
+  %ks = call i64 @atom_intern(ptr @.at_size, i64 4)
+  %km = call i64 @atom_intern(ptr @.at_mem, i64 6)
+  %vs_sh = shl i64 %isz, 4
+  %vs = or i64 %vs_sh, 15
+  %vm_sh = shl i64 %imem, 4
+  %vm = or i64 %vm_sh, 15
+  ; Flat 2-entry map: header = (5 << 6) | 44 = 364, [1]=2, [2]=km, [3]=ks, [4]=vm, [5]=vs
+  %mp = call ptr @heap_alloc(ptr %proc, i64 6)
+  store i64 364, ptr %mp, align 8
+  %m1 = getelementptr i64, ptr %mp, i64 1
+  %m2 = getelementptr i64, ptr %mp, i64 2
+  %m3 = getelementptr i64, ptr %mp, i64 3
+  %m4 = getelementptr i64, ptr %mp, i64 4
+  %m5 = getelementptr i64, ptr %mp, i64 5
+  store i64 2, ptr %m1, align 8
+  store i64 %km, ptr %m2, align 8
+  store i64 %ks, ptr %m3, align 8
+  store i64 %vm, ptr %m4, align 8
+  store i64 %vs, ptr %m5, align 8
+  %mpi = ptrtoint ptr %mp to i64
+  %mpt = or i64 %mpi, 2
+  ret i64 %mpt
 
 at_badarg:
   %cp = getelementptr %struct.Process, ptr %proc, i32 0, i32 16
@@ -5340,5 +5379,163 @@ define i64 @prim_net_dispatch(ptr %proc, i64 %fun_atom, i64 %arity) {
 entry:
   %hn = call i64 @sys_bytes_to_list(ptr %proc, ptr @.pn_xbeam, i64 5)
   %res = call i64 @sys_tuple2(ptr %proc, i64 139, i64 %hn)
+  ret i64 %res
+}
+
+
+; =============================================================================
+; erlang:list_to_bitstring/1 (supports nested byte lists + unaligned bitstrings)
+; =============================================================================
+
+define internal i64 @sys_bitlist_bits(i64 %term) {
+entry:
+  %is_nil = icmp eq i64 %term, 59
+  br i1 %is_nil, label %r0, label %chk_sm
+chk_sm:
+  %im = and i64 %term, 15
+  %is_sm = icmp eq i64 %im, 15
+  br i1 %is_sm, label %r8, label %chk_pt
+r0:
+  ret i64 0
+r8:
+  ret i64 8
+chk_pt:
+  %pt = and i64 %term, 3
+  %isl = icmp eq i64 %pt, 1
+  br i1 %isl, label %dl, label %chk_box
+dl:
+  br label %ll
+ll:
+  %c = phi i64 [ %term, %dl ], [ %tl, %ls ]
+  %acc = phi i64 [ 0, %dl ], [ %acc1, %ls ]
+  %cpt = and i64 %c, 3
+  %cisl = icmp eq i64 %cpt, 1
+  br i1 %cisl, label %ls, label %lt
+ls:
+  %la = and i64 %c, -4
+  %lp = inttoptr i64 %la to ptr
+  %hd = load i64, ptr %lp, align 8
+  %tlp = getelementptr i64, ptr %lp, i64 1
+  %tl = load i64, ptr %tlp, align 8
+  %hs = call i64 @sys_bitlist_bits(i64 %hd)
+  %acc1 = add i64 %acc, %hs
+  br label %ll
+lt:
+  %tnil = icmp eq i64 %c, 59
+  br i1 %tnil, label %ld, label %lt_do
+lt_do:
+  %ts = call i64 @sys_bitlist_bits(i64 %c)
+  %acc2 = add i64 %acc, %ts
+  ret i64 %acc2
+ld:
+  ret i64 %acc
+chk_box:
+  %isb = icmp eq i64 %pt, 2
+  br i1 %isb, label %db, label %r0
+db:
+  %ba = and i64 %term, -4
+  %bp = inttoptr i64 %ba to ptr
+  %hdr = load i64, ptr %bp, align 8
+  %sub = and i64 %hdr, 63
+  %b1 = icmp eq i64 %sub, 32
+  %b2 = icmp eq i64 %sub, 40
+  %ib = or i1 %b1, %b2
+  br i1 %ib, label %db_ok, label %r0
+db_ok:
+  %bitp = getelementptr i64, ptr %bp, i64 1
+  %bits = load i64, ptr %bitp, align 8
+  ret i64 %bits
+}
+
+define internal void @sys_bitlist_copy(i64 %term, ptr %buf, ptr %bitpos_p) {
+entry:
+  %is_nil = icmp eq i64 %term, 59
+  br i1 %is_nil, label %done, label %chk_sm
+chk_sm:
+  %im = and i64 %term, 15
+  %is_sm = icmp eq i64 %im, 15
+  br i1 %is_sm, label %do_byte, label %chk_pt
+do_byte:
+  %bp0 = load i64, ptr %bitpos_p, align 8
+  %by0 = lshr i64 %bp0, 3
+  %bv = ashr i64 %term, 4
+  %b8 = trunc i64 %bv to i8
+  %dp = getelementptr i8, ptr %buf, i64 %by0
+  store i8 %b8, ptr %dp, align 1
+  %bp1 = add i64 %bp0, 8
+  store i64 %bp1, ptr %bitpos_p, align 8
+  ret void
+chk_pt:
+  %pt = and i64 %term, 3
+  %isl = icmp eq i64 %pt, 1
+  br i1 %isl, label %dl, label %chk_box
+dl:
+  br label %ll
+ll:
+  %c = phi i64 [ %term, %dl ], [ %tl, %ls ]
+  %cpt = and i64 %c, 3
+  %cisl = icmp eq i64 %cpt, 1
+  br i1 %cisl, label %ls, label %lt
+ls:
+  %la = and i64 %c, -4
+  %lp = inttoptr i64 %la to ptr
+  %hd = load i64, ptr %lp, align 8
+  %tlp = getelementptr i64, ptr %lp, i64 1
+  %tl = load i64, ptr %tlp, align 8
+  call void @sys_bitlist_copy(i64 %hd, ptr %buf, ptr %bitpos_p)
+  br label %ll
+lt:
+  %tnil = icmp eq i64 %c, 59
+  br i1 %tnil, label %done, label %lt_do
+lt_do:
+  call void @sys_bitlist_copy(i64 %c, ptr %buf, ptr %bitpos_p)
+  ret void
+chk_box:
+  %isb = icmp eq i64 %pt, 2
+  br i1 %isb, label %db, label %done
+db:
+  %ba = and i64 %term, -4
+  %bp = inttoptr i64 %ba to ptr
+  %hdr = load i64, ptr %bp, align 8
+  %sub = and i64 %hdr, 63
+  %b1 = icmp eq i64 %sub, 32
+  %b2 = icmp eq i64 %sub, 40
+  %ib = or i1 %b1, %b2
+  br i1 %ib, label %db_ok, label %done
+db_ok:
+  %bitp = getelementptr i64, ptr %bp, i64 1
+  %bits = load i64, ptr %bitp, align 8
+  %nb0 = add i64 %bits, 7
+  %nbytes = lshr i64 %nb0, 3
+  %p0 = load i64, ptr %bitpos_p, align 8
+  %dst_off = lshr i64 %p0, 3
+  %has = icmp sgt i64 %nbytes, 0
+  br i1 %has, label %cp_b, label %adv_b
+cp_b:
+  %src = call ptr @term_bin_data(i64 %term)
+  %dst = getelementptr i8, ptr %buf, i64 %dst_off
+  call void @xbeam_memcpy(ptr %dst, ptr %src, i64 %nbytes)
+  br label %adv_b
+adv_b:
+  %p1 = add i64 %p0, %bits
+  store i64 %p1, ptr %bitpos_p, align 8
+  ret void
+done:
+  ret void
+}
+
+define i64 @sys_list_to_bitstring(ptr %proc, i64 %term) {
+entry:
+  %tot_bits = call i64 @sys_bitlist_bits(i64 %term)
+  %b0 = add i64 %tot_bits, 7
+  %nbytes = lshr i64 %b0, 3
+  %pg0 = add i64 %nbytes, 4096
+  %pgs = lshr i64 %pg0, 12
+  %buf = call ptr @hal_alloc_pages(i64 %pgs, i64 0)
+  %bitpos = alloca i64, align 8
+  store i64 0, ptr %bitpos, align 8
+  call void @sys_bitlist_copy(i64 %term, ptr %buf, ptr %bitpos)
+  %res = call i64 @term_make_bitstring(ptr %proc, ptr %buf, i64 %tot_bits)
+  call void @hal_free_pages(ptr %buf, i64 %pgs)
   ret i64 %res
 }

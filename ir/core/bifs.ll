@@ -78,6 +78,7 @@ declare i64  @re_dispatch(ptr, i64, i64)
 declare i64  @sys_load_nif(ptr, i64, i64)
 declare i64  @erl_prim_loader_dispatch(ptr, i64, i64)
 declare i64  @prim_net_dispatch(ptr, i64, i64)
+declare i64  @sys_list_to_bitstring(ptr, i64)
 declare i64  @gc_reclaim_copy(ptr, i64, i64)
 declare i64  @sched_dirty_cpu_count()
 declare i64  @sched_dirty_io_count()
@@ -175,6 +176,10 @@ declare i64  @beam_call_mfa_sync(ptr, i64, i64, i64)
 @.m_re      = private unnamed_addr constant [2 x i8]  c"re"
 @.m_epl     = private unnamed_addr constant [15 x i8] c"erl_prim_loader"
 @.m_pnet    = private unnamed_addr constant [8 x i8]  c"prim_net"
+@.f_float   = private unnamed_addr constant [5 x i8]  c"float"
+@.f_splitb  = private unnamed_addr constant [12 x i8] c"split_binary"
+@.f_l2bs    = private unnamed_addr constant [17 x i8] c"list_to_bitstring"
+@.s_ethread = private unnamed_addr constant [12 x i8] c"ethread_info"
 @.s_dcpu    = private unnamed_addr constant [20 x i8] c"dirty_cpu_schedulers"
 @.s_dcpuo   = private unnamed_addr constant [27 x i8] c"dirty_cpu_schedulers_online"
 @.s_dio     = private unnamed_addr constant [19 x i8] c"dirty_io_schedulers"
@@ -2309,9 +2314,21 @@ c_sysin:
   %is_sysin = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_sysin, i64 11)
   br i1 %is_sysin, label %b_sysin, label %c_mtime
 b_sysin:
+  %si_pt = and i64 %a0, 3
+  %si_isb = icmp eq i64 %si_pt, 2
+  br i1 %si_isb, label %si_tup, label %si_atom
+si_tup:
+  ; {wordsize, external | internal} -> 8
+  ret i64 143
+si_atom:
   %sklen_s = alloca i64, align 8
   %sk = call ptr @atom_name(i64 %a0, ptr %sklen_s)
   %sklen = load i64, ptr %sklen_s, align 8
+  %si_eth = call i1 @streq(ptr %sk, i64 %sklen, ptr @.s_ethread, i64 12)
+  br i1 %si_eth, label %si_ret_nil, label %si_chk_sc
+si_ret_nil:
+  ret i64 59
+si_chk_sc:
   %si_sc1 = call i1 @streq(ptr %sk, i64 %sklen, ptr @.s_sched, i64 10)
   %si_sc2 = call i1 @streq(ptr %sk, i64 %sklen, ptr @.s_schedo, i64 17)
   %si_sc3 = call i1 @streq(ptr %sk, i64 %sklen, ptr @.s_lproc, i64 18)
@@ -3325,10 +3342,80 @@ b_pclose:
 
 c_otp_loadnif:
   %is_lnif = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_loadnif, i64 8)
-  br i1 %is_lnif, label %b_loadnif, label %c_otp_sublst
+  br i1 %is_lnif, label %b_loadnif, label %c_otp_float
 b_loadnif:
   %lnif_r = call i64 @sys_load_nif(ptr %proc, i64 %a0, i64 %a1)
   ret i64 %lnif_r
+
+c_otp_float:
+  %is_flt = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_float, i64 5)
+  br i1 %is_flt, label %b_float, label %c_otp_splitb
+b_float:
+  %flt_isn = call i64 @term_is_number(i64 %a0)
+  %flt_ok = icmp ne i64 %flt_isn, 0
+  br i1 %flt_ok, label %b_float_go, label %badarg
+b_float_go:
+  %flt_d = call double @term_to_double(i64 %a0)
+  %flt_fin = call i1 @bif_is_finite(double %flt_d)
+  br i1 %flt_fin, label %b_float_mk, label %badarith
+b_float_mk:
+  %flt_r = call i64 @term_make_float(ptr %proc, double %flt_d)
+  ret i64 %flt_r
+
+c_otp_splitb:
+  %is_spb = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_splitb, i64 12)
+  br i1 %is_spb, label %b_splitb, label %c_otp_l2bs
+b_splitb:
+  %spb_pt = and i64 %a0, 3
+  %spb_isb = icmp eq i64 %spb_pt, 2
+  %spb_im = and i64 %a1, 15
+  %spb_isi = icmp eq i64 %spb_im, 15
+  %spb_ok0 = and i1 %spb_isb, %spb_isi
+  br i1 %spb_ok0, label %b_splitb_hdr, label %badarg
+b_splitb_hdr:
+  %spb_a = and i64 %a0, -4
+  %spb_p = inttoptr i64 %spb_a to ptr
+  %spb_h = load i64, ptr %spb_p, align 8
+  %spb_sub = and i64 %spb_h, 63
+  %spb_b1 = icmp eq i64 %spb_sub, 32
+  %spb_b2 = icmp eq i64 %spb_sub, 40
+  %spb_isbin = or i1 %spb_b1, %spb_b2
+  br i1 %spb_isbin, label %b_splitb_len, label %badarg
+b_splitb_len:
+  %spb_bp = getelementptr i64, ptr %spb_p, i64 1
+  %spb_bits = load i64, ptr %spb_bp, align 8
+  %spb_rem = and i64 %spb_bits, 7
+  %spb_al = icmp eq i64 %spb_rem, 0
+  %spb_blen = lshr i64 %spb_bits, 3
+  %spb_pos = ashr i64 %a1, 4
+  %spb_ge0 = icmp sge i64 %spb_pos, 0
+  %spb_le = icmp sle i64 %spb_pos, %spb_blen
+  %spb_r0 = and i1 %spb_al, %spb_ge0
+  %spb_rok = and i1 %spb_r0, %spb_le
+  br i1 %spb_rok, label %b_splitb_go, label %badarg
+b_splitb_go:
+  %spb_d1 = call ptr @term_bin_data(i64 %a0)
+  %spb_bin1 = call i64 @term_make_bin(ptr %proc, ptr %spb_d1, i64 %spb_pos)
+  %spb_d2_base = call ptr @term_bin_data(i64 %a0)
+  %spb_d2 = getelementptr i8, ptr %spb_d2_base, i64 %spb_pos
+  %spb_len2 = sub i64 %spb_blen, %spb_pos
+  %spb_bin2 = call i64 @term_make_bin(ptr %proc, ptr %spb_d2, i64 %spb_len2)
+  %spb_t = call ptr @heap_alloc(ptr %proc, i64 3)
+  store i64 128, ptr %spb_t, align 8
+  %spb_t1 = getelementptr i64, ptr %spb_t, i64 1
+  %spb_t2 = getelementptr i64, ptr %spb_t, i64 2
+  store i64 %spb_bin1, ptr %spb_t1, align 8
+  store i64 %spb_bin2, ptr %spb_t2, align 8
+  %spb_ti = ptrtoint ptr %spb_t to i64
+  %spb_res = or i64 %spb_ti, 2
+  ret i64 %spb_res
+
+c_otp_l2bs:
+  %is_l2bs = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_l2bs, i64 17)
+  br i1 %is_l2bs, label %b_l2bs, label %c_otp_sublst
+b_l2bs:
+  %l2bs_r = call i64 @sys_list_to_bitstring(ptr %proc, i64 %a0)
+  ret i64 %l2bs_r
 
 c_otp_sublst:
   %is_sl = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_sublst, i64 2)
