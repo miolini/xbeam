@@ -374,3 +374,24 @@
   - `make verify-pure-ir` & `./tests/audit.sh`: **PASS** — **27 `.ll` files (58,834 lines) + 2 `.ld` linker scripts (96 lines)** in `ir/`, 0 forbidden files.
   - `make test-otp-suites` (2x consecutive): **133/133 PASS across 31 suites** (`OTP_SUITES_SUMMARY suites=31 pass=133 fail=0`).
   - `make test-host` (**18/18 PASS**, **22.19x** ARM64 JIT speedup), `make test-arm64` (**PASS**, 4/4 HVF scheds, 2 NUMA), `make test-x86_64` (**PASS**, QEMU q35, 2 NUMA): **ALL PASS**.
+
+---
+
+## 2026-12-03 — Milestone 18 (Final): Multi-OS GitHub Actions CI, Full `enif_*` C-ABI NIF Bridge, Interrupt-Driven Unikernel IRQs (`wfi`/`hlt`), `file:list_dir`/`read_file_info`/`hibernate/3`, and Production Observability
+
+- **Multi-OS GitHub Actions CI (`.github/workflows/ci.yml`, `Makefile`, `docs/ABI.md`)**:
+  - Created `.github/workflows/ci.yml` covering `pure-ir-audit`, `macos-arm64`, `linux-x86_64` (native ELF64 link + run), `linux-arm64` (native ELF64 link + run), `windows-x86_64` (PE/COFF link + run), and `bare-metal-unikernels` (QEMU ARM64 & x86_64).
+  - Updated `docs/ABI.md` (`@hal_list_dir`, `@hal_file_stat`, `ir/core/nif.ll`) and `Makefile` (`test-final-gaps`, `-Wl,-export_dynamic`, `nif_|enif_` cross-platform symbol check).
+- **Full `enif_*` C-ABI NIF Bridge (`ir/core/nif.ll` — 1,058 lines, wired into `sys_bifs.ll`/`interp.ll`/`bifs.ll`)**:
+  - Pure target-independent LLVM 23 IR OTP `ErlNifEntry`/`ErlNifFunc` registry (`@nif_register_entry`, `@nif_dispatch`) + full `enif_*` C-ABI getters, makers, predicates, allocators, and resource APIs (`enif_open_resource_type`, `enif_alloc_resource`, `enif_make_resource`, `enif_get_resource`, `enif_release_resource`, `enif_priv_data`).
+  - Wired `erlang:load_nif/2` (`@hal_dlopen` + `@hal_dlsym("nif_init")`) and external/BIF dispatch so loaded `.dylib`/`.so` NIFs override stubs under both JIT and `--no-jit`.
+- **OTP Release Boot, Observability & Cross-Platform File Stat/Dir (`ir/core/`, `ir/platform/`)**:
+  - Added `@hal_list_dir` and `@hal_file_stat` across all 6 platform HALs (`host_darwin_arm64`, `host_linux_x86_64`, `host_linux_arm64`, `host_windows_x86_64`, `unikernel_arm64/ramfs.ll`, `unikernel_x86_64/ramfs.ll`), backing `file:list_dir/1`, `prim_file:list_dir/1`, `file:read_file_info/1`, and `prim_file:read_file_info/1`.
+  - Implemented `erlang:hibernate/3` (`@gc_reclaim_copy` + `WAIT` wakeup straight into `Mod:Fun(Args)`), `erlang:memory/0,1`, `erlang:statistics/1` (`runtime`, `wall_clock`, `reductions`, `garbage_collection`, `run_queue`, `scheduler_wall_time`), `erlang:system_monitor/0,1,2`, and `erlang:halt/1,2` + `@xbeam_write_crash_dump` (`erl_crash.dump`).
+- **Interrupt-Driven Unikernel Idle (`ir/platform/unikernel_arm64/hal.ll`, `ir/platform/unikernel_x86_64/hal.ll`)**:
+  - ARM64: GICv2 init (`0x08000000`/`0x08010000`) on BSP + secondary CPUs enabling Virtual Timer PPI 27, 1 ms `cntv_tval_el0` tick, `_irq_el1_handler`, `daifclr #2`, and **`wfi`** in `@hal_yield`.
+  - x86_64: 64-bit `boot_idt` + `boot_idtr` on BSP + APs, masked legacy 8259 PICs, IDT vector `0x20` -> `lapic_timer_isr` (LAPIC EOI + `iretq`), `sti`, and **`hlt`** in `@hal_yield`.
+- **Verified (10/10 Final Verification Targets PASS — 100%)**:
+  - `make verify-pure-ir` & `./tests/audit.sh`: **PASS** — **28 `.ll` files (61,656 lines) + 2 `.ld` linker scripts (96 lines)** in `ir/`, 0 forbidden files.
+  - `make test-final-gaps` (`tests/t13_final_gaps.erl`): **PASS** in both JIT and `--no-jit` (live compiled `.dylib` NIF via `erlang:load_nif/2`, `file:list_dir/1`, `file:read_file_info/1`, `erlang:hibernate/3`, `erlang:memory/0,1`, `erlang:statistics/1`, `erlang:system_monitor/0,1,2`).
+  - `make test-cross-platform` (**6/6 targets PASS**), `make test-otp-suites` (**133/133 PASS across 31 suites**), `make test-host` (**18/18 PASS**), `make test-arm64` (GICv2 timer IRQ + `wfi`), `make test-x86_64` (IDT `0x20` LAPIC timer IRQ + `hlt`), `make test-unikernel-net`, `make test-unikernel-blk`: **ALL PASS**.

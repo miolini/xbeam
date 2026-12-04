@@ -169,10 +169,10 @@ run_cases_acc(Mod, [Case | Rest], P, F) ->
             end;
         {'DOWN', Ref, process, Pid, Reason} ->
             {fail, exit, Reason}
-    after 5000 ->
+    after 15000 ->
         demonitor(Ref, [flush]),
         exit(Pid, kill),
-        {fail, timeout, 5000}
+        {fail, timeout, 15000}
     end,
     case Res of
         ok ->

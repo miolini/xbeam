@@ -314,6 +314,8 @@ declare i64  @hal_file_pwrite(i32 %fd, ptr %buf, i64 %len, i64 %offset)   ; byte
 declare i64  @hal_file_size(i32 %fd)                                      ; file size in bytes or -1
 declare i32  @hal_file_sync(i32 %fd)                                      ; fsync: 0 or -1
 declare i32  @hal_file_delete(ptr %path, i64 %path_len)                   ; unlink: 0 or -1
+declare i64  @hal_list_dir(ptr %path, i64 %plen, ptr %out_buf, i64 %out_cap) ; '\n'-separated names; len or -1
+declare i32  @hal_file_stat(ptr %path, i64 %plen, ptr %out_size, ptr %out_is_dir) ; 0 on ok, -1 if missing
 
 ; UDP networking, OS CSPRNG & OS subcommand execution (POSIX/Darwin on host; VirtIO-Net/xorshift/stub on unikernels)
 declare i32  @hal_udp_open(i32 %port)                                     ; bind UDP 0.0.0.0:%port (0=ephemeral); fd or -1
@@ -405,6 +407,13 @@ declare void @procbin_decref(ptr %pb)
 
 ; Pure LLVM IR NFA regex engine (ir/core/regex.ll)
 declare i64  @re_match_nfa(ptr %pat, i64 %plen, ptr %subj, i64 %slen, i64 %start_pos, ptr %out_starts, ptr %out_ends, i64 %max_caps, i32 %caseless)
+
+; Dynamic NIF Registry & Erlang enif_* C-ABI Bridge (ir/core/nif.ll)
+declare i32  @nif_register_entry(ptr %entry_ptr, ptr %proc, i64 %load_info) ; 0 on ok
+declare i64  @nif_dispatch(ptr %proc, i64 %mod_atom, i64 %fun_atom, i64 %arity, ptr %out_found)
+; Also exports OTP C-ABI enif_* symbols: enif_get_{int,uint,long,int64,uint64,double,atom,atom_length,tuple,list_cell,list_length},
+; enif_inspect_binary, enif_make_{int,uint,long,int64,uint64,double,atom,atom_len,existing_atom,tuple,tuple1..4,list_cell,new_binary,badarg},
+; enif_is_{atom,binary,number,tuple,list,empty_list}, enif_{alloc,free,open_resource_type,alloc_resource,make_resource,get_resource,release_resource,priv_data}.
 ```
 
 ### 4.3 SMP/NUMA Runtime (`ir/runtime/`)

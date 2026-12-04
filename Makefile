@@ -61,7 +61,7 @@ QEMU_X86_FLAGS := -M q35 -smp 4,sockets=2,cores=2 -m 512M \
 	-numa node,nodeid=0,cpus=0-1,memdev=m0 -numa node,nodeid=1,cpus=2-3,memdev=m1 \
 	-nic none -nographic -monitor none
 
-.PHONY: all host linux-x86_64 linux-arm64 windows-x86_64 unikernel-arm64 unikernel-x86_64 phoenix-hello openriak rabbitmq ra-raft emqx-mqtt cowboy-ws couchdb broadway-oban selfhost-compiler membrane dist-erlang repl otp-dist-wire tls13-https bench-1m test-host test-cross-platform test-arm64 test-x86_64 test-phoenix test-openriak test-rabbitmq test-ra-raft test-emqx-mqtt test-cowboy-ws test-couchdb test-broadway-oban test-selfhost-compiler test-membrane test-roadmap test-dist test-repl test-unikernel-net test-otp-dist-wire test-prod-gaps test-unikernel-blk test-tls13 test-final-tier test-otp test-otp-suites verify-pure-ir clean
+.PHONY: all host linux-x86_64 linux-arm64 windows-x86_64 unikernel-arm64 unikernel-x86_64 phoenix-hello openriak rabbitmq ra-raft emqx-mqtt cowboy-ws couchdb broadway-oban selfhost-compiler membrane dist-erlang repl otp-dist-wire tls13-https bench-1m test-host test-cross-platform test-arm64 test-x86_64 test-phoenix test-openriak test-rabbitmq test-ra-raft test-emqx-mqtt test-cowboy-ws test-couchdb test-broadway-oban test-selfhost-compiler test-membrane test-roadmap test-dist test-repl test-unikernel-net test-otp-dist-wire test-prod-gaps test-unikernel-blk test-tls13 test-final-tier test-final-gaps test-otp test-otp-suites verify-pure-ir clean
 
 all: verify-pure-ir host unikernel-arm64 unikernel-x86_64
 
@@ -89,7 +89,7 @@ $(HOST_BIN): $(COMMON_IR) $(HOST_IR)
 	$(LLVM_LINK) $(COMMON_IR) $(HOST_IR) -o $(BUILD_DIR)/host/xbeam.bc
 	$(OPT) $(OPT_LEVEL) $(BUILD_DIR)/host/xbeam.bc -o $(BUILD_DIR)/host/xbeam.opt.bc
 	$(LLC) -mtriple=arm64-apple-darwin -filetype=obj $(BUILD_DIR)/host/xbeam.opt.bc -o $(BUILD_DIR)/host/xbeam.o
-	$(CLANG) --target=arm64-apple-darwin $(BUILD_DIR)/host/xbeam.o -o $(HOST_BIN) -lpthread
+	$(CLANG) --target=arm64-apple-darwin $(BUILD_DIR)/host/xbeam.o -o $(HOST_BIN) -lpthread -Wl,-export_dynamic
 	@echo "==> Built host binary: $(HOST_BIN)"
 
 # ---------------------------------------------------------------------------
@@ -141,7 +141,7 @@ test-cross-platform: verify-pure-ir host linux-x86_64 linux-arm64 windows-x86_64
 	@echo "==> Verifying zero unresolved internal xbeam symbols across all 6 targets..."
 	@for obj in $(BUILD_DIR)/host/xbeam.o $(LINUX_X86_OBJ) $(LINUX_ARM64_OBJ) $(WINDOWS_X86_OBJ) \
 	            $(BUILD_DIR)/unikernel-arm64/xbeam.o $(BUILD_DIR)/unikernel-x86_64/xbeam.o; do \
-		BAD=$$($(LLVM_NM) -u "$$obj" | grep -E ' _?(hal_|xbeam_|beam_|bif_|atom_|gc_|proc_|sched_|numa_|jit_|ets_|pterm_|bignum_|crypto_|re_|iopoll_|procbin_|atomics_)' | grep -vE ' _?sched_yield$$' || true); \
+		BAD=$$($(LLVM_NM) -u "$$obj" | grep -E ' _?(hal_|xbeam_|beam_|bif_|atom_|gc_|proc_|sched_|numa_|jit_|ets_|pterm_|bignum_|crypto_|re_|iopoll_|procbin_|atomics_|nif_|enif_)' | grep -vE ' _?sched_yield$$' || true); \
 		if [ -n "$$BAD" ]; then \
 			echo "ERROR: Unresolved internal xbeam symbols in $$obj:"; \
 			echo "$$BAD"; \
@@ -504,6 +504,14 @@ test-final-tier: host
 		ERLC=$(ERLC) XBEAM=$(HOST_BIN) tests/run_final_tier_test.sh; \
 	else \
 		echo "tests/run_final_tier_test.sh not found yet."; exit 1; \
+	fi
+
+test-final-gaps: host
+	@if [ -x tests/run_final_gaps_test.sh ]; then \
+		OTP_KERNEL_EBIN=$(OTP_KERNEL_EBIN) OTP_STDLIB_EBIN=$(OTP_STDLIB_EBIN) \
+		ERLC=$(ERLC) XBEAM=$(HOST_BIN) CLANG=$(CLANG) tests/run_final_gaps_test.sh; \
+	else \
+		echo "tests/run_final_gaps_test.sh not found yet."; exit 1; \
 	fi
 
 clean:

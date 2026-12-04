@@ -79,6 +79,11 @@ declare i64  @sys_load_nif(ptr, i64, i64)
 declare i64  @erl_prim_loader_dispatch(ptr, i64, i64)
 declare i64  @prim_net_dispatch(ptr, i64, i64)
 declare i64  @sys_list_to_bitstring(ptr, i64)
+declare i64  @sys_memory(ptr, i64, i64)
+declare i64  @sys_statistics(ptr, i64)
+declare i64  @sys_system_monitor(ptr, i64, i64, i64)
+declare void @xbeam_write_crash_dump(ptr, i64)
+declare i64  @nif_dispatch(ptr, i64, i64, i64, ptr)
 declare i64  @gc_reclaim_copy(ptr, i64, i64)
 declare i64  @sched_dirty_cpu_count()
 declare i64  @sched_dirty_io_count()
@@ -180,6 +185,9 @@ declare i64  @beam_call_mfa_sync(ptr, i64, i64, i64)
 @.f_splitb  = private unnamed_addr constant [12 x i8] c"split_binary"
 @.f_l2bs    = private unnamed_addr constant [17 x i8] c"list_to_bitstring"
 @.s_ethread = private unnamed_addr constant [12 x i8] c"ethread_info"
+@.f_memory  = private unnamed_addr constant [6 x i8]  c"memory"
+@.f_stats   = private unnamed_addr constant [10 x i8] c"statistics"
+@.f_sysmon  = private unnamed_addr constant [14 x i8] c"system_monitor"
 @.s_dcpu    = private unnamed_addr constant [20 x i8] c"dirty_cpu_schedulers"
 @.s_dcpuo   = private unnamed_addr constant [27 x i8] c"dirty_cpu_schedulers_online"
 @.s_dio     = private unnamed_addr constant [19 x i8] c"dirty_io_schedulers"
@@ -1069,6 +1077,15 @@ done:
 
 define i64 @bif_dispatch(ptr %proc, i64 %mod_atom, i64 %fun_atom, i64 %arity) {
 entry:
+  %bd_nfnd = alloca i32, align 4
+  store i32 0, ptr %bd_nfnd, align 4
+  %bd_nres = call i64 @nif_dispatch(ptr %proc, i64 %mod_atom, i64 %fun_atom, i64 %arity, ptr %bd_nfnd)
+  %bd_nfv = load i32, ptr %bd_nfnd, align 4
+  %bd_isnif = icmp ne i32 %bd_nfv, 0
+  br i1 %bd_isnif, label %ret_nif_res, label %bd_normal
+ret_nif_res:
+  ret i64 %bd_nres
+bd_normal:
   %x0p = getelementptr %struct.Process, ptr %proc, i32 0, i32 30, i64 0
   %x1p = getelementptr %struct.Process, ptr %proc, i32 0, i32 30, i64 1
   %x2p = getelementptr %struct.Process, ptr %proc, i32 0, i32 30, i64 2
@@ -2436,9 +2453,27 @@ c_halt:
   br i1 %is_halt, label %b_halt, label %c_type_guards
 b_halt:
   %hc_has = icmp sge i64 %arity, 1
+  br i1 %hc_has, label %b_halt_chk, label %b_halt_zero
+b_halt_zero:
+  call void @hal_halt(i64 0)
+  ret i64 139
+b_halt_chk:
+  %hc_im = and i64 %a0, 15
+  %hc_isi = icmp eq i64 %hc_im, 15
+  br i1 %hc_isi, label %b_halt_int, label %b_halt_crash
+b_halt_int:
   %hc_val = ashr i64 %a0, 4
-  %hc = select i1 %hc_has, i64 %hc_val, i64 0
-  call void @hal_halt(i64 %hc)
+  call void @hal_halt(i64 %hc_val)
+  ret i64 139
+b_halt_crash:
+  ; String/binary halt reason -> write erl_crash.dump then halt(1)
+  %hc_buf = alloca [256 x i8], align 1
+  %hc_pos = alloca i64, align 8
+  store i64 0, ptr %hc_pos, align 8
+  call void @iolist_flatten(i64 %a0, ptr %hc_buf, ptr %hc_pos, i64 255)
+  %hc_len = load i64, ptr %hc_pos, align 8
+  call void @xbeam_write_crash_dump(ptr %hc_buf, i64 %hc_len)
+  call void @hal_halt(i64 1)
   ret i64 139
 
 ; --- Type Guards ---
@@ -3412,10 +3447,31 @@ b_splitb_go:
 
 c_otp_l2bs:
   %is_l2bs = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_l2bs, i64 17)
-  br i1 %is_l2bs, label %b_l2bs, label %c_otp_sublst
+  br i1 %is_l2bs, label %b_l2bs, label %c_otp_mem
 b_l2bs:
   %l2bs_r = call i64 @sys_list_to_bitstring(ptr %proc, i64 %a0)
   ret i64 %l2bs_r
+
+c_otp_mem:
+  %is_mem = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_memory, i64 6)
+  br i1 %is_mem, label %b_mem, label %c_otp_stats
+b_mem:
+  %mem_r = call i64 @sys_memory(ptr %proc, i64 %arity, i64 %a0)
+  ret i64 %mem_r
+
+c_otp_stats:
+  %is_stats = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_stats, i64 10)
+  br i1 %is_stats, label %b_stats, label %c_otp_sysmon
+b_stats:
+  %stats_r = call i64 @sys_statistics(ptr %proc, i64 %a0)
+  ret i64 %stats_r
+
+c_otp_sysmon:
+  %is_sysm = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_sysmon, i64 14)
+  br i1 %is_sysm, label %b_sysmon, label %c_otp_sublst
+b_sysmon:
+  %sysm_r = call i64 @sys_system_monitor(ptr %proc, i64 %arity, i64 %a0, i64 %a1)
+  ret i64 %sysm_r
 
 c_otp_sublst:
   %is_sl = call i1 @streq(ptr %fname, i64 %flen, ptr @.f_sublst, i64 2)

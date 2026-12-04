@@ -188,7 +188,7 @@ module asm "3: cli"
 module asm "  hlt"
 module asm "  jmp 3b"
 
-; 64-bit GDT
+; 64-bit GDT & IDT
 module asm ".align 16"
 module asm "boot_gdt:"
 module asm "  .quad 0"
@@ -197,19 +197,44 @@ module asm "  .quad 0x00CF92000000FFFF"      ; 0x10: 64-bit data
 module asm "boot_gdtr:"
 module asm "  .word (boot_gdtr - boot_gdt - 1)"
 module asm "  .quad boot_gdt"
+module asm ".align 16"
+module asm ".globl boot_idtr"
+module asm "boot_idtr:"
+module asm "  .word 4095"
+module asm "  .quad boot_idt"
 
-; Identity page tables in .bss.boot_pt
+; LAPIC Timer ISR (vector 0x20): acknowledge EOI and iretq
+module asm ".globl lapic_timer_isr"
+module asm "lapic_timer_isr:"
+module asm "  pushq %rax"
+module asm "  movl  $0xFEE000B0, %eax"
+module asm "  movl  $0, (%rax)"
+module asm "  popq  %rax"
+module asm "  iretq"
+
+; Spurious IRQ ISR (vector 0xFF): iretq
+module asm ".globl lapic_spurious_isr"
+module asm "lapic_spurious_isr:"
+module asm "  iretq"
+
+; Identity page tables & 64-bit IDT in .bss.boot_pt
 module asm ".section .bss.boot_pt, \22aw\22, @nobits"
 module asm ".align 4096"
 module asm "boot_pml4: .skip 4096"
 module asm "boot_pdpt: .skip 4096"
 module asm "boot_pd0:  .skip 16384"
+module asm ".globl boot_idt"
+module asm "boot_idt:  .skip 4096"
 
 ; ----------------------------------------------------------------------------
 ; Unikernel Global State
 ; ----------------------------------------------------------------------------
 @ap_trampoline_start = external global i8
 @ap_trampoline_end   = external global i8
+@boot_idt            = external global [4096 x i8]
+@boot_idtr           = external global [10 x i8]
+declare void @lapic_timer_isr()
+declare void @lapic_spurious_isr()
 
 @g_uart_lock         = internal global i64 0, align 8
 @g_cpu_count         = internal global i64 1, align 8
@@ -611,6 +636,7 @@ ret0:
 
 define void @x86_secondary_entry(i64 %cpu_id) {
 entry:
+  call void @x86_load_idt_and_timer(i1 false)
   %ep = getelementptr [64 x ptr], ptr @g_ap_entry, i64 0, i64 %cpu_id
   %ap = getelementptr [64 x ptr], ptr @g_ap_arg, i64 0, i64 %cpu_id
   %fn = load ptr, ptr %ep, align 8
@@ -733,7 +759,7 @@ fail:
 
 define void @hal_yield() {
 entry:
-  call void asm sideeffect "pause", ""()
+  call void asm sideeffect "hlt", ""()
   ret void
 }
 
@@ -854,15 +880,62 @@ entry:
   ret i64 -1
 }
 
-; Initialize x86_64 LAPIC Timer (periodic mode, masked IRQ, divider 16)
-define internal void @x86_lapic_timer_init() {
+; Install a 64-bit IDT Interrupt Gate (selector 0x08, type_attr 0x8E)
+define internal void @x86_set_idt_gate(i64 %vec, ptr %handler) {
 entry:
+  %addr = ptrtoint ptr %handler to i64
+  %off = shl i64 %vec, 4
+  %ent = getelementptr [4096 x i8], ptr @boot_idt, i64 0, i64 %off
+  %lo16 = trunc i64 %addr to i16
+  %mid_sh = lshr i64 %addr, 16
+  %mid16 = trunc i64 %mid_sh to i16
+  %hi_sh = lshr i64 %addr, 32
+  %hi32 = trunc i64 %hi_sh to i32
+  store i16 %lo16, ptr %ent, align 1
+  %p_sel = getelementptr i8, ptr %ent, i64 2
+  store i16 8, ptr %p_sel, align 1       ; 64-bit code segment 0x08
+  %p_ist = getelementptr i8, ptr %ent, i64 4
+  store i8 0, ptr %p_ist, align 1        ; IST = 0
+  %p_attr = getelementptr i8, ptr %ent, i64 5
+  store i8 -114, ptr %p_attr, align 1    ; 0x8E (Present | DPL0 | 64-bit Interrupt Gate)
+  %p_mid = getelementptr i8, ptr %ent, i64 6
+  store i16 %mid16, ptr %p_mid, align 1
+  %p_hi = getelementptr i8, ptr %ent, i64 8
+  store i32 %hi32, ptr %p_hi, align 1
+  %p_res = getelementptr i8, ptr %ent, i64 12
+  store i32 0, ptr %p_res, align 1
+  ret void
+}
+
+; Initialize IDT + LAPIC Timer (periodic vector 0x20, unmasked) + unmask IRQs (sti)
+define internal void @x86_load_idt_and_timer(i1 %is_bsp) {
+entry:
+  br i1 %is_bsp, label %init_bsp, label %init_cpu
+
+init_bsp:
+  ; Mask legacy 8259 PICs (ports 0x21 and 0xA1) so only LAPIC IRQs fire
+  call void @outb(i16 33, i8 -1)
+  call void @outb(i16 161, i8 -1)
+  ; Populate IDT gates: 0x20 = LAPIC timer, 0xFF = spurious
+  call void @x86_set_idt_gate(i64 32, ptr @lapic_timer_isr)
+  call void @x86_set_idt_gate(i64 255, ptr @lapic_spurious_isr)
+  br label %init_cpu
+
+init_cpu:
+  ; Load 64-bit IDTR on this CPU
+  call void asm sideeffect "lidt ($0)", "r"(ptr @boot_idtr)
+  ; Software-enable LAPIC (SVR 0xFEE000F0 = 0x1FF)
+  %svr_r = inttoptr i64 4276093168 to ptr ; 0xFEE000F0 (LAPIC SVR)
+  store volatile i32 511, ptr %svr_r, align 4
+  ; Configure periodic LAPIC timer (vector 0x20, unmasked)
   %div_r = inttoptr i64 4276093920 to ptr ; 0xFEE003E0 (LAPIC Timer Divide)
   %lvt_r = inttoptr i64 4276093728 to ptr ; 0xFEE00320 (LVT Timer)
   %ini_r = inttoptr i64 4276093824 to ptr ; 0xFEE00380 (Initial Count)
   store volatile i32 3, ptr %div_r, align 4        ; divide by 16
-  store volatile i32 196640, ptr %lvt_r, align 4   ; periodic (0x20000) | masked (0x10000) | vec 0x20
-  store volatile i32 1000000, ptr %ini_r, align 4  ; initial tick count
+  store volatile i32 131104, ptr %lvt_r, align 4   ; periodic (0x20000) | vec 0x20
+  store volatile i32 100000, ptr %ini_r, align 4   ; ~1ms periodic tick
+  ; Unmask CPU interrupts so hlt wakes on LAPIC timer IRQ
+  call void asm sideeffect "sti", ""()
   ret void
 }
 ; ============================================================================
@@ -1241,7 +1314,7 @@ finalize:
 define void @unikernel_x86_64_main(i64 %hvm_info) {
 entry:
   call void @com1_init()
-  call void @x86_lapic_timer_init()
+  call void @x86_load_idt_and_timer(i1 true)
   call void @parse_acpi(i64 %hvm_info)
   %buf_p = alloca ptr, align 8
   %len_p = alloca i64, align 8

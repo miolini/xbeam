@@ -1457,6 +1457,174 @@ fail:
   ret i32 -1
 }
 
+define i64 @hal_list_dir(ptr %path, i64 %plen, ptr %out_buf, i64 %out_cap) {
+entry:
+  %bad_p = icmp eq ptr %path, null
+  %bad_l1 = icmp sle i64 %plen, 0
+  %bad_l2 = icmp sgt i64 %plen, 1020
+  %bad_o = icmp eq ptr %out_buf, null
+  %bad_c = icmp slt i64 %out_cap, 0
+  %b1 = or i1 %bad_p, %bad_l1
+  %b2 = or i1 %bad_l2, %bad_o
+  %b3 = or i1 %b1, %b2
+  %bad = or i1 %b3, %bad_c
+  br i1 %bad, label %fail, label %chk_nul
+
+chk_nul:
+  %has_nul = call i1 @host_has_nul(ptr %path, i64 %plen)
+  br i1 %has_nul, label %fail, label %do_open
+
+do_open:
+  %pbuf = alloca [1024 x i8], align 1
+  call void @host_memcpy(ptr %pbuf, ptr %path, i64 %plen)
+  %nul_p = getelementptr i8, ptr %pbuf, i64 %plen
+  store i8 0, ptr %nul_p, align 1
+  %dp = call ptr @opendir(ptr %pbuf)
+  %is_null = icmp eq ptr %dp, null
+  br i1 %is_null, label %fail, label %loop
+
+loop:
+  %pos = phi i64 [ 0, %do_open ], [ %pos_next, %next_ent ]
+  %ent = call ptr @readdir(ptr %dp)
+  %eof = icmp eq ptr %ent, null
+  br i1 %eof, label %close_dir, label %chk_entry
+
+chk_entry:
+  ; Linux struct dirent: d_name starts at offset 19
+  %dname = getelementptr i8, ptr %ent, i64 19
+  %nlen = call i64 @host_strlen(ptr %dname)
+  %is_len1 = icmp eq i64 %nlen, 1
+  br i1 %is_len1, label %chk_dot1, label %chk_len2
+
+chk_dot1:
+  %c0_1 = load i8, ptr %dname, align 1
+  %is_dot1 = icmp eq i8 %c0_1, 46
+  br i1 %is_dot1, label %skip, label %do_copy
+
+chk_len2:
+  %is_len2 = icmp eq i64 %nlen, 2
+  br i1 %is_len2, label %chk_dot2, label %do_copy
+
+chk_dot2:
+  %c0_2 = load i8, ptr %dname, align 1
+  %p1_2 = getelementptr i8, ptr %dname, i64 1
+  %c1_2 = load i8, ptr %p1_2, align 1
+  %d0 = icmp eq i8 %c0_2, 46
+  %d1 = icmp eq i8 %c1_2, 46
+  %is_dot2 = and i1 %d0, %d1
+  br i1 %is_dot2, label %skip, label %do_copy
+
+do_copy:
+  %has_prev = icmp sgt i64 %pos, 0
+  %sep = zext i1 %has_prev to i64
+  %need0 = add i64 %nlen, %sep
+  %new_end = add i64 %pos, %need0
+  %fits = icmp sle i64 %new_end, %out_cap
+  br i1 %fits, label %emit_sep, label %close_dir
+
+emit_sep:
+  br i1 %has_prev, label %write_nl, label %write_name
+
+write_nl:
+  %nl_p = getelementptr i8, ptr %out_buf, i64 %pos
+  store i8 10, ptr %nl_p, align 1
+  %pos_after_nl = add i64 %pos, 1
+  br label %write_name
+
+write_name:
+  %dst_off = phi i64 [ %pos, %emit_sep ], [ %pos_after_nl, %write_nl ]
+  %dst_p = getelementptr i8, ptr %out_buf, i64 %dst_off
+  call void @host_memcpy(ptr %dst_p, ptr %dname, i64 %nlen)
+  %pos_written = add i64 %dst_off, %nlen
+  br label %next_ent
+
+skip:
+  br label %next_ent
+
+next_ent:
+  %pos_next = phi i64 [ %pos, %skip ], [ %pos_written, %write_name ]
+  br label %loop
+
+close_dir:
+  %ret_pos = phi i64 [ %pos, %loop ], [ %pos, %do_copy ]
+  %crc = call i32 @closedir(ptr %dp)
+  ret i64 %ret_pos
+
+fail:
+  ret i64 -1
+}
+
+define i32 @hal_file_stat(ptr %path, i64 %plen, ptr %out_size, ptr %out_is_dir) {
+entry:
+  %bad_p = icmp eq ptr %path, null
+  %bad_l1 = icmp sle i64 %plen, 0
+  %bad_l2 = icmp sgt i64 %plen, 1020
+  %b1 = or i1 %bad_p, %bad_l1
+  %bad = or i1 %b1, %bad_l2
+  br i1 %bad, label %fail, label %chk_nul
+
+chk_nul:
+  %has_nul = call i1 @host_has_nul(ptr %path, i64 %plen)
+  br i1 %has_nul, label %fail, label %chk_dir
+
+chk_dir:
+  %pbuf = alloca [1024 x i8], align 1
+  call void @host_memcpy(ptr %pbuf, ptr %path, i64 %plen)
+  %nul_p = getelementptr i8, ptr %pbuf, i64 %plen
+  store i8 0, ptr %nul_p, align 1
+  %dp = call ptr @opendir(ptr %pbuf)
+  %is_dir = icmp ne ptr %dp, null
+  br i1 %is_dir, label %ret_dir, label %chk_file
+
+ret_dir:
+  %crc = call i32 @closedir(ptr %dp)
+  %has_sz_d = icmp ne ptr %out_size, null
+  br i1 %has_sz_d, label %st_sz_d, label %chk_id_d
+
+st_sz_d:
+  store i64 0, ptr %out_size, align 8
+  br label %chk_id_d
+
+chk_id_d:
+  %has_id_d = icmp ne ptr %out_is_dir, null
+  br i1 %has_id_d, label %st_id_d, label %ok_ret
+
+st_id_d:
+  store i32 1, ptr %out_is_dir, align 4
+  br label %ok_ret
+
+chk_file:
+  %fd = call i32 (ptr, i32, ...) @open(ptr %pbuf, i32 0, i32 0)
+  %fd_bad = icmp slt i32 %fd, 0
+  br i1 %fd_bad, label %fail, label %got_file
+
+got_file:
+  %sz = call i64 @lseek(i32 %fd, i64 0, i32 2)
+  %cc = call i32 @close(i32 %fd)
+  %sz_ok = icmp sge i64 %sz, 0
+  %final_sz = select i1 %sz_ok, i64 %sz, i64 0
+  %has_sz_f = icmp ne ptr %out_size, null
+  br i1 %has_sz_f, label %st_sz_f, label %chk_id_f
+
+st_sz_f:
+  store i64 %final_sz, ptr %out_size, align 8
+  br label %chk_id_f
+
+chk_id_f:
+  %has_id_f = icmp ne ptr %out_is_dir, null
+  br i1 %has_id_f, label %st_id_f, label %ok_ret
+
+st_id_f:
+  store i32 0, ptr %out_is_dir, align 4
+  br label %ok_ret
+
+ok_ret:
+  ret i32 0
+
+fail:
+  ret i32 -1
+}
+
 ; ============================================================================
 ; 5. Internal String, File & Linux Directory Helpers (dirent.d_name @ +19)
 ; ============================================================================

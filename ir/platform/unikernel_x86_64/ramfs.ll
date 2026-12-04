@@ -511,3 +511,148 @@ unlock_fail:
 fail:
   ret i32 -1
 }
+
+define i64 @hal_list_dir(ptr %path, i64 %plen, ptr %out_buf, i64 %out_cap) {
+entry:
+  %bad_o = icmp eq ptr %out_buf, null
+  %bad_c = icmp slt i64 %out_cap, 0
+  %bad = or i1 %bad_o, %bad_c
+  br i1 %bad, label %fail, label %locked
+
+locked:
+  call void @ramfs_lock()
+  call void @ramfs_ensure_blk_locked()
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %locked ], [ %inext, %next_slot ]
+  %pos = phi i64 [ 0, %locked ], [ %pos_next, %next_slot ]
+  %more = icmp slt i64 %i, 32
+  br i1 %more, label %chk_slot, label %done
+
+chk_slot:
+  %up = getelementptr [32 x i64], ptr @g_ramfs_used, i64 0, i64 %i
+  %used = load i64, ptr %up, align 8
+  %is_used = icmp ne i64 %used, 0
+  br i1 %is_used, label %emit, label %skip
+
+emit:
+  %nlp = getelementptr [32 x i64], ptr @g_ramfs_name_len, i64 0, i64 %i
+  %nlen = load i64, ptr %nlp, align 8
+  %np = getelementptr [32 x [256 x i8]], ptr @g_ramfs_names, i64 0, i64 %i, i64 0
+  %has_prev = icmp sgt i64 %pos, 0
+  %sep = zext i1 %has_prev to i64
+  %need0 = add i64 %nlen, %sep
+  %new_end = add i64 %pos, %need0
+  %fits = icmp sle i64 %new_end, %out_cap
+  br i1 %fits, label %emit_sep, label %done
+
+emit_sep:
+  br i1 %has_prev, label %write_nl, label %write_name
+
+write_nl:
+  %nl_p = getelementptr i8, ptr %out_buf, i64 %pos
+  store i8 10, ptr %nl_p, align 1
+  %pos_nl = add i64 %pos, 1
+  br label %write_name
+
+write_name:
+  %dst_off = phi i64 [ %pos, %emit_sep ], [ %pos_nl, %write_nl ]
+  %dst_p = getelementptr i8, ptr %out_buf, i64 %dst_off
+  %mc = call ptr @memcpy(ptr %dst_p, ptr %np, i64 %nlen)
+  %pos_w = add i64 %dst_off, %nlen
+  br label %next_slot
+
+skip:
+  br label %next_slot
+
+next_slot:
+  %pos_next = phi i64 [ %pos, %skip ], [ %pos_w, %write_name ]
+  %inext = add i64 %i, 1
+  br label %loop
+
+done:
+  %ret_pos = phi i64 [ %pos, %loop ], [ %pos, %emit ]
+  call void @ramfs_unlock()
+  ret i64 %ret_pos
+
+fail:
+  ret i64 -1
+}
+
+define i32 @hal_file_stat(ptr %path, i64 %plen, ptr %out_size, ptr %out_is_dir) {
+entry:
+  %bad_p = icmp eq ptr %path, null
+  %bad_l1 = icmp sle i64 %plen, 0
+  %bad_l2 = icmp sgt i64 %plen, 255
+  %b1 = or i1 %bad_p, %bad_l1
+  %bad = or i1 %b1, %bad_l2
+  br i1 %bad, label %fail, label %chk_root
+
+chk_root:
+  %is1 = icmp eq i64 %plen, 1
+  br i1 %is1, label %chk_root_ch, label %chk_nul
+
+chk_root_ch:
+  %c0 = load i8, ptr %path, align 1
+  %is_sl = icmp eq i8 %c0, 47 ; '/'
+  %is_dt = icmp eq i8 %c0, 46 ; '.'
+  %is_dir_root = or i1 %is_sl, %is_dt
+  br i1 %is_dir_root, label %ret_dir, label %chk_nul
+
+ret_dir:
+  %has_sz_d = icmp ne ptr %out_size, null
+  br i1 %has_sz_d, label %st_sz_d, label %chk_id_d
+
+st_sz_d:
+  store i64 0, ptr %out_size, align 8
+  br label %chk_id_d
+
+chk_id_d:
+  %has_id_d = icmp ne ptr %out_is_dir, null
+  br i1 %has_id_d, label %st_id_d, label %ok_ret
+
+st_id_d:
+  store i32 1, ptr %out_is_dir, align 4
+  br label %ok_ret
+
+chk_nul:
+  %hn = call i1 @ramfs_has_nul(ptr %path, i64 %plen)
+  br i1 %hn, label %fail, label %locked
+
+locked:
+  call void @ramfs_lock()
+  call void @ramfs_ensure_blk_locked()
+  %slot = call i64 @ramfs_find_locked(ptr %path, i64 %plen)
+  %found = icmp sge i64 %slot, 0
+  br i1 %found, label %got_file, label %unlock_fail
+
+got_file:
+  %sp = getelementptr [32 x i64], ptr @g_ramfs_size, i64 0, i64 %slot
+  %sz = load i64, ptr %sp, align 8
+  call void @ramfs_unlock()
+  %has_sz_f = icmp ne ptr %out_size, null
+  br i1 %has_sz_f, label %st_sz_f, label %chk_id_f
+
+st_sz_f:
+  store i64 %sz, ptr %out_size, align 8
+  br label %chk_id_f
+
+chk_id_f:
+  %has_id_f = icmp ne ptr %out_is_dir, null
+  br i1 %has_id_f, label %st_id_f, label %ok_ret
+
+st_id_f:
+  store i32 0, ptr %out_is_dir, align 4
+  br label %ok_ret
+
+ok_ret:
+  ret i32 0
+
+unlock_fail:
+  call void @ramfs_unlock()
+  br label %fail
+
+fail:
+  ret i32 -1
+}

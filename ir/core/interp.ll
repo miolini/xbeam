@@ -80,6 +80,9 @@ declare void @xbeam_memset(ptr, i8, i64)
 
 declare ptr  @heap_alloc(ptr, i64)
 declare i64  @gc_collect(ptr, i64, i64)
+declare i64  @gc_reclaim_copy(ptr, i64, i64)
+declare i64  @nif_dispatch(ptr, i64, i64, i64, ptr)
+@.f_hib3     = private unnamed_addr constant [9 x i8] c"hibernate"
 declare i64  @term_make_cons(ptr, i64, i64)
 declare i64  @term_make_bin(ptr, ptr, i64)
 declare ptr  @term_bin_data(i64)
@@ -1445,7 +1448,62 @@ chk_apply3_name:
   %ap3_fn = call ptr @atom_name(i64 %if_atom, ptr %ap3_nl)
   %ap3_fl = load i64, ptr %ap3_nl, align 8
   %is_ap3 = call i1 @bs_streq(ptr %ap3_fn, i64 %ap3_fl, ptr @.f_apply3, i64 5)
-  br i1 %is_ap3, label %chk_apply2_or_3, label %chk_nat_bif
+  br i1 %is_ap3, label %chk_apply2_or_3, label %chk_hib3_name
+chk_hib3_name:
+  %is_hib3 = call i1 @bs_streq(ptr %ap3_fn, i64 %ap3_fl, ptr @.f_hib3, i64 9)
+  %hib_ok = and i1 %is_hib3, %is_ar3
+  br i1 %hib_ok, label %do_hibernate3, label %chk_nat_bif
+
+do_hibernate3:
+  %hb_x0p = getelementptr %struct.Process, ptr %proc, i32 0, i32 30, i64 0
+  %hb_x1p = getelementptr %struct.Process, ptr %proc, i32 0, i32 30, i64 1
+  %hb_x2p = getelementptr %struct.Process, ptr %proc, i32 0, i32 30, i64 2
+  %hb_m   = load i64, ptr %hb_x0p, align 8
+  %hb_f   = load i64, ptr %hb_x1p, align 8
+  %hb_lst = load i64, ptr %hb_x2p, align 8
+  br label %hb_unpack
+hb_unpack:
+  %hb_c = phi i64 [ %hb_lst, %do_hibernate3 ], [ %hb_tl, %hb_ubody ]
+  %hb_n = phi i64 [ 0, %do_hibernate3 ], [ %hb_n1, %hb_ubody ]
+  %hb_pt = and i64 %hb_c, 3
+  %hb_isl = icmp eq i64 %hb_pt, 1
+  br i1 %hb_isl, label %hb_ubody, label %hb_udone
+hb_ubody:
+  %hb_la = and i64 %hb_c, -4
+  %hb_lp = inttoptr i64 %hb_la to ptr
+  %hb_hd = load i64, ptr %hb_lp, align 8
+  %hb_tlp = getelementptr i64, ptr %hb_lp, i64 1
+  %hb_tl = load i64, ptr %hb_tlp, align 8
+  %hb_xp = getelementptr %struct.Process, ptr %proc, i32 0, i32 30, i64 %hb_n
+  store i64 %hb_hd, ptr %hb_xp, align 8
+  %hb_n1 = add i64 %hb_n, 1
+  br label %hb_unpack
+hb_udone:
+  %hb_exp = call ptr @beam_find_export(i64 %hb_m, i64 %hb_f, i64 %hb_n)
+  %hb_has = icmp ne ptr %hb_exp, null
+  br i1 %hb_has, label %hb_sleep, label %chk_nat_bif
+hb_sleep:
+  %hb_hendp = getelementptr %struct.Process, ptr %proc, i32 0, i32 7
+  %hb_hend  = load ptr, ptr %hb_hendp, align 8
+  store ptr %hb_hend, ptr %proc_st_p, align 8
+  store ptr null, ptr %proc_cp_p, align 8
+  %hb_gc = call i64 @gc_reclaim_copy(ptr %proc, i64 %hb_n, i64 0)
+  %hb_emp = getelementptr %struct.Export, ptr %hb_exp, i32 0, i32 4
+  %hb_ecp = getelementptr %struct.Export, ptr %hb_exp, i32 0, i32 5
+  %hb_em  = load ptr, ptr %hb_emp, align 8
+  %hb_ec  = load ptr, ptr %hb_ecp, align 8
+  store ptr %hb_em, ptr %mod_slot, align 8
+  store ptr %hb_em, ptr %proc_mod_p, align 8
+  store ptr %hb_ec, ptr %ip_slot, align 8
+  store ptr %hb_ec, ptr %proc_ip_p, align 8
+  %hb_arp = getelementptr %struct.Process, ptr %proc, i32 0, i32 15
+  store i64 %hb_n, ptr %hb_arp, align 8
+  %hb_mbp = getelementptr %struct.Process, ptr %proc, i32 0, i32 19
+  %hb_mb  = load ptr, ptr %hb_mbp, align 8
+  %hb_has_msg = icmp ne ptr %hb_mb, null
+  br i1 %hb_has_msg, label %check_reds, label %hb_wait
+hb_wait:
+  ret i64 1
 chk_apply2_or_3:
   br i1 %is_ar2, label %native_apply2, label %native_apply3
 
@@ -1573,6 +1631,26 @@ ap3_bok:
   br i1 %ext_is_tail, label %op_return, label %check_reds
 
 chk_nat_bif:
+  ; Check dynamic NIF registry first (loaded NIFs override Erlang stub functions!)
+  %nif_fnd_p = alloca i32, align 4
+  store i32 0, ptr %nif_fnd_p, align 4
+  %nif_res = call i64 @nif_dispatch(ptr %proc, i64 %im_atom, i64 %if_atom, i64 %ia_val, ptr %nif_fnd_p)
+  %nif_fnd = load i32, ptr %nif_fnd_p, align 4
+  %is_nif = icmp ne i32 %nif_fnd, 0
+  br i1 %is_nif, label %ext_nif_done, label %chk_nat_bif2
+ext_nif_done:
+  %nif_excp = getelementptr %struct.Process, ptr %proc, i32 0, i32 16
+  %nif_exc = load i64, ptr %nif_excp, align 8
+  %nif_has_exc = icmp ne i64 %nif_exc, 0
+  br i1 %nif_has_exc, label %handle_exception, label %ext_nif_ok
+ext_nif_ok:
+  %nif_x0p = getelementptr %struct.Process, ptr %proc, i32 0, i32 30, i64 0
+  store i64 %nif_res, ptr %nif_x0p, align 8
+  br i1 %ext_is_tail, label %op_return, label %ext_nif_ret
+ext_nif_ret:
+  store ptr %ext_ret_ip, ptr %ip_slot, align 8
+  br label %check_reds
+chk_nat_bif2:
   ; Check native BIF override first (so OTP nif_error(undef) stubs in lists/maps are bypassed)
   %is_nat = call i64 @bif_is_native_override(i64 %im_atom, i64 %if_atom, i64 %ia_val)
   %use_nat = icmp ne i64 %is_nat, 0

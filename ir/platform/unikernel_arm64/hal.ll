@@ -129,13 +129,56 @@ module asm "  bl   arm64_secondary_entry"
 module asm "4: wfi"
 module asm "  b    4b"
 
-; Minimal 2KB-aligned EL1 exception vector table
+; Minimal 2KB-aligned EL1 exception vector table (with IRQ EL1t/EL1h -> _irq_el1_handler)
 module asm ".align 11"
 module asm "boot_vectors:"
-module asm ".rept 16"
+; Entry 0 (0x000): Sync EL1t
+module asm "  b _exc_hang"
+module asm "  .space 124"
+; Entry 1 (0x080): IRQ EL1t
+module asm "  b _irq_el1_handler"
+module asm "  .space 124"
+; Entry 2 (0x100): FIQ EL1t
+module asm "  b _exc_hang"
+module asm "  .space 124"
+; Entry 3 (0x180): SError EL1t
+module asm "  b _exc_hang"
+module asm "  .space 124"
+; Entry 4 (0x200): Sync EL1h
+module asm "  b _exc_hang"
+module asm "  .space 124"
+; Entry 5 (0x280): IRQ EL1h
+module asm "  b _irq_el1_handler"
+module asm "  .space 124"
+; Entries 6..15 (0x300..0x7FF)
+module asm ".rept 10"
 module asm "  b _exc_hang"
 module asm "  .space 124"
 module asm ".endr"
+
+module asm "_irq_el1_handler:"
+module asm "  stp  x0, x1, [sp, #-32]!"
+module asm "  stp  x2, x3, [sp, #16]"
+module asm "  movz x0, #0x0000"
+module asm "  movk x0, #0x0801, lsl #16"   ; GICC base 0x08010000
+module asm "  ldr  w1, [x0, #0x0c]"         ; GICC_IAR
+module asm "  and  w2, w1, #0x3ff"          ; intid
+module asm "  cmp  w2, #27"                 ; Virtual Timer PPI 27?
+module asm "  b.ne 1f"
+module asm "  mrs  x2, cntfrq_el0"
+module asm "  movz x3, #1000"
+module asm "  udiv x2, x2, x3"              ; 1ms tick
+module asm "  msr  cntv_tval_el0, x2"
+module asm "1:"
+module asm "  and  w2, w1, #0x3ff"
+module asm "  cmp  w2, #1020"               ; skip EOI for spurious (1020..1023)
+module asm "  b.hs 2f"
+module asm "  str  w1, [x0, #0x10]"         ; GICC_EOIR
+module asm "2:"
+module asm "  ldp  x2, x3, [sp, #16]"
+module asm "  ldp  x0, x1, [sp], #32"
+module asm "  eret"
+
 module asm "_exc_hang:"
 module asm "  mrs  x0, esr_el1"
 module asm "  mrs  x1, elr_el1"
@@ -623,6 +666,7 @@ ret0:
 
 define void @arm64_secondary_entry(i64 %cpu_id) {
 entry:
+  call void @arm64_gic_timer_init_cpu(i1 false)
   %ep = getelementptr [64 x ptr], ptr @g_ap_entry, i64 0, i64 %cpu_id
   %ap = getelementptr [64 x ptr], ptr @g_ap_arg, i64 0, i64 %cpu_id
   %fn = load ptr, ptr %ep, align 8
@@ -678,7 +722,7 @@ fail:
 
 define void @hal_yield() {
 entry:
-  call void asm sideeffect "yield", ""()
+  call void asm sideeffect "wfi", ""()
   ret void
 }
 
@@ -799,14 +843,33 @@ entry:
   ret i64 -1
 }
 
-; Initialize ARMv8 Virtual Generic Timer (CNTV_TVAL_EL0 / CNTV_CTL_EL0) for HW tick
-define internal void @arm64_timer_init() {
+; Initialize GICv2 (0x08000000/0x08010000) + ARMv8 Virtual Generic Timer (PPI 27, 1ms tick) + unmask IRQs
+define internal void @arm64_gic_timer_init_cpu(i1 %is_bsp) {
 entry:
+  br i1 %is_bsp, label %init_gicd, label %init_percpu
+
+init_gicd:
+  %gicd_ctlr = inttoptr i64 134217728 to ptr  ; 0x08000000 GICD_CTLR
+  store volatile i32 1, ptr %gicd_ctlr, align 4
+  br label %init_percpu
+
+init_percpu:
+  ; Banked per-CPU: enable Virtual Timer PPI 27 (bit 27 = 0x08000000)
+  %gicd_isen0 = inttoptr i64 134217984 to ptr ; 0x08000100 GICD_ISENABLER0
+  store volatile i32 134217728, ptr %gicd_isen0, align 4
+  ; Banked per-CPU: unmask all priorities and enable GICC
+  %gicc_pmr = inttoptr i64 134283268 to ptr   ; 0x08010004 GICC_PMR
+  store volatile i32 255, ptr %gicc_pmr, align 4
+  %gicc_ctlr = inttoptr i64 134283264 to ptr  ; 0x08010000 GICC_CTLR
+  store volatile i32 1, ptr %gicc_ctlr, align 4
+  call void asm sideeffect "dsb sy\0Aisb", ""()
+  ; Arm Virtual Timer for 1ms periodic tick, IRQ unmasked (ENABLE=1, IMASK=0 -> 1)
   %frq = call i64 asm sideeffect "mrs $0, cntfrq_el0", "=r"()
-  %tval = udiv i64 %frq, 100 ; 10ms tick interval
+  %tval = udiv i64 %frq, 1000
   call void asm sideeffect "msr cntv_tval_el0, $0", "r"(i64 %tval)
-  ; Enable virtual timer, mask IRQ (IMASK=1, ENABLE=1 -> 3) so tick counter runs cleanly
-  call void asm sideeffect "msr cntv_ctl_el0, $0\0Aisb", "r"(i64 3)
+  call void asm sideeffect "msr cntv_ctl_el0, $0\0Aisb", "r"(i64 1)
+  ; Unmask EL1 IRQ (DAIF.I = 0)
+  call void asm sideeffect "msr daifclr, #2\0Aisb", ""()
   ret void
 }
 ; ============================================================================
@@ -1157,7 +1220,7 @@ clamp_mem0:
 
 define void @unikernel_arm64_main(i64 %dtb) {
 entry:
-  call void @arm64_timer_init()
+  call void @arm64_gic_timer_init_cpu(i1 true)
   call void @parse_dtb(i64 %dtb)
   %buf_p = alloca ptr, align 8
   %len_p = alloca i64, align 8

@@ -78,12 +78,14 @@ make test-otp-dist-wire       # Wire-compatible OTP 28 Distribution v6 (xbeam <-
 make test-prod-gaps           # UDP, os:cmd/Ports, CSPRNG, TLS 1.3 AEAD/X25519/Ed25519, atomics/counters
 make test-tls13               # Real RFC 8446 TLS 1.3 HTTPS server verified live with OpenSSL 3!
 make test-final-tier          # Darwin kqueue {active,once|true}, NFA regex re, ets ordered_set, load_nif
+make test-final-gaps          # Live .dylib C-ABI NIF (enif_*), list_dir/stat, hibernate/3, memory/statistics
 make test-cross-platform      # Build & symbol-verify all 6 targets (macOS, Linux x86_64/ARM64, Windows, Bare-Metal)
 ```
 
 ## Verified Results
 
-- **100% Pure LLVM IR**: 27 `.ll` files (~58,834 lines) + 2 linker scripts (`.ld`), zero C/C++/Rust/Zig/.s files (`make verify-pure-ir` & `./tests/audit.sh` pass).
+- **100% Pure LLVM IR**: 28 `.ll` files (~61,656 lines) + 2 linker scripts (`.ld`), zero C/C++/Rust/Zig/.s files (`make verify-pure-ir` & `./tests/audit.sh` pass).
+- **Live C-ABI NIF Bridge, Observability & Multi-OS CI (`make test-final-gaps`, `.github/workflows/ci.yml`)**: Pure LLVM IR `enif_*` C-ABI NIF registry (`ir/core/nif.ll`) loading live `.dylib`/`.so` NIFs via `erlang:load_nif/2`, `file:list_dir/1`, `file:read_file_info/1`, `erlang:hibernate/3`, `erlang:memory/0,1`, `erlang:statistics/1`, `erlang:system_monitor/0,1,2`, `erl_crash.dump`, interrupt-driven unikernel idle (ARM64 GICv2 timer IRQ + `wfi`, x86_64 LAPIC timer IRQ + `hlt`), and full GitHub Actions CI across macOS, Linux (x86_64/ARM64), Windows, and Bare-Metal QEMU.
 - **Cross-Platform Builds (`make test-cross-platform`)**: Full linked LLVM IR builds & verifies with zero unresolved internal symbols across all 6 targets: macOS ARM64 (`Mach-O`), Linux x86_64 (`ELF64`), Linux ARM64 (`ELF64`), Windows x86_64 (`PE/COFF`), Bare-Metal ARM64 (`ELF64`), and Bare-Metal x86_64 (`ELF64`).
 - **End-to-End RFC 8446 TLS 1.3 HTTPS Server (`make test-tls13`)**: Pure Erlang TLS 1.3 server backed by `xbeam`'s pure LLVM IR `X25519`, `Ed25519` X.509 certificate, `HKDF-SHA256`, and `AES-128-GCM` — verified live with OpenSSL 3 strict `TLSv1.3` (`10/10` parallel HTTPS requests).
 - **Event-Driven `kqueue`, Pure-IR Regex, `ordered_set` B-Search & NIF Loader (`make test-final-tier`)**: Darwin `kqueue` `{active, once|true}` TCP mailbox delivery, pure LLVM IR NFA `re:{compile,run,replace,split}`, O(log N) binary-search `ets:ordered_set`, `erlang:load_nif/2`, and bare-metal unikernel DHCP/DNS/TCP-retransmit.

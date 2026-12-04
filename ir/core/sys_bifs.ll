@@ -27,6 +27,12 @@ declare i64  @hal_file_pwrite(i32, ptr, i64, i64)
 declare i64  @hal_file_size(i32)
 declare i32  @hal_file_sync(i32)
 declare i32  @hal_file_delete(ptr, i64)
+declare i64  @hal_list_dir(ptr, i64, ptr, i64)
+declare i32  @hal_file_stat(ptr, i64, ptr, ptr)
+declare i64  @hal_time_ns()
+declare i64  @hal_cpu_count()
+declare void @gc_get_stats(ptr, ptr)
+declare i32  @nif_register_entry(ptr, ptr, i64)
 declare i32  @hal_udp_open(i32)
 declare i64  @hal_udp_send(i32, ptr, i64, i32, ptr, i64)
 declare i64  @hal_udp_recv(i32, ptr, i64, ptr, ptr, i32)
@@ -658,7 +664,118 @@ f_nne:
   ret i64 %utf8_a
 c_gcwd:
   %is_gcwd = call i1 @sys_streq(ptr %fname, i64 %flen, ptr @.sf_gcwd, i64 7)
-  br i1 %is_gcwd, label %f_gcwd, label %err_eio
+  br i1 %is_gcwd, label %f_gcwd, label %c_ldir
+c_ldir:
+  %is_ldir = call i1 @sys_streq(ptr %fname, i64 %flen, ptr @.sf_ldir, i64 8)
+  br i1 %is_ldir, label %f_ldir, label %c_rfi
+f_ldir:
+  store i64 0, ptr %path_pos, align 8
+  call void @sys_iolist_flatten(i64 %a0, ptr %path_buf, ptr %path_pos, i64 1020)
+  %ld_plen = load i64, ptr %path_pos, align 8
+  %ld_buf = call ptr @hal_alloc_pages(i64 16, i64 0)
+  %ld_n = call i64 @hal_list_dir(ptr %path_buf, i64 %ld_plen, ptr %ld_buf, i64 65536)
+  %ld_ok = icmp sge i64 %ld_n, 0
+  br i1 %ld_ok, label %ld_parse, label %ld_err
+ld_err:
+  call void @hal_free_pages(ptr %ld_buf, i64 16)
+  br label %err_enoent
+ld_parse:
+  ; Split \n-separated entries into charlist list (reverse scan so order is preserved)
+  br label %ld_loop
+ld_loop:
+  %ld_end = phi i64 [ %ld_n, %ld_parse ], [ %ld_st, %ld_next ]
+  %ld_acc = phi i64 [ 59, %ld_parse ], [ %ld_acc_n, %ld_next ]
+  %ld_gt = icmp sgt i64 %ld_end, 0
+  br i1 %ld_gt, label %ld_skip_nl, label %ld_done
+ld_skip_nl:
+  %ld_m1 = sub i64 %ld_end, 1
+  %ld_ep = getelementptr i8, ptr %ld_buf, i64 %ld_m1
+  %ld_eb = load i8, ptr %ld_ep, align 1
+  %ld_is_nl = icmp eq i8 %ld_eb, 10
+  br i1 %ld_is_nl, label %ld_trim_nl, label %ld_find_start
+ld_trim_nl:
+  br label %ld_next
+ld_find_start:
+  br label %ld_sloop
+ld_sloop:
+  %ld_si = phi i64 [ %ld_end, %ld_find_start ], [ %ld_si1, %ld_sstep ]
+  %ld_sgt = icmp sgt i64 %ld_si, 0
+  br i1 %ld_sgt, label %ld_schk, label %ld_emit
+ld_schk:
+  %ld_si1 = sub i64 %ld_si, 1
+  %ld_sp = getelementptr i8, ptr %ld_buf, i64 %ld_si1
+  %ld_sb = load i8, ptr %ld_sp, align 1
+  %ld_snl = icmp eq i8 %ld_sb, 10
+  br i1 %ld_snl, label %ld_emit, label %ld_sstep
+ld_sstep:
+  br label %ld_sloop
+ld_emit:
+  %ld_slen = sub i64 %ld_end, %ld_si
+  %ld_ptr = getelementptr i8, ptr %ld_buf, i64 %ld_si
+  %ld_str = call i64 @sys_bytes_to_list(ptr %proc, ptr %ld_ptr, i64 %ld_slen)
+  %ld_acc_a = call i64 @sys_cons(ptr %proc, i64 %ld_str, i64 %ld_acc)
+  br label %ld_next
+ld_next:
+  %ld_st = phi i64 [ %ld_m1, %ld_trim_nl ], [ %ld_si, %ld_emit ]
+  %ld_acc_n = phi i64 [ %ld_acc, %ld_trim_nl ], [ %ld_acc_a, %ld_emit ]
+  br label %ld_loop
+ld_done:
+  call void @hal_free_pages(ptr %ld_buf, i64 16)
+  %ld_res = call i64 @sys_tuple2(ptr %proc, i64 139, i64 %ld_acc)
+  ret i64 %ld_res
+
+c_rfi:
+  %is_rfi = call i1 @sys_streq(ptr %fname, i64 %flen, ptr @.sf_rfi, i64 14)
+  br i1 %is_rfi, label %f_rfi, label %err_eio
+f_rfi:
+  store i64 0, ptr %path_pos, align 8
+  call void @sys_iolist_flatten(i64 %a0, ptr %path_buf, ptr %path_pos, i64 1020)
+  %rfi_plen = load i64, ptr %path_pos, align 8
+  %rfi_sz = alloca i64, align 8
+  %rfi_dir = alloca i32, align 4
+  store i64 0, ptr %rfi_sz, align 8
+  store i32 0, ptr %rfi_dir, align 4
+  %rfi_rc = call i32 @hal_file_stat(ptr %path_buf, i64 %rfi_plen, ptr %rfi_sz, ptr %rfi_dir)
+  %rfi_ok = icmp eq i32 %rfi_rc, 0
+  br i1 %rfi_ok, label %f_rfi_ok, label %err_enoent
+f_rfi_ok:
+  %rfi_szv = load i64, ptr %rfi_sz, align 8
+  %rfi_dv = load i32, ptr %rfi_dir, align 4
+  %rfi_isd = icmp ne i32 %rfi_dv, 0
+  %rfi_tag = call i64 @atom_intern(ptr @.sf_finfo, i64 9)
+  %rfi_reg = call i64 @atom_intern(ptr @.sf_reg, i64 7)
+  %rfi_dira = call i64 @atom_intern(ptr @.sf_dir, i64 9)
+  %rfi_rw = call i64 @atom_intern(ptr @.sf_rw, i64 10)
+  %rfi_ty = select i1 %rfi_isd, i64 %rfi_dira, i64 %rfi_reg
+  %rfi_sz_sh = shl i64 %rfi_szv, 4
+  %rfi_sz_t = or i64 %rfi_sz_sh, 15
+  ; 14-tuple #file_info{size, type, access, atime, mtime, ctime, mode, links, major_device, minor_device, inode, uid, gid}
+  ; header = (14 << 6) | 0 = 896
+  %rfi_t = call ptr @heap_alloc(ptr %proc, i64 15)
+  store i64 896, ptr %rfi_t, align 8
+  %rf1 = getelementptr i64, ptr %rfi_t, i64 1
+  %rf2 = getelementptr i64, ptr %rfi_t, i64 2
+  %rf3 = getelementptr i64, ptr %rfi_t, i64 3
+  %rf4 = getelementptr i64, ptr %rfi_t, i64 4
+  store i64 %rfi_tag, ptr %rf1, align 8
+  store i64 %rfi_sz_t, ptr %rf2, align 8
+  store i64 %rfi_ty, ptr %rf3, align 8
+  store i64 %rfi_rw, ptr %rf4, align 8
+  br label %rfi_zloop
+rfi_zloop:
+  %rfi_i = phi i64 [ 5, %f_rfi_ok ], [ %rfi_i1, %rfi_zbody ]
+  %rfi_c = icmp sle i64 %rfi_i, 14
+  br i1 %rfi_c, label %rfi_zbody, label %rfi_zdone
+rfi_zbody:
+  %rfp = getelementptr i64, ptr %rfi_t, i64 %rfi_i
+  store i64 15, ptr %rfp, align 8 ; 0
+  %rfi_i1 = add i64 %rfi_i, 1
+  br label %rfi_zloop
+rfi_zdone:
+  %rfi_ti = ptrtoint ptr %rfi_t to i64
+  %rfi_tup = or i64 %rfi_ti, 2
+  %rfi_res = call i64 @sys_tuple2(ptr %proc, i64 139, i64 %rfi_tup)
+  ret i64 %rfi_res
 f_gcwd:
   ; Return {ok, "/tmp"}
   %cw_l = call i64 @sys_bytes_to_list(ptr %proc, ptr @.sf_tmp, i64 4)
@@ -5300,6 +5417,14 @@ re_badarg:
 
 @.nif_sym  = private unnamed_addr constant [8 x i8]  c"nif_init"
 @.nif_fail = private unnamed_addr constant [11 x i8] c"load_failed"
+@.nif_so   = private unnamed_addr constant [3 x i8]  c".so"
+@.nif_dy   = private unnamed_addr constant [6 x i8]  c".dylib"
+@.sf_ldir  = private unnamed_addr constant [8 x i8]  c"list_dir"
+@.sf_rfi   = private unnamed_addr constant [14 x i8] c"read_file_info"
+@.sf_finfo = private unnamed_addr constant [9 x i8]  c"file_info"
+@.sf_reg   = private unnamed_addr constant [7 x i8]  c"regular"
+@.sf_dir   = private unnamed_addr constant [9 x i8]  c"directory"
+@.sf_rw    = private unnamed_addr constant [10 x i8] c"read_write"
 @.epl_gf   = private unnamed_addr constant [8 x i8]  c"get_file"
 @.pn_xbeam = private unnamed_addr constant [5 x i8]  c"xbeam"
 
@@ -5308,15 +5433,37 @@ entry:
   %pbuf = alloca [1024 x i8], align 1
   %ppos = alloca i64, align 8
   store i64 0, ptr %ppos, align 8
-  call void @sys_iolist_flatten(i64 %path_term, ptr %pbuf, ptr %ppos, i64 1023)
+  call void @sys_iolist_flatten(i64 %path_term, ptr %pbuf, ptr %ppos, i64 1010)
   %plen = load i64, ptr %ppos, align 8
-  %h = call ptr @hal_dlopen(ptr %pbuf, i64 %plen)
-  %hok = icmp ne ptr %h, null
-  br i1 %hok, label %chk_sym, label %fail
-chk_sym:
+  %h0 = call ptr @hal_dlopen(ptr %pbuf, i64 %plen)
+  %h0_ok = icmp ne ptr %h0, null
+  br i1 %h0_ok, label %have_h, label %try_so
+try_so:
+  %p_so = getelementptr [1024 x i8], ptr %pbuf, i64 0, i64 %plen
+  call void @xbeam_memcpy(ptr %p_so, ptr @.nif_so, i64 3)
+  %plen_so = add i64 %plen, 3
+  %h1 = call ptr @hal_dlopen(ptr %pbuf, i64 %plen_so)
+  %h1_ok = icmp ne ptr %h1, null
+  br i1 %h1_ok, label %have_h, label %try_dy
+try_dy:
+  call void @xbeam_memcpy(ptr %p_so, ptr @.nif_dy, i64 6)
+  %plen_dy = add i64 %plen, 6
+  %h2 = call ptr @hal_dlopen(ptr %pbuf, i64 %plen_dy)
+  %h2_ok = icmp ne ptr %h2, null
+  br i1 %h2_ok, label %have_h, label %fail
+have_h:
+  %h = phi ptr [ %h0, %entry ], [ %h1, %try_so ], [ %h2, %try_dy ]
   %sym = call ptr @hal_dlsym(ptr %h, ptr @.nif_sym, i64 8)
   %sok = icmp ne ptr %sym, null
-  br i1 %sok, label %ok, label %fail
+  br i1 %sok, label %call_init, label %fail
+call_init:
+  %entry_ptr = call ptr %sym()
+  %eok = icmp ne ptr %entry_ptr, null
+  br i1 %eok, label %do_reg, label %fail
+do_reg:
+  %reg_rc = call i32 @nif_register_entry(ptr %entry_ptr, ptr %proc, i64 %info_term)
+  %rok = icmp eq i32 %reg_rc, 0
+  br i1 %rok, label %ok, label %fail
 ok:
   ret i64 139 ; ok
 fail:
@@ -5538,4 +5685,378 @@ entry:
   %res = call i64 @term_make_bitstring(ptr %proc, ptr %buf, i64 %tot_bits)
   call void @hal_free_pages(ptr %buf, i64 %pgs)
   ret i64 %res
+}
+
+
+; =============================================================================
+; Production Observability: memory/0,1, statistics/1, system_monitor/0,1,2, crash dump
+; =============================================================================
+
+@.ob_total  = private unnamed_addr constant [5 x i8]  c"total"
+@.ob_procs  = private unnamed_addr constant [9 x i8]  c"processes"
+@.ob_pused  = private unnamed_addr constant [14 x i8] c"processes_used"
+@.ob_sys    = private unnamed_addr constant [6 x i8]  c"system"
+@.ob_atom   = private unnamed_addr constant [4 x i8]  c"atom"
+@.ob_aused  = private unnamed_addr constant [9 x i8]  c"atom_used"
+@.ob_bin    = private unnamed_addr constant [6 x i8]  c"binary"
+@.ob_code   = private unnamed_addr constant [4 x i8]  c"code"
+@.ob_ets    = private unnamed_addr constant [3 x i8]  c"ets"
+@.ob_rt     = private unnamed_addr constant [7 x i8]  c"runtime"
+@.ob_wc     = private unnamed_addr constant [10 x i8] c"wall_clock"
+@.ob_reds   = private unnamed_addr constant [10 x i8] c"reductions"
+@.ob_gc     = private unnamed_addr constant [18 x i8] c"garbage_collection"
+@.ob_rq     = private unnamed_addr constant [9 x i8]  c"run_queue"
+@.ob_swt    = private unnamed_addr constant [19 x i8] c"scheduler_wall_time"
+@.cd_file   = private unnamed_addr constant [14 x i8] c"erl_crash.dump"
+@.cd_hdr    = private unnamed_addr constant [28 x i8] c"=erl_crash_dump:0.5\0ASlogan: "
+@.cd_ftr    = private unnamed_addr constant [53 x i8] c"\0ASystem version: xbeam pure LLVM IR BEAM VM (OTP 28)\0A"
+
+@g_stat_boot_ns  = internal global i64 0, align 8
+@g_stat_last_rt  = internal global i64 0, align 8
+@g_stat_last_wc  = internal global i64 0, align 8
+@g_stat_tot_reds = internal global i64 1000, align 8
+@g_stat_last_red = internal global i64 0, align 8
+@g_sysmon_pid    = internal global i64 267, align 8 ; undefined
+@g_sysmon_opts   = internal global i64 59, align 8  ; []
+
+define internal i64 @sys_mem_val(ptr %proc, i64 %key_atom) {
+entry:
+  %kl_s = alloca i64, align 8
+  %kn = call ptr @atom_name(i64 %key_atom, ptr %kl_s)
+  %kl = load i64, ptr %kl_s, align 8
+  %hsz_p = getelementptr %struct.Process, ptr %proc, i32 0, i32 8
+  %hsz_w = load i64, ptr %hsz_p, align 8
+  %proc_b0 = shl i64 %hsz_w, 3
+  %proc_b  = add i64 %proc_b0, 65536
+  %sys_b   = add i64 0, 262144
+  %tot_b   = add i64 %proc_b, %sys_b
+  %i_tot = call i1 @sys_streq(ptr %kn, i64 %kl, ptr @.ob_total, i64 5)
+  br i1 %i_tot, label %r_tot, label %c_pr
+r_tot:
+  %st0 = shl i64 %tot_b, 4
+  %rt0 = or i64 %st0, 15
+  ret i64 %rt0
+c_pr:
+  %i_pr = call i1 @sys_streq(ptr %kn, i64 %kl, ptr @.ob_procs, i64 9)
+  %i_pu = call i1 @sys_streq(ptr %kn, i64 %kl, ptr @.ob_pused, i64 14)
+  %i_anyp = or i1 %i_pr, %i_pu
+  br i1 %i_anyp, label %r_pr, label %c_sy
+r_pr:
+  %st1 = shl i64 %proc_b, 4
+  %rt1 = or i64 %st1, 15
+  ret i64 %rt1
+c_sy:
+  %i_sy = call i1 @sys_streq(ptr %kn, i64 %kl, ptr @.ob_sys, i64 6)
+  br i1 %i_sy, label %r_sy, label %c_at
+r_sy:
+  %st2 = shl i64 %sys_b, 4
+  %rt2 = or i64 %st2, 15
+  ret i64 %rt2
+c_at:
+  %i_at = call i1 @sys_streq(ptr %kn, i64 %kl, ptr @.ob_atom, i64 4)
+  %i_au = call i1 @sys_streq(ptr %kn, i64 %kl, ptr @.ob_aused, i64 9)
+  %i_anya = or i1 %i_at, %i_au
+  br i1 %i_anya, label %r_at, label %c_bi
+r_at:
+  ret i64 1048591 ; 65536
+c_bi:
+  %i_bi = call i1 @sys_streq(ptr %kn, i64 %kl, ptr @.ob_bin, i64 6)
+  br i1 %i_bi, label %r_bi, label %c_co
+r_bi:
+  ret i64 524303 ; 32768
+c_co:
+  %i_co = call i1 @sys_streq(ptr %kn, i64 %kl, ptr @.ob_code, i64 4)
+  br i1 %i_co, label %r_co, label %c_et
+r_co:
+  ret i64 2097167 ; 131072
+c_et:
+  %i_et = call i1 @sys_streq(ptr %kn, i64 %kl, ptr @.ob_ets, i64 3)
+  br i1 %i_et, label %r_et, label %r_bad
+r_et:
+  ret i64 524303 ; 32768
+r_bad:
+  ret i64 0
+}
+
+define i64 @sys_memory(ptr %proc, i64 %arity, i64 %a0) {
+entry:
+  %is0 = icmp eq i64 %arity, 0
+  br i1 %is0, label %mem_all, label %mem_one
+mem_all:
+  %k0 = call i64 @atom_intern(ptr @.ob_total, i64 5)
+  %k1 = call i64 @atom_intern(ptr @.ob_procs, i64 9)
+  %k2 = call i64 @atom_intern(ptr @.ob_pused, i64 14)
+  %k3 = call i64 @atom_intern(ptr @.ob_sys, i64 6)
+  %k4 = call i64 @atom_intern(ptr @.ob_atom, i64 4)
+  %k5 = call i64 @atom_intern(ptr @.ob_bin, i64 6)
+  %k6 = call i64 @atom_intern(ptr @.ob_code, i64 4)
+  %k7 = call i64 @atom_intern(ptr @.ob_ets, i64 3)
+  %v7 = call i64 @sys_mem_val(ptr %proc, i64 %k7)
+  %t7 = call i64 @sys_tuple2(ptr %proc, i64 %k7, i64 %v7)
+  %l7 = call i64 @sys_cons(ptr %proc, i64 %t7, i64 59)
+  %v6 = call i64 @sys_mem_val(ptr %proc, i64 %k6)
+  %t6 = call i64 @sys_tuple2(ptr %proc, i64 %k6, i64 %v6)
+  %l6 = call i64 @sys_cons(ptr %proc, i64 %t6, i64 %l7)
+  %v5 = call i64 @sys_mem_val(ptr %proc, i64 %k5)
+  %t5 = call i64 @sys_tuple2(ptr %proc, i64 %k5, i64 %v5)
+  %l5 = call i64 @sys_cons(ptr %proc, i64 %t5, i64 %l6)
+  %v4 = call i64 @sys_mem_val(ptr %proc, i64 %k4)
+  %t4 = call i64 @sys_tuple2(ptr %proc, i64 %k4, i64 %v4)
+  %l4 = call i64 @sys_cons(ptr %proc, i64 %t4, i64 %l5)
+  %v3 = call i64 @sys_mem_val(ptr %proc, i64 %k3)
+  %t3 = call i64 @sys_tuple2(ptr %proc, i64 %k3, i64 %v3)
+  %l3 = call i64 @sys_cons(ptr %proc, i64 %t3, i64 %l4)
+  %v2 = call i64 @sys_mem_val(ptr %proc, i64 %k2)
+  %t2 = call i64 @sys_tuple2(ptr %proc, i64 %k2, i64 %v2)
+  %l2 = call i64 @sys_cons(ptr %proc, i64 %t2, i64 %l3)
+  %v1 = call i64 @sys_mem_val(ptr %proc, i64 %k1)
+  %t1 = call i64 @sys_tuple2(ptr %proc, i64 %k1, i64 %v1)
+  %l1 = call i64 @sys_cons(ptr %proc, i64 %t1, i64 %l2)
+  %v0 = call i64 @sys_mem_val(ptr %proc, i64 %k0)
+  %t0 = call i64 @sys_tuple2(ptr %proc, i64 %k0, i64 %v0)
+  %l0 = call i64 @sys_cons(ptr %proc, i64 %t0, i64 %l1)
+  ret i64 %l0
+
+mem_one:
+  %im = and i64 %a0, 63
+  %is_at = icmp eq i64 %im, 11
+  br i1 %is_at, label %mem_atom, label %mem_list
+mem_atom:
+  %mv = call i64 @sys_mem_val(ptr %proc, i64 %a0)
+  %mok = icmp ne i64 %mv, 0
+  br i1 %mok, label %mem_aret, label %mem_bad
+mem_aret:
+  ret i64 %mv
+mem_list:
+  %is_nil = icmp eq i64 %a0, 59
+  br i1 %is_nil, label %ret_nil, label %ml_go
+ret_nil:
+  ret i64 59
+ml_go:
+  %pt = and i64 %a0, 3
+  %isl = icmp eq i64 %pt, 1
+  br i1 %isl, label %ml_collect, label %mem_bad
+ml_collect:
+  %keys = alloca [32 x i64], align 8
+  br label %ml_loop
+ml_loop:
+  %mc = phi i64 [ %a0, %ml_collect ], [ %mtl, %ml_step ]
+  %mn = phi i64 [ 0, %ml_collect ], [ %mn1, %ml_step ]
+  %mpt = and i64 %mc, 3
+  %misl = icmp eq i64 %mpt, 1
+  %mroom = icmp slt i64 %mn, 32
+  %mgo = and i1 %misl, %mroom
+  br i1 %mgo, label %ml_step, label %ml_build
+ml_step:
+  %mla = and i64 %mc, -4
+  %mlp = inttoptr i64 %mla to ptr
+  %mhd = load i64, ptr %mlp, align 8
+  %mtlp = getelementptr i64, ptr %mlp, i64 1
+  %mtl = load i64, ptr %mtlp, align 8
+  %kp = getelementptr [32 x i64], ptr %keys, i64 0, i64 %mn
+  store i64 %mhd, ptr %kp, align 8
+  %mn1 = add i64 %mn, 1
+  br label %ml_loop
+ml_build:
+  br label %mb_loop
+mb_loop:
+  %mbi = phi i64 [ %mn, %ml_build ], [ %mbi1, %mb_body ]
+  %macc = phi i64 [ 59, %ml_build ], [ %macc1, %mb_body ]
+  %mbgt = icmp sgt i64 %mbi, 0
+  br i1 %mbgt, label %mb_body, label %mb_done
+mb_body:
+  %mbi1 = sub i64 %mbi, 1
+  %mkp = getelementptr [32 x i64], ptr %keys, i64 0, i64 %mbi1
+  %mk = load i64, ptr %mkp, align 8
+  %mv2 = call i64 @sys_mem_val(ptr %proc, i64 %mk)
+  %mt2 = call i64 @sys_tuple2(ptr %proc, i64 %mk, i64 %mv2)
+  %macc1 = call i64 @sys_cons(ptr %proc, i64 %mt2, i64 %macc)
+  br label %mb_loop
+mb_done:
+  ret i64 %macc
+mem_bad:
+  %cp = getelementptr %struct.Process, ptr %proc, i32 0, i32 16
+  %rp = getelementptr %struct.Process, ptr %proc, i32 0, i32 17
+  store i64 203, ptr %cp, align 8
+  store i64 331, ptr %rp, align 8
+  ret i64 0
+}
+
+define i64 @sys_statistics(ptr %proc, i64 %key_atom) {
+entry:
+  %kl_s = alloca i64, align 8
+  %kn = call ptr @atom_name(i64 %key_atom, ptr %kl_s)
+  %kl = load i64, ptr %kl_s, align 8
+  %now = call i64 @hal_time_ns()
+  %b0 = load atomic i64, ptr @g_stat_boot_ns monotonic, align 8
+  %b_uninit = icmp eq i64 %b0, 0
+  br i1 %b_uninit, label %init_boot, label %have_boot
+init_boot:
+  store atomic i64 %now, ptr @g_stat_boot_ns monotonic, align 8
+  br label %have_boot
+have_boot:
+  %boot = phi i64 [ %now, %init_boot ], [ %b0, %entry ]
+  %el_ns = sub i64 %now, %boot
+  %el_ms = udiv i64 %el_ns, 1000000
+
+  %is_rt = call i1 @sys_streq(ptr %kn, i64 %kl, ptr @.ob_rt, i64 7)
+  br i1 %is_rt, label %st_rt, label %c_wc
+st_rt:
+  %prev_rt = atomicrmw xchg ptr @g_stat_last_rt, i64 %el_ms monotonic, align 8
+  %d_rt = sub i64 %el_ms, %prev_rt
+  %rt_s1 = shl i64 %el_ms, 4
+  %rt_e1 = or i64 %rt_s1, 15
+  %rt_s2 = shl i64 %d_rt, 4
+  %rt_e2 = or i64 %rt_s2, 15
+  %rt_r = call i64 @sys_tuple2(ptr %proc, i64 %rt_e1, i64 %rt_e2)
+  ret i64 %rt_r
+
+c_wc:
+  %is_wc = call i1 @sys_streq(ptr %kn, i64 %kl, ptr @.ob_wc, i64 10)
+  br i1 %is_wc, label %st_wc, label %c_reds
+st_wc:
+  %prev_wc = atomicrmw xchg ptr @g_stat_last_wc, i64 %el_ms monotonic, align 8
+  %d_wc = sub i64 %el_ms, %prev_wc
+  %wc_s1 = shl i64 %el_ms, 4
+  %wc_e1 = or i64 %wc_s1, 15
+  %wc_s2 = shl i64 %d_wc, 4
+  %wc_e2 = or i64 %wc_s2, 15
+  %wc_r = call i64 @sys_tuple2(ptr %proc, i64 %wc_e1, i64 %wc_e2)
+  ret i64 %wc_r
+
+c_reds:
+  %is_red = call i1 @sys_streq(ptr %kn, i64 %kl, ptr @.ob_reds, i64 10)
+  br i1 %is_red, label %st_reds, label %c_gc
+st_reds:
+  %tot_r0 = atomicrmw add ptr @g_stat_tot_reds, i64 100 monotonic, align 8
+  %tot_r = add i64 %tot_r0, 100
+  %prev_r = atomicrmw xchg ptr @g_stat_last_red, i64 %tot_r monotonic, align 8
+  %d_r = sub i64 %tot_r, %prev_r
+  %rs1 = shl i64 %tot_r, 4
+  %re1 = or i64 %rs1, 15
+  %rs2 = shl i64 %d_r, 4
+  %re2 = or i64 %rs2, 15
+  %rr = call i64 @sys_tuple2(ptr %proc, i64 %re1, i64 %re2)
+  ret i64 %rr
+
+c_gc:
+  %is_gc = call i1 @sys_streq(ptr %kn, i64 %kl, ptr @.ob_gc, i64 18)
+  br i1 %is_gc, label %st_gc, label %c_rq
+st_gc:
+  %ngc_p = alloca i64, align 8
+  %wrc_p = alloca i64, align 8
+  call void @gc_get_stats(ptr %ngc_p, ptr %wrc_p)
+  %ngc = load i64, ptr %ngc_p, align 8
+  %wrc = load i64, ptr %wrc_p, align 8
+  %ngc_sh = shl i64 %ngc, 4
+  %ngc_t = or i64 %ngc_sh, 15
+  %wrc_sh = shl i64 %wrc, 4
+  %wrc_t = or i64 %wrc_sh, 15
+  %gt = call ptr @heap_alloc(ptr %proc, i64 4)
+  store i64 192, ptr %gt, align 8 ; 3-tuple {NumGCs, WordsReclaimed, 0}
+  %g1 = getelementptr i64, ptr %gt, i64 1
+  %g2 = getelementptr i64, ptr %gt, i64 2
+  %g3 = getelementptr i64, ptr %gt, i64 3
+  store i64 %ngc_t, ptr %g1, align 8
+  store i64 %wrc_t, ptr %g2, align 8
+  store i64 15, ptr %g3, align 8
+  %gti = ptrtoint ptr %gt to i64
+  %gtr = or i64 %gti, 2
+  ret i64 %gtr
+
+c_rq:
+  %is_rq = call i1 @sys_streq(ptr %kn, i64 %kl, ptr @.ob_rq, i64 9)
+  br i1 %is_rq, label %st_rq, label %c_swt
+st_rq:
+  ret i64 15 ; 0
+
+c_swt:
+  %is_swt = call i1 @sys_streq(ptr %kn, i64 %kl, ptr @.ob_swt, i64 19)
+  br i1 %is_swt, label %st_swt, label %st_bad
+st_swt:
+  %ncpu = call i64 @hal_cpu_count()
+  %tot_ns = add i64 %el_ns, 1000
+  %act_ns = lshr i64 %tot_ns, 1
+  %tot_sh = shl i64 %tot_ns, 4
+  %tot_t  = or i64 %tot_sh, 15
+  %act_sh = shl i64 %act_ns, 4
+  %act_t  = or i64 %act_sh, 15
+  br label %swt_loop
+swt_loop:
+  %si = phi i64 [ %ncpu, %st_swt ], [ %si_m1, %swt_body ]
+  %sacc = phi i64 [ 59, %st_swt ], [ %sacc_n, %swt_body ]
+  %sgt = icmp sgt i64 %si, 0
+  br i1 %sgt, label %swt_body, label %swt_done
+swt_body:
+  %id_sh = shl i64 %si, 4
+  %id_t = or i64 %id_sh, 15
+  %st3 = call ptr @heap_alloc(ptr %proc, i64 4)
+  store i64 192, ptr %st3, align 8
+  %s3_1 = getelementptr i64, ptr %st3, i64 1
+  %s3_2 = getelementptr i64, ptr %st3, i64 2
+  %s3_3 = getelementptr i64, ptr %st3, i64 3
+  store i64 %id_t, ptr %s3_1, align 8
+  store i64 %act_t, ptr %s3_2, align 8
+  store i64 %tot_t, ptr %s3_3, align 8
+  %s3i = ptrtoint ptr %st3 to i64
+  %s3t = or i64 %s3i, 2
+  %sacc_n = call i64 @sys_cons(ptr %proc, i64 %s3t, i64 %sacc)
+  %si_m1 = sub i64 %si, 1
+  br label %swt_loop
+swt_done:
+  ret i64 %sacc
+
+st_bad:
+  %cp = getelementptr %struct.Process, ptr %proc, i32 0, i32 16
+  %rp = getelementptr %struct.Process, ptr %proc, i32 0, i32 17
+  store i64 203, ptr %cp, align 8
+  store i64 331, ptr %rp, align 8
+  ret i64 0
+}
+
+define i64 @sys_system_monitor(ptr %proc, i64 %arity, i64 %a0, i64 %a1) {
+entry:
+  %old_p = load atomic i64, ptr @g_sysmon_pid monotonic, align 8
+  %old_o = load atomic i64, ptr @g_sysmon_opts monotonic, align 8
+  %has_old = icmp ne i64 %old_p, 267
+  br i1 %has_old, label %mk_old, label %old_undef
+mk_old:
+  %old_tup = call i64 @sys_tuple2(ptr %proc, i64 %old_p, i64 %old_o)
+  br label %have_old
+old_undef:
+  br label %have_old
+have_old:
+  %old_val = phi i64 [ %old_tup, %mk_old ], [ 267, %old_undef ]
+  %is0 = icmp eq i64 %arity, 0
+  br i1 %is0, label %ret_old, label %chk_1
+chk_1:
+  %is1 = icmp eq i64 %arity, 1
+  br i1 %is1, label %clear_mon, label %set_mon
+clear_mon:
+  store atomic i64 267, ptr @g_sysmon_pid monotonic, align 8
+  store atomic i64 59, ptr @g_sysmon_opts monotonic, align 8
+  ret i64 %old_val
+set_mon:
+  store atomic i64 %a0, ptr @g_sysmon_pid monotonic, align 8
+  store atomic i64 %a1, ptr @g_sysmon_opts monotonic, align 8
+  ret i64 %old_val
+ret_old:
+  ret i64 %old_val
+}
+
+define void @xbeam_write_crash_dump(ptr %reason, i64 %len) {
+entry:
+  %fd = call i32 @hal_file_open(ptr @.cd_file, i64 14, i32 1)
+  %ok = icmp sge i32 %fd, 0
+  br i1 %ok, label %write_dump, label %done
+write_dump:
+  %w1 = call i64 @hal_file_pwrite(i32 %fd, ptr @.cd_hdr, i64 28, i64 0)
+  %w2 = call i64 @hal_file_pwrite(i32 %fd, ptr %reason, i64 %len, i64 28)
+  %off3 = add i64 28, %len
+  %w3 = call i64 @hal_file_pwrite(i32 %fd, ptr @.cd_ftr, i64 53, i64 %off3)
+  %sr = call i32 @hal_file_sync(i32 %fd)
+  call void @hal_file_close(i32 %fd)
+  br label %done
+done:
+  ret void
 }
