@@ -459,3 +459,11 @@
 - **Verified (8/8 Milestone 22 Targets PASS — 100%)**:
   - `make verify-pure-ir` & `./tests/audit.sh`: **PASS** — **28 `.ll` files (64,285 lines) + 2 `.ld` linker scripts (96 lines)** in `ir/`, 0 forbidden files.
   - `make test-otp-suites`: **470/470 PASS across 73 unmodified official OTP 28 suites** (`fail=0`); `make test-host`: **24/24 PASS** (**39.07×** ARM64 JIT speedup); `make test-linux-docker`: **11/11 PASS LIVE** (6/6 Linux ARM64 + 5/5 Linux x86_64); `make test-cross-platform`: **6/6 targets PASS**; `make test-arm64` & `make test-x86_64`: **ALL PASS**.
+
+---
+
+## 2026-12-05 — Milestone 23: BSD 4-Clause License, Showcase README & Public GitHub Release (`miolini/xbeam`)
+
+- Added [`LICENSE`](LICENSE) (standard BSD 4-Clause License, `Copyright (c) 2026, miolini. All rights reserved.`).
+- Upgraded [`README.md`](README.md) with shields.io badges, Mermaid architecture diagram, verified benchmark comparison table (1M live processes vs OTP 28 `erl`, 39.07× ARM64 JIT speedup, 11.8× Linux x86_64 JIT speedup, 470/470 across 73 unmodified OTP 28 suites), 6-platform matrix, 13 real-world ecosystem examples table, Quick Start guide, repository layout, and license section.
+- Verified `make verify-pure-ir` and `./tests/audit.sh` pass cleanly before committing and publishing to `https://github.com/miolini/xbeam`.

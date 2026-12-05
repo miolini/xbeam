@@ -1,120 +1,202 @@
-# xbeam
+<div align="center">
 
-A standalone **Erlang/OTP 28 BEAM Virtual Machine**, **SMP/NUMA multi-scheduler runtime**, **native ARM64 & x86_64 JIT compiler**, and **bare-metal ARM64 & x86_64 unikernel** — implemented **100% in pure LLVM IR (`.ll`) assembly**.
+# ⚡ xbeam
 
-## Key Features
+**A complete Erlang/OTP 28 BEAM Virtual Machine, Multi-Core NUMA Runtime, Native ARM64 & x86_64 JIT Compiler, and Bare-Metal Unikernel — written 100% in pure LLVM IR (`.ll`).**
 
-- **Pure LLVM IR end-to-end**: Zero C, C++, or Rust implementation files. Verified via `make verify-pure-ir`.
-- **OTP 28 BEAM Compatible**: Loads real `.beam` files compiled by Erlang/OTP 28 `erlc`, using OTP 28's 64-bit tagged term representation.
-- **Native JIT Compilers**: Pure LLVM IR machine-code emitters targeting both **ARM64** (Apple Silicon W^X `MAP_JIT` & bare-metal AArch64) and **x86_64** (bare-metal).
-- **SMP + NUMA Runtime**: Multi-scheduler preemption, per-process heaps with generational copying GC, lock-safe mailboxes, and NUMA-aware work-stealing.
-- **Six Targets (Full Cross-Platform)**:
-  - `make host` — Native macOS ARM64 executable (`arm64-apple-darwin`, `MAP_JIT`, `kqueue`)
-  - `make linux-x86_64` — Linux x86_64 ELF64 object (`x86_64-unknown-linux-gnu`, `epoll`, `getrandom`)
-  - `make linux-arm64` — Linux ARM64 ELF64 object (`aarch64-unknown-linux-gnu`, `epoll`, `ic ivau`)
-  - `make windows-x86_64` — Windows x86_64 PE/COFF object (`x86_64-pc-windows-msvc`, Win32 `VirtualAlloc`, Winsock2, `BCryptGenRandom`)
-  - `make unikernel-arm64` — Bare-metal AArch64 ELF unikernel (bootable on `qemu-system-aarch64 -machine virt -accel hvf`)
-  - `make unikernel-x86_64` — Bare-metal x86_64 ELF unikernel (bootable on `qemu-system-x86_64 -M q35`)
+[![Pure LLVM IR](https://img.shields.io/badge/LLVM_IR_23-100%25_Pure_IR_(64.3k_LOC)-0A66C2?style=flat-square&logo=llvm)](ir/)
+[![Platforms](https://img.shields.io/badge/Platforms-macOS_%7C_Linux_%7C_Windows_%7C_Bare--Metal-2EA043?style=flat-square)](#-platform-matrix)
+[![OTP 28 Suites](https://img.shields.io/badge/Official_OTP_28_Suites-470%2F470_(73_Suites)-success?style=flat-square)](#-benchmarks--verification)
+[![1M Processes](https://img.shields.io/badge/1M_Live_Processes-1.23s_(1.79M_spawns%2Fs)-orange?style=flat-square)](#-benchmarks--verification)
+[![JIT Speedup](https://img.shields.io/badge/ARM64_JIT-Up_to_39.07x_Speedup-blueviolet?style=flat-square)](#-benchmarks--verification)
+[![License](https://img.shields.io/badge/License-BSD--4--Clause-blue?style=flat-square)](LICENSE)
 
-## Quick Start
+</div>
+
+---
+
+**xbeam** is a standalone, zero-C / zero-C++ / zero-Rust reimplementation of the Erlang/OTP 28 BEAM ecosystem built end-to-end in **28 hand-crafted LLVM 23 IR (`.ll`) modules (~64,285 lines)** plus 2 linker scripts (`.ld`).
+
+It loads real `.beam` bytecode compiled by stock Erlang/OTP 28 `erlc` and Elixir 1.19 `elixirc`, executes real OTP 28 `stdlib`/`kernel`/`compiler` modules (`gen_server.beam`, `supervisor.beam`, `proc_lib.beam`, `compile.beam`, `releases/28/start.boot`), compiles hot BEAM bytecode directly into native **ARM64** and **x86_64** machine code, scales to **1,000,000+ concurrent live Erlang processes**, clusters over the wire-compatible **OTP 28 Distribution v6** protocol with stock `erl`, serves **RFC 8446 TLS 1.3 HTTPS**, and boots directly on **bare-metal ARM64 (Apple Hypervisor HVF) and x86_64 (QEMU `q35`)** with pure LLVM IR VirtIO-Net, TCP/IP, VirtIO-Blk, and interrupt-driven `wfi`/`hlt` scheduling.
+
+---
+
+## 🏗️ Architecture
+
+```mermaid
+flowchart TB
+  subgraph Apps["Erlang/OTP 28 & Elixir 1.19 Workloads (.beam)"]
+    A1["OTP 28 stdlib / kernel / compiler<br/>(gen_server, supervisor, compile, start.boot)"]
+    A2["13 Real-World Ecosystem Apps<br/>(Phoenix, OpenRiak, RabbitMQ, Raft, TLS 1.3, ...)"]
+  end
+
+  subgraph Core["Core BEAM VM — ir/core/ (10 target-independent .ll modules)"]
+    C1["terms.ll · bignum.ll<br/>OTP 28 64-bit Eterms & Arbitrary-Precision Bignums"]
+    C2["loader.ll · interp.ll<br/>IFF/DEFLATE/ETF Loader & 185-Opcode Interpreter"]
+    C3["bifs.ll · sys_bifs.ll · ets.ll<br/>Core/OTP BIFs, ETS (B-Search ordered_set), persistent_term"]
+    C4["crypto.ll · regex.ll · nif.ll<br/>TLS 1.3 Crypto, NFA Regex, enif_* C-ABI NIF Bridge"]
+  end
+
+  subgraph JIT["Native Machine-Code JIT — ir/jit/ (3 .ll modules)"]
+    J1["jit_core.ll<br/>W^X Manager, Compact Term Decoder, OSR Stack Deopt"]
+    J2["jit_arm64.ll<br/>AArch64 Machine-Code Emitter (Int, FP, Maps, Funs, Try, Recv)"]
+    J3["jit_x86_64.ll<br/>x86_64 Machine-Code Emitter (Int, FP, Maps, Funs, Try, Recv)"]
+  end
+
+  subgraph Runtime["SMP / NUMA Runtime — ir/runtime/ (3 .ll modules)"]
+    R1["numa.ll<br/>Multi-NUMA Topology, 2 MB Slab Arenas & Locality Stats"]
+    R2["process.ll<br/>2M-Slot PID Table, Generational Copying GC, ProcBin, Atomics"]
+    R3["scheduler.ll<br/>Preemptive Reductions, NUMA Work-Stealing, kqueue/epoll Poller"]
+  end
+
+  subgraph HAL["Cross-Platform & Bare-Metal HALs — ir/platform/ (12 .ll + 2 .ld)"]
+    H1["macOS ARM64<br/>MAP_JIT, kqueue, POSIX"]
+    H2["Linux x86_64 & ARM64<br/>mmap, epoll, getrandom"]
+    H3["Windows x86_64<br/>VirtualAlloc, Winsock2, BCrypt"]
+    H4["Unikernel ARM64 & x86_64<br/>GICv2/wfi, LAPIC/hlt, VirtIO-Net/Blk, RAMFS"]
+  end
+
+  Apps --> Core
+  Core <--> JIT
+  Core <--> Runtime
+  JIT --> HAL
+  Runtime --> HAL
+```
+
+---
+
+## 📊 Benchmarks & Verification
+
+All targets are verified automatically with `make verify-pure-ir` and `./tests/audit.sh` (confirming **28 `.ll` files / 64,285 lines + 2 `.ld` linker scripts, 0 `.c`/`.h`/`.cpp`/`.rs`/`.zig`/`.s` files**).
+
+| Benchmark / Suite | Result | Details |
+|---|---|---|
+| **Official OTP 28 Test Suites** (`make test-otp-suites`) | **470 / 470 PASS** (`fail=0`) | **73 unmodified official OTP 28 suites** (46 `erts/emulator/test` + 27 `lib/compiler/test`) |
+| **1,000,000 Live Processes** (`make bench-1m`) | **1.23 s total** (`{ok,1000000}`) | **559 ms** spawn (**1.79M procs/s**, **0.56 µs/proc**), **672 ms** for 2M ping/pong msgs (**2.98M msgs/s**), `remote_alloc=0` |
+| **ARM64 Native JIT Speedup** (`make test-host`) | **Up to 39.07×** | Pure LLVM IR AArch64 machine-code emitter vs interpreter (`t06_jit_bench`), 24/24 host tests PASS |
+| **Linux x86_64 Native JIT** (`make test-linux-docker`) | **11.8× speedup** | Live inside Linux `x86_64` Docker (`287 ms` JIT vs `3,387 ms` interp), 5/5 suites PASS |
+| **Linux ARM64 Native JIT** (`make test-linux-docker`) | **20.9× speedup** | Live inside Linux `aarch64` Docker (`37 ms` JIT vs `774 ms` interp), 6/6 suites PASS |
+| **Cross-Platform Build Matrix** (`make test-cross-platform`) | **6 / 6 Targets PASS** | Zero unresolved internal symbols across macOS, Linux x86_64/ARM64, Windows, Bare-Metal ARM64/x86_64 |
+| **Bare-Metal Unikernels** (`make test-arm64` / `test-x86_64`) | **PASS (SMP + NUMA + JIT)** | 4 CPUs / 2 NUMA nodes, GICv2+`wfi` / LAPIC+`hlt`, VirtIO-Net HTTP `200 OK`, VirtIO-Blk cold-reboot persistence |
+
+### 1,000,000 Concurrent Live Processes: `xbeam` vs Stock Erlang/OTP 28
+
+| Metric (`benchmarks/bench_1m_procs.erl`, 1M live procs + 2M msgs) | **xbeam** (Pure LLVM IR, `--smp 4 --numa 2`) | **Erlang/OTP 28** (`erl +P 2000000`) |
+|---|---|---|
+| Spawn 1,000,000 live processes | **559 ms** (1.79M procs/s, 0.56 µs/proc) | 217 ms (4.61M procs/s) |
+| 2,000,000 ping/pong messages | **672 ms** (2.98M msgs/s) | 376 ms (5.32M msgs/s) |
+| Total elapsed | **1,231 ms** | 593 ms |
+| Peak RSS | **4,487.8 MiB** (~4.48 KB / live proc) | 2,666.1 MiB (~2.67 KB / live proc) |
+| NUMA locality | `nodes=2, remote_alloc=0` (4/4 balanced schedulers) | — |
+
+---
+
+## 🖥️ Platform Matrix
+
+| Platform | Target Triple | Build Target | Verification | Key Capabilities |
+|---|---|---|---|---|
+| **macOS ARM64** | `arm64-apple-darwin` | `make host` | Live (24/24 + 470 OTP + 13 apps) | `MAP_JIT` W^X, `kqueue`, Darwin sockets, `arc4random_buf`, `dlopen` NIFs, raw TTY |
+| **Linux ARM64** | `aarch64-unknown-linux-gnu` | `make linux-arm64` | Live in Docker (6/6 PASS) | `mmap` RWX, `ic ivau`, `epoll`, `getrandom`, POSIX sockets, `dlopen` NIFs, raw TTY |
+| **Linux x86_64** | `x86_64-unknown-linux-gnu` | `make linux-x86_64` | Live in Docker (5/5 PASS) | `mmap` RWX, `mfence`, 12B packed `epoll`, `getrandom`, POSIX sockets, raw TTY |
+| **Windows x86_64** | `x86_64-pc-windows-msvc` | `make windows-x86_64` | PE/COFF + CI (`ci.yml`) | Win32 `VirtualAlloc`, Winsock2 + `WSAPoll`, `BCryptGenRandom`, `LoadLibraryA`, Console |
+| **Bare-Metal ARM64** | `aarch64-unknown-none-elf` | `make unikernel-arm64` | Live on QEMU `virt` + Apple HVF | EL1 MMU, DTB NUMA, PSCI SMP, GICv2 timer IRQ + `wfi`, VirtIO-Net (DHCP/DNS/TCP/UDP), VirtIO-Blk, RAMFS |
+| **Bare-Metal x86_64** | `x86_64-unknown-none-elf` | `make unikernel-x86_64` | Live on QEMU `q35` | PVH ELF64, 64-bit paging, ACPI MADT/SRAT NUMA, LAPIC SMP + IDT `0x20` + `hlt`, VirtIO-PCI Net/Blk, RAMFS |
+
+---
+
+## 🚀 Real-World Ecosystem Examples
+
+Every example below compiles with stock OTP 28 `erlc` or Elixir 1.19 `elixirc` and runs **100% natively on `xbeam`** (zero `erl` runtime):
+
+| Example | Language | Target | What It Demonstrates |
+|---|---|---|---|
+| **[Phoenix Hello Web App](examples/phoenix_hello/)** | Elixir 1.19 | `make test-phoenix` | `Plug.Conn`, `Phoenix.{Router,Controller,Endpoint}`, OTP `:supervisor` + `:gen_server` + `:ets`, 20 concurrent HTTP requests |
+| **[OpenRiak KV Store](examples/openriak/)** | Erlang | `make test-openriak` | 16 supervised `gen_server` vnodes, ETS backends, Dynamo `N=3/R=2/W=2` quorum, vector clocks, read-repair, Riak HTTP REST (`:8098`) |
+| **[RabbitMQ AMQP Broker](examples/rabbitmq/)** | Erlang | `make test-rabbitmq` | Binary AMQP 0-9-1 wire protocol (`:5672`), `direct`/`fanout`/`topic` (`*`/`#`), `Basic.Consume`/`Ack`/`Nack`, Management HTTP (`:15672`) |
+| **[Ra / Khepri Raft](examples/ra_raft/)** | Erlang | `make test-ra-raft` | 3-node Raft consensus, leader election, quorum log replication, leader kill + re-election, on-disk WAL (`file:*` + ETF) recovery |
+| **[CouchDB Document DB](examples/couchdb/)** | Erlang | `make test-couchdb` | Append-only `.couch` storage (`:5984`), MVCC `_rev`, `409 Conflict`, `_all_docs`, MapReduce `_view`, cold server-restart recovery |
+| **[EMQX MQTT Broker](examples/emqx_mqtt/)** | Erlang | `make test-emqx-mqtt` | Binary MQTT 3.1.1 broker (`:1883`), QoS 0 & 1 + `PUBACK`, `+`/`#` wildcard topic trie, `RETAIN`, 15 parallel IoT clients |
+| **[Cowboy WebSockets](examples/cowboy_ws/)** | Erlang | `make test-cowboy-ws` | HTTP/1.1 + RFC 6455 WebSockets (`:8088`), pure LLVM IR SHA-1/Base64 handshake, masked text/binary frames, Ping/Pong, pubsub rooms |
+| **[Broadway + Oban](examples/broadway_oban/)** | Elixir 1.19 | `make test-broadway-oban` | GenStage demand-driven pipeline (`Producer` -> 4 `Processors` -> `Batcher`) + Oban delayed/retry/dead-letter job queue |
+| **[Membrane Audio DSP](examples/membrane/)** | Elixir 1.19 | `make test-membrane` | 4-stage demand-driven `s16le` PCM pipeline (`ToneSource` -> `GainFilter` -> `MeterFilter` -> `WavSink`) writing a verified RIFF/WAVE `.wav` |
+| **[Self-Hosting Compiler](examples/selfhost_compiler/)** | Erlang | `make test-selfhost-compiler` | Runs real OTP 28 `erl_scan`, `erl_parse`, `compile:forms/2`, and `code:load_binary/3` live hot code reload inside `xbeam` |
+| **[RFC 8446 TLS 1.3 HTTPS](examples/tls13_https/)** | Erlang | `make test-tls13` | Pure LLVM IR `X25519` ECDH, `Ed25519` DER X.509 cert, `HKDF-SHA256`, `AES-128-GCM` — verified live with OpenSSL 3 strict `TLSv1.3` |
+| **[OTP Distribution v6](examples/otp_dist_wire/)** | Erlang | `make test-otp-dist-wire` | Wire-compatible EPMD + MD5 challenge-response handshake & live `rex` RPC between `xbeam` and a real stock OTP 28 `erl` node |
+| **[Distributed Erlang & REPL](examples/dist_erlang/)** | Erlang | `make test-dist` / `make test-repl` | 2-node live `xbeam` cluster (cookie auth, remote send/RPC/spawn) + interactive OTP 28 `erl_eval` shell ([`examples/repl/`](examples/repl/)) |
+
+---
+
+## ⚡ Quick Start
+
+### Prerequisites (macOS Apple Silicon)
+
+- **LLVM 23** + **LLD** (`brew install llvm lld`)
+- **Erlang/OTP 28** & **Elixir 1.19** (to compile `.erl`/`.ex` tests and examples into `.beam`)
+- **QEMU** (`brew install qemu`) for bare-metal ARM64 HVF & x86_64 unikernels
+
+### Build & Run
 
 ```sh
-# Verify pure LLVM IR rule
+# 1. Verify the 100% pure LLVM IR rule (zero C/C++/Rust/Zig/.s in ir/)
 make verify-pure-ir
 
-# Build & test on macOS arm64 host
+# 2. Build the native macOS ARM64 VM and run the core host suite (24/24)
 make host
 make test-host
 
-# Build & test bare-metal ARM64 unikernel in QEMU
-make unikernel-arm64
-make test-arm64
-
-# Build & test bare-metal x86_64 unikernel in QEMU
-make unikernel-x86_64
-make test-x86_64
-
-# Compile & run the Elixir / Phoenix Hello Web App natively on xbeam
-make phoenix-hello
-make test-phoenix
-# Or start the server interactively on http://127.0.0.1:4000
-./examples/phoenix_hello/run.sh
-
-# Run full OTP 28 stdlib/kernel test suite (gen_server, supervisor, ets, etc.)
-make test-otp
-
-# Run official unmodified Erlang/OTP 28 BEAM emulator test suites
+# 3. Run 470/470 unmodified official Erlang/OTP 28 test suites
 make test-otp-suites
 
-# Compile & test OpenRiak (Dynamo-style distributed KV store) natively on xbeam
-make openriak
-make test-openriak
-# Or start OpenRiak interactively on http://127.0.0.1:8098
-./examples/openriak/run.sh
-
-# Compile & test RabbitMQ (AMQP 0-9-1 broker :5672 + Management HTTP :15672) natively on xbeam
-make rabbitmq
-make test-rabbitmq
-# Or start RabbitMQ interactively (AMQP 0-9-1 on :5672, Management HTTP on :15672)
-./examples/rabbitmq/run.sh
-
-# Run 1,000,000 (1M) concurrent live Erlang processes benchmark (xbeam vs OTP 28 erl)
+# 4. Run the 1,000,000 concurrent live processes benchmark (xbeam vs OTP 28 erl)
 make bench-1m
 
-# Run all 6 additional OSS ecosystem examples natively on xbeam
-make test-selfhost-compiler   # Real OTP 28 erl_scan + erl_parse + compile:forms/2 + hot reload
-make test-broadway-oban       # Elixir Broadway backpressure pipeline + Oban job queue
-make test-ra-raft             # 3-node Raft consensus + leader re-election + on-disk WAL
-make test-couchdb             # Append-only .couch DB (:5984) + MVCC _rev + MapReduce _view
-make test-emqx-mqtt           # MQTT 3.1.1 binary broker (:1883) + QoS 0/1 + wildcards + RETAIN
-make test-cowboy-ws           # HTTP/1.1 + RFC 6455 WebSockets + SHA-1 handshake + rooms
-make test-membrane            # Elixir Membrane audio DSP pipeline (Tone->Gain->Meter->WAV)
-make test-roadmap             # Bignums, SHA-256/512, HMAC, AES-CTR/CBC, ETS match-specs, GC, dirty scheds
-make test-dist                # 2-node Distributed Erlang cluster across 2 live xbeam OS processes
-make test-repl                # Interactive OTP 28 Erlang shell (erl_scan/erl_parse/erl_eval)
-make test-unikernel-net       # Live HTTP server inside bare-metal ARM64 HVF unikernel via VirtIO-Net!
-make test-unikernel-blk       # Persistent VirtIO-Blk storage surviving cold ARM64 HVF unikernel reboot!
-make test-otp-dist-wire       # Wire-compatible OTP 28 Distribution v6 (xbeam <-> stock erl node RPC!)
-make test-prod-gaps           # UDP, os:cmd/Ports, CSPRNG, TLS 1.3 AEAD/X25519/Ed25519, atomics/counters
-make test-tls13               # Real RFC 8446 TLS 1.3 HTTPS server verified live with OpenSSL 3!
-make test-final-tier          # Darwin kqueue {active,once|true}, NFA regex re, ets ordered_set, load_nif
-make test-final-gaps          # Live .dylib C-ABI NIF (enif_*), list_dir/stat, hibernate/3, memory/statistics
-make test-cross-platform      # Build & symbol-verify all 6 targets (macOS, Linux x86_64/ARM64, Windows, Bare-Metal)
-make test-linux-docker        # Link & execute xbeam LIVE on Linux ARM64 in Docker (epoll, JIT, SMP/NUMA)
+# 5. Build & verify all 6 cross-platform targets (macOS, Linux x86_64/ARM64, Windows, Bare-Metal)
+make test-cross-platform
+make test-linux-docker         # Link & execute LIVE on Linux ARM64 + Linux x86_64 in Docker
+
+# 6. Boot bare-metal unikernels in QEMU (SMP + NUMA + Native JIT + VirtIO-Net/Blk)
+make test-arm64                # ARM64 Apple Hypervisor (HVF) unikernel
+make test-x86_64               # x86_64 QEMU q35 PVH ELF64 unikernel
+make test-unikernel-net        # Live HTTP server inside ARM64 HVF unikernel via VirtIO-Net
+make test-unikernel-blk        # Persistent VirtIO-Blk storage surviving cold unikernel reboot
+
+# 7. Run production ecosystem suites & apps
+make test-otp                  # Real OTP 28 gen_server, supervisor, ets, persistent_term
+make test-roadmap              # Bignums, SHA-256/512, HMAC, AES-CTR/CBC, ETS match-specs, GC
+make test-prod-gaps            # UDP, os:cmd/Ports, TLS 1.3 crypto, lock-free atomics/counters
+make test-final-tier           # kqueue {active,once|true}, pure-IR NFA regex, ets ordered_set
+make test-final-gaps           # Live .dylib C-ABI NIF (enif_*), hibernate/3, memory/statistics
+make test-tls13                # End-to-end RFC 8446 TLS 1.3 HTTPS server (OpenSSL 3 verified)
+make test-otp-dist-wire        # Wire-compatible OTP 28 Distribution v6 (xbeam <-> stock erl)
+make test-phoenix              # Elixir / Phoenix Hello Web App
+make test-openriak             # OpenRiak Dynamo KV Store
+make test-rabbitmq             # RabbitMQ AMQP 0-9-1 Broker + Management HTTP API
+make test-selfhost-compiler    # Real OTP 28 compile:forms/2 + hot code reload inside xbeam
 ```
 
-## Verified Results
+---
 
-- **100% Pure LLVM IR**: 28 `.ll` files (~64,285 lines) + 2 linker scripts (`.ld`), zero C/C++/Rust/Zig/.s files (`make verify-pure-ir` & `./tests/audit.sh` pass).
-- **Live Dual-Arch Linux Execution (`make test-linux-docker`)**: Links and executes `xbeam` LIVE inside Linux Docker on **both** **Linux ARM64** (6/6 suites PASS, ~15–21× JIT speedup) and **Linux x86_64** (5/5 suites PASS, ~11.8× JIT speedup, 12-byte packed `epoll_event`, 4/4 SMP schedulers / 2 NUMA nodes) -> **11/11 LIVE Linux tests PASS**.
-- **Live C-ABI NIF Bridge, Observability & Multi-OS CI (`make test-final-gaps`, `.github/workflows/ci.yml`)**: Pure LLVM IR `enif_*` C-ABI NIF registry (`ir/core/nif.ll`) loading live `.dylib`/`.so` NIFs via `erlang:load_nif/2`, `file:list_dir/1`, `file:read_file_info/1`, `erlang:hibernate/3`, `erlang:memory/0,1`, `erlang:statistics/1`, `erlang:system_monitor/0,1,2`, `erl_crash.dump`, interrupt-driven unikernel idle (ARM64 GICv2 timer IRQ + `wfi`, x86_64 LAPIC timer IRQ + `hlt`), and full GitHub Actions CI across macOS, Linux (x86_64/ARM64), Windows, and Bare-Metal QEMU.
-- **Cross-Platform Builds (`make test-cross-platform`)**: Full linked LLVM IR builds & verifies with zero unresolved internal symbols across all 6 targets: macOS ARM64 (`Mach-O`), Linux x86_64 (`ELF64`), Linux ARM64 (`ELF64`), Windows x86_64 (`PE/COFF`), Bare-Metal ARM64 (`ELF64`), and Bare-Metal x86_64 (`ELF64`).
-- **End-to-End RFC 8446 TLS 1.3 HTTPS Server (`make test-tls13`)**: Pure Erlang TLS 1.3 server backed by `xbeam`'s pure LLVM IR `X25519`, `Ed25519` X.509 certificate, `HKDF-SHA256`, and `AES-128-GCM` — verified live with OpenSSL 3 strict `TLSv1.3` (`10/10` parallel HTTPS requests).
-- **Event-Driven `kqueue`, Pure-IR Regex, `ordered_set` B-Search & NIF Loader (`make test-final-tier`)**: Darwin `kqueue` `{active, once|true}` TCP mailbox delivery, pure LLVM IR NFA `re:{compile,run,replace,split}`, O(log N) binary-search `ets:ordered_set`, `erlang:load_nif/2`, and bare-metal unikernel DHCP/DNS/TCP-retransmit.
-- **Wire-Compatible OTP 28 Distribution (`make test-otp-dist-wire`)**: Connects `xbeam` directly to a real stock Erlang/OTP 28 `erl -sname stock_otp` node via EPMD + Distribution v6 MD5 challenge-response handshake and executes live `rex` RPC.
-- **TLS 1.3 Crypto, UDP, Ports, Generational GC & `atomics`/`counters` (`make test-prod-gaps`)**: Pure LLVM IR `AES-128/256-GCM`, `ChaCha20-Poly1305`, `X25519` ECDH, `Ed25519` Sign/Verify, `gen_udp`, `os:cmd/1`, `crypto:strong_rand_bytes/1`, lock-free `atomics`/`counters`, float format/parse, UTF-8 `unicode`, and Generational Minor+Major Cheney copying GC.
-- **Bare-Metal ARM64 HVF Unikernel VirtIO-Net & VirtIO-Blk (`make test-unikernel-net`, `make test-unikernel-blk`)**: Serves live `HTTP/1.1 200 OK` over pure LLVM IR VirtIO-MMIO Net + Ethernet/ARP/IPv4/TCP and persists files across cold VM reboots via pure LLVM IR VirtIO-Blk inside Apple Hypervisor (`qemu-system-aarch64 -M virt -accel hvf`) with native ARM64 JIT.
-- **Full BEAM/OTP Roadmap Suite (`make test-roadmap`)**: Arbitrary-precision signed bignums (`50!`, `2^100`), FIPS 180-4 SHA-256/SHA-512, RFC 4231 HMAC, FIPS 197 AES-128/256 CTR/CBC, `math:*`, ETS match-specs, unaligned 3/5/7/9-bit bitstrings, reclaiming Cheney copying GC + ref-counted `ProcBin`, `Line` stacktraces, native ARM64/x86_64 FP JIT, and dirty scheduler pools.
-- **Multi-Node Distributed Erlang (`make test-dist`) & Interactive REPL (`make test-repl`)**: Cookie-authenticated TCP+ETF clustering (remote send, RPC, remote spawn across 2 live `xbeam` OS processes) and OTP 28 `erl_eval` interactive shell.
-- **Membrane Multimedia Pipeline (`make test-membrane`)**: 4-stage Elixir demand-driven audio DSP pipeline (`ToneSource` -> `GainFilter` -> `MeterFilter` -> `WavSink`) processing 4,000 `s16le` PCM samples and writing a valid 8,044-byte RIFF/WAVE `.wav` file verified by Python `wave` stdlib natively on `xbeam --smp 4 --numa 2`.
-- **Self-Hosting OTP 28 Compiler (`make test-selfhost-compiler`)**: Runs real OTP 28 `erl_scan`, `erl_parse`, `compile:forms/2`, and `code:load_binary/3` live hot code reload natively inside `xbeam` under full ARM64 JIT (`mods=8 funcs=69 entries=3042`; emitted `.beam` verified on real OTP 28 `erl`).
-- **Elixir Broadway + Oban (`make test-broadway-oban`)**: Demand-driven GenStage pipeline (`Producer` -> 4 `Processors` -> `Batcher`, 100 events / 10 batches) + Oban job queue (delayed `send_after` jobs, backoff retries, dead-letter `discarded`).
-- **Ra / Khepri Raft Consensus (`make test-ra-raft`)**: 3-node Raft cluster with on-disk WAL (`file:*` + ETF `term_to_binary`/`binary_to_term`), leader election, quorum replication, leader kill + automatic re-election, and WAL recovery.
-- **CouchDB Document DB (`make test-couchdb`)**: Append-only `.couch` storage on `:5984`, MVCC `_rev`, `409 Conflict`, `_all_docs`, MapReduce `_view`, and full server restart disk recovery.
-- **EMQX MQTT 3.1.1 Broker (`make test-emqx-mqtt`)**: Binary MQTT 3.1.1 on `:1883` (`QoS 0/1`, `PUBACK`, `+`/`#` wildcards, `RETAIN`, 15 parallel clients).
-- **Cowboy HTTP/1.1 + RFC 6455 WebSockets (`make test-cowboy-ws`)**: Pure LLVM IR SHA-1/Base64 upgrade handshake, masked text/binary frames, Ping/Pong, and `/ws/:room` pubsub broadcast.
-- **1,000,000 Concurrent Live Processes (`make bench-1m`)**: Spawns **1,000,000** live Erlang processes simultaneously in **~559 ms** (**1.79M procs/s**, **0.56 µs/proc**), exchanges **2,000,000** ping/pong messages in **~672 ms** (**~3.0M msgs/s**), total **~1.23–1.25 s** across 4 balanced SMP schedulers / 2 NUMA nodes (`remote_alloc=0`, ~4.48 KB/live proc).
-- **RabbitMQ AMQP 0-9-1 Broker (`make test-rabbitmq`)**: Real AMQP 0-9-1 binary wire protocol on port `5672` (`direct`, `fanout`, `topic` `*`/`#` exchanges, `Basic.Consume` push delivery, `Basic.Get`, `Basic.Ack`, `Basic.Nack` requeue) + Management HTTP API on port `15672` (`/api/overview`, `/api/exchanges`, `/api/queues`, publish/get) backed by OTP 28 `supervisor`, `gen_server`, `queue.beam`, and `ets` — passing 20/20 concurrent AMQP publishers/consumers natively on `xbeam --smp 4 --numa 2`.
-- **OpenRiak Distributed KV Store (`make test-openriak`)**: 16 OTP 28 `gen_server` vnodes supervised by `openriak_sup` (`one_for_one`), per-vnode `:ets` backends, Dynamo `N=3/R=2/W=2` quorum reads/writes, vector clocks (`X-Riak-Vclock`), async read-repair, and Riak HTTP/1.1 REST API on port `8098` — passing CRUD + 20 parallel PUTs / 20 parallel GETs natively on `xbeam --smp 4 --numa 2`.
-- **Official Erlang/OTP 28 Test Suites (`make test-otp-suites`)**: **470/470 PASS** across **73 unmodified official OTP 28 suites** (46 `erts/emulator/test/*_SUITE.erl` + 27 `lib/compiler/test/*_SUITE.erl`, including `map_SUITE`, `bs_match_SUITE`, `beam_type_SUITE`, `match_SUITE`, `core_fold_SUITE`, `beam_utils_SUITE`, `beam_validator_SUITE`, `tuple_SUITE`, `binary_SUITE`, `iovec_SUITE` [13/13], `record_SUITE`, `trycatch_SUITE`, `maybe_SUITE`, and 60 more) running natively on `xbeam --smp 4 --numa 2`.
-- **Full OTP 28 Support, Real `start.boot`, Raw-TTY & Port Drivers (`make test-otp`, `t15_start_boot`, `t16_tty_ports`)**: Executes real OTP 28 `releases/28/start.boot`, lazy `-pa` loading of `stdlib`/`kernel` `.beam` modules (`gen_server.beam`, `supervisor.beam` with live `one_for_one` child auto-restart, `proc_lib.beam`, `lists.beam`, `maps.beam`, `proplists.beam`, `queue.beam`), raw-TTY `prim_tty`/`io:get_line`, legacy Port Drivers (`open_port`/`port_command`/`port_control`/`port_info`/`erl_ddll`), thread-safe `ets` & `persistent_term`, process dictionary, monitors, links, `trap_exit`, and timers — all under full JIT + 4 SMP schedulers / 2 NUMA nodes.
-- **OTP-Supervised Elixir / Phoenix Hello Web App (`make test-phoenix`)**: Real Elixir 1.19 + Phoenix (`Plug.Conn`, `Phoenix.Controller`, `Phoenix.Router`, `Phoenix.Endpoint`, `HelloWeb.Supervisor` -> `HelloWeb.StatsServer` backed by `:supervisor`, `:gen_server`, and `:ets`) compiled with `elixirc`, running 100% natively on `xbeam` with live TCP HTTP/1.1 (`GET /`, `/hello/:name`, `/api/status` with `"otp":true`, `/health`, `404`, and 20/20 concurrent requests across 4 SMP schedulers / 2 NUMA nodes).
-- **Host macOS ARM64 (`make test-host`)**: 24/24 tests pass against Erlang/OTP 28 `erl` oracle (JIT and `--no-jit`, including `t08_bug_hunt`, `t09_bug_hunt_v2`, `t14_otp_boot`, `t15_start_boot`, and `t16_tty_ports`), 4/4 schedulers active across 2 NUMA nodes, **up to 39× ARM64 JIT speedup**.
-- **Bare-Metal ARM64 HVF Unikernel (`make test-arm64`)**: Boots on `qemu-system-aarch64 -M virt -accel hvf` with 4 CPUs / 2 NUMA nodes and native ARM64 JIT.
-- **Bare-Metal x86_64 QEMU Unikernel (`make test-x86_64`)**: Boots PVH ELF64 on `qemu-system-x86_64 -M q35` with 4 CPUs / 2 NUMA nodes and native x86_64 JIT.
+## 📁 Repository Layout
 
-## Documentation
+```text
+xbeam/
+├── ir/
+│   ├── core/          # 10 .ll files: terms, bignum, loader, interp, bifs, sys_bifs, ets, crypto, regex, nif
+│   ├── runtime/       #  3 .ll files: numa, process (generational GC, ProcBin, atomics), scheduler (kqueue/epoll)
+│   ├── jit/           #  3 .ll files: jit_core, jit_arm64, jit_x86_64
+│   └── platform/      # 12 .ll + 2 .ld: macOS ARM64, Linux x86_64/ARM64, Windows x86_64, Unikernel ARM64/x86_64
+├── examples/          # 13 real-world Erlang & Elixir applications
+├── benchmarks/        # 1,000,000 concurrent live processes benchmark
+├── tests/             # Host, OTP 28 CT runner, Docker Linux, and QEMU unikernel test suites
+├── docs/ABI.md        # Complete shared LLVM 23 IR ABI specification
+├── .github/workflows/ # Multi-OS & Bare-Metal QEMU GitHub Actions CI
+├── AGENTS.md          # Project rules & architecture
+├── PROGRESS.md        # Chronological milestone & verification log (M0–M23)
+└── LICENSE            # BSD 4-Clause License
+```
 
-- [`docs/ABI.md`](docs/ABI.md) — Shared LLVM IR types, term tags, struct layouts, HAL & JIT ABIs
-- [`AGENTS.md`](AGENTS.md) — Project rules and directory structure
-- [`PROGRESS.md`](PROGRESS.md) — Chronological implementation and verification log
+---
+
+## 📄 License
+
+**xbeam** is licensed under the **BSD 4-Clause License** — see [`LICENSE`](LICENSE) for full details.
