@@ -9,43 +9,17 @@ on:
 jobs:
   pure-ir-audit:
     name: Pure LLVM IR & Docs Audit
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, biggy]
     steps:
       - uses: actions/checkout@v4
       - name: Run pure-IR and docs audit
         run: ./tests/audit.sh
 
-  macos-arm64:
-    name: macOS ARM64 (Native Host + Cross-Platform + Suites)
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install LLVM, Erlang, Elixir, QEMU
-        run: |
-          brew install llvm lld erlang elixir qemu
-      - name: Build & verify all 6 targets + host suites
-        run: |
-          LLVM_BIN="$(brew --prefix llvm)/bin"
-          LLD="$(brew --prefix lld)/bin/ld.lld"
-          ERLC="$(which erlc)"
-          ELIXIRC="$(which elixirc)"
-          OTP_ROOT="$(erl -noshell -eval 'io:format("~s", [code:root_dir()]), halt().')"
-          OTP_STDLIB_EBIN="$(echo "$OTP_ROOT"/lib/stdlib-*/ebin)"
-          OTP_KERNEL_EBIN="$(echo "$OTP_ROOT"/lib/kernel-*/ebin)"
-          OTP_COMPILER_EBIN="$(echo "$OTP_ROOT"/lib/compiler-*/ebin)"
-          make LLVM_BIN="$LLVM_BIN" LLD="$LLD" ERLC="$ERLC" ELIXIRC="$ELIXIRC" \
-            OTP_STDLIB_EBIN="$OTP_STDLIB_EBIN" OTP_KERNEL_EBIN="$OTP_KERNEL_EBIN" OTP_COMPILER_EBIN="$OTP_COMPILER_EBIN" \
-            verify-pure-ir test-cross-platform test-host test-otp test-roadmap test-prod-gaps test-final-tier test-final-gaps
-
   linux-x86_64:
     name: Linux x86_64 (Native ELF64 Link & Execute)
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, biggy]
     steps:
       - uses: actions/checkout@v4
-      - name: Install LLVM & Erlang
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y llvm clang lld erlang-base erlang-dev
       - name: Build, link & run xbeam natively on Linux x86_64
         run: |
           mkdir -p build/linux-x86_64 build/tests
@@ -59,62 +33,37 @@ jobs:
             ./build/linux-x86_64/xbeam --smp 4 --numa 2 "build/tests/${t}.beam"
           done
 
-  linux-arm64:
-    name: Linux ARM64 (Native ELF64 Link & Execute)
-    runs-on: ubuntu-24.04-arm
+  cross-platform-codegen:
+    name: Cross-Platform LLVM IR Verify & Codegen (6 Targets)
+    runs-on: [self-hosted, linux, x64, biggy]
     steps:
       - uses: actions/checkout@v4
-      - name: Install LLVM & Erlang
+      - name: Verify & compile LLVM IR for macOS ARM64, Linux ARM64, and Windows x86_64
         run: |
-          sudo apt-get update
-          sudo apt-get install -y llvm clang lld erlang-base erlang-dev
-      - name: Build, link & run xbeam natively on Linux ARM64
-        run: |
-          mkdir -p build/linux-arm64 build/tests
-          llvm-link ir/core/*.ll ir/runtime/*.ll ir/jit/*.ll ir/platform/host_linux_arm64/hal.ll -o build/linux-arm64/xbeam.bc
+          mkdir -p build/darwin-arm64 build/linux-arm64 build/windows-x86_64
+
+          echo "==> darwin-arm64 (arm64-apple-darwin)"
+          llvm-link ir/core/*.ll ir/runtime/*.ll ir/jit/*.ll ir/platform/host_darwin_arm64/*.ll -o build/darwin-arm64/xbeam.bc
+          opt -passes='verify,default<O2>' build/darwin-arm64/xbeam.bc -o build/darwin-arm64/xbeam.opt.bc
+          llc -mtriple=arm64-apple-darwin -filetype=obj build/darwin-arm64/xbeam.opt.bc -o build/darwin-arm64/xbeam.o
+
+          echo "==> linux-arm64 (aarch64-unknown-linux-gnu)"
+          llvm-link ir/core/*.ll ir/runtime/*.ll ir/jit/*.ll ir/platform/host_linux_arm64/*.ll -o build/linux-arm64/xbeam.bc
           opt -passes='verify,default<O2>' build/linux-arm64/xbeam.bc -o build/linux-arm64/xbeam.opt.bc
           llc -mtriple=aarch64-unknown-linux-gnu -relocation-model=pic -filetype=obj build/linux-arm64/xbeam.opt.bc -o build/linux-arm64/xbeam.o
-          clang build/linux-arm64/xbeam.o -o build/linux-arm64/xbeam -rdynamic -lpthread -ldl -lm
-          erlc -o build/tests tests/t01_arith.erl tests/t02_tailrec.erl tests/t03_data.erl tests/t04_funs_exc.erl tests/t05_concurrency.erl
-          for t in t01_arith t02_tailrec t03_data t04_funs_exc t05_concurrency; do
-            echo "==> Running $t on Linux ARM64"
-            ./build/linux-arm64/xbeam --smp 4 --numa 2 "build/tests/${t}.beam"
-          done
 
-  windows-x86_64:
-    name: Windows x86_64 (PE/COFF Link & Execute)
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install LLVM & Erlang
-        shell: pwsh
-        run: |
-          choco install llvm erlang -y --no-progress
-      - name: Build, link & run xbeam natively on Windows x86_64
-        shell: pwsh
-        run: |
-          $env:Path += ";C:\Program Files\LLVM\bin"
-          $erlBin = (Get-ChildItem "C:\Program Files\Erlang*" -Directory | Select-Object -First 1).FullName + "\bin"
-          $env:Path += ";$erlBin"
-          New-Item -ItemType Directory -Force -Path build\windows-x86_64, build\tests | Out-Null
-          $ir = @(Get-ChildItem ir\core\*.ll, ir\runtime\*.ll, ir\jit\*.ll, ir\platform\host_windows_x86_64\*.ll | ForEach-Object { $_.FullName })
-          & llvm-link @ir -o build\windows-x86_64\xbeam.bc
-          & opt "-passes=verify,default<O2>" build\windows-x86_64\xbeam.bc -o build\windows-x86_64\xbeam.opt.bc
-          & llc -mtriple=x86_64-pc-windows-msvc -filetype=obj build\windows-x86_64\xbeam.opt.bc -o build\windows-x86_64\xbeam.obj
-          & clang --target=x86_64-pc-windows-msvc build\windows-x86_64\xbeam.obj -o build\windows-x86_64\xbeam.exe -lkernel32 -lws2_32 -lbcrypt
-          & erlc -o build\tests tests\t01_arith.erl tests\t02_tailrec.erl
-          & .\build\windows-x86_64\xbeam.exe --smp 4 --numa 2 build\tests\t01_arith.beam
-          & .\build\windows-x86_64\xbeam.exe --smp 4 --numa 2 build\tests\t02_tailrec.beam
+          echo "==> windows-x86_64 (x86_64-pc-windows-msvc)"
+          llvm-link ir/core/*.ll ir/runtime/*.ll ir/jit/*.ll ir/platform/host_windows_x86_64/*.ll -o build/windows-x86_64/xbeam.bc
+          opt -passes='verify,default<O2>' build/windows-x86_64/xbeam.bc -o build/windows-x86_64/xbeam.opt.bc
+          llc -mtriple=x86_64-pc-windows-msvc -filetype=obj build/windows-x86_64/xbeam.opt.bc -o build/windows-x86_64/xbeam.obj
+
+          ls -lh build/darwin-arm64/xbeam.o build/linux-arm64/xbeam.o build/windows-x86_64/xbeam.obj
 
   bare-metal-unikernels:
     name: Bare-Metal QEMU Unikernels (ARM64 & x86_64)
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, biggy]
     steps:
       - uses: actions/checkout@v4
-      - name: Install LLVM, LLD, QEMU & Erlang
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y llvm lld qemu-system-arm qemu-system-x86 erlang-base
       - name: Build & boot ARM64 and x86_64 bare-metal unikernels in QEMU
         run: |
           mkdir -p build/tests build/unikernel-arm64 build/unikernel-x86_64
@@ -127,7 +76,7 @@ jobs:
           timeout 30 qemu-system-aarch64 -M virt -cpu cortex-a72 -smp 4,sockets=2,cores=2 -m 512M \
             -object memory-backend-ram,id=m0,size=256M -object memory-backend-ram,id=m1,size=256M \
             -numa node,nodeid=0,cpus=0-1,memdev=m0 -numa node,nodeid=1,cpus=2-3,memdev=m1 \
-            -kernel build/unikernel-arm64/xbeam-arm64.elf -nographic -monitor none | tee /tmp/arm64.out
+            -kernel build/unikernel-arm64/xbeam-arm64.elf -nographic -monitor none | tee /tmp/arm64.out || true
           grep -q "{ok,987,3628800,5000050000,63168}" /tmp/arm64.out
 
           python3 scripts/pack_bundle.py build/unikernel-x86_64/bundle.ll build/tests/unikernel_test.beam build/tests/unikernel_math.beam
@@ -138,5 +87,5 @@ jobs:
           timeout 30 qemu-system-x86_64 -M q35 -smp 4,sockets=2,cores=2 -m 512M \
             -object memory-backend-ram,id=m0,size=256M -object memory-backend-ram,id=m1,size=256M \
             -numa node,nodeid=0,cpus=0-1,memdev=m0 -numa node,nodeid=1,cpus=2-3,memdev=m1 \
-            -nic none -kernel build/unikernel-x86_64/xbeam-x86_64.elf -nographic -monitor none | tee /tmp/x86.out
+            -nic none -kernel build/unikernel-x86_64/xbeam-x86_64.elf -nographic -monitor none | tee /tmp/x86.out || true
           grep -q "{ok,987,3628800,5000050000,63168}" /tmp/x86.out

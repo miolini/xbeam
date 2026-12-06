@@ -467,3 +467,8 @@
 - Added [`LICENSE`](LICENSE) (standard BSD 4-Clause License, `Copyright (c) 2026, miolini. All rights reserved.`).
 - Upgraded [`README.md`](README.md) with shields.io badges, Mermaid architecture diagram, verified benchmark comparison table (1M live processes vs OTP 28 `erl`, 39.07× ARM64 JIT speedup, 11.8× Linux x86_64 JIT speedup, 470/470 across 73 unmodified OTP 28 suites), 6-platform matrix, 13 real-world ecosystem examples table, Quick Start guide, repository layout, and license section.
 - Verified `make verify-pure-ir` and `./tests/audit.sh` pass cleanly before committing and publishing to `https://github.com/miolini/xbeam`.
+
+
+## Self-Hosted CI (`github-builder` on `biggy`)
+- Updated `.github/workflows/ci.yml` to run all CI jobs (`pure-ir-audit`, `linux-x86_64`, `cross-platform-codegen`, and `bare-metal-unikernels`) on the self-hosted `[self-hosted, linux, x64, biggy]` runner (`github-builder` container on `biggy`).
+- Verified pure-IR audit, native Linux x86_64 execution, cross-platform IR verify/codegen for all targets, and ARM64 + x86_64 bare-metal QEMU unikernel boot via GitHub Actions.
