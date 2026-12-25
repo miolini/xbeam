@@ -33,7 +33,11 @@ declare ptr  @memset(ptr, i32, i64)
 @g_dns_ready       = internal global i64 0, align 8
 @g_listen_port     = internal global i16 0, align 2
 @g_tcp_isn         = internal global i32 65536, align 4
+@g_tcp_eph_port    = internal global i16 49152, align 2
 @g_ip_id           = internal global i16 1, align 2
+@g_kq_fds          = internal global [16 x i32] zeroinitializer, align 4
+@g_kq_udata        = internal global [16 x i64] zeroinitializer, align 8
+@g_kq_active       = internal global [16 x i64] zeroinitializer, align 8
 
 @g_rx_desc         = internal global ptr null, align 8
 @g_rx_avail        = internal global ptr null, align 8
@@ -931,7 +935,27 @@ handle_existing:
 proc_pkt:
   %rst_b = and i8 %flags, 4
   %is_rst = icmp ne i8 %rst_b, 0
-  br i1 %is_rst, label %on_rst, label %chk_data
+  br i1 %is_rst, label %on_rst, label %chk_synack
+
+chk_synack:
+  %cs_st_p = getelementptr [8 x i64], ptr @g_conn_state, i64 0, i64 %cslot
+  %cs_st = load i64, ptr %cs_st_p, align 8
+  %is_synsent = icmp eq i64 %cs_st, 3
+  %sa_mask = and i8 %flags, 18
+  %is_sa = icmp eq i8 %sa_mask, 18
+  %do_sa = and i1 %is_synsent, %is_sa
+  br i1 %do_sa, label %on_synack, label %chk_data
+
+on_synack:
+  %sa_smac = getelementptr i8, ptr %frame, i64 6
+  %sa_rmac = getelementptr [8 x [6 x i8]], ptr @g_conn_rmac, i64 0, i64 %cslot, i64 0
+  %sa_mc = call ptr @memcpy(ptr %sa_rmac, ptr %sa_smac, i64 6)
+  %sa_ack_p = getelementptr [8 x i32], ptr @g_conn_ack, i64 0, i64 %cslot
+  %sa_ack = add i32 %seq, 1
+  store i32 %sa_ack, ptr %sa_ack_p, align 4
+  store i64 2, ptr %cs_st_p, align 8 ; ESTABLISHED_ACCEPTED
+  call void @net_send_tcp(i64 %cslot, i8 16, ptr null, i64 0) ; ACK
+  br label %done
 
 on_rst:
   %rfp_r = getelementptr [8 x i64], ptr @g_conn_fin, i64 0, i64 %cslot
@@ -1450,8 +1474,170 @@ done:
   ret void
 }
 
+define internal i32 @vnet_parse_ipv4(ptr %s, i64 %len) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i1, %next ]
+  %oct = phi i32 [ 0, %entry ], [ %oct_n, %next ]
+  %acc = phi i32 [ 0, %entry ], [ %acc_n, %next ]
+  %dots = phi i32 [ 0, %entry ], [ %dots_n, %next ]
+  %c = icmp slt i64 %i, %len
+  br i1 %c, label %body, label %done
+body:
+  %p = getelementptr i8, ptr %s, i64 %i
+  %ch = load i8, ptr %p, align 1
+  %is_dot = icmp eq i8 %ch, 46
+  br i1 %is_dot, label %on_dot, label %chk_dig
+on_dot:
+  %d_ok = icmp slt i32 %dots, 3
+  %o_ok = icmp ule i32 %oct, 255
+  %ok1 = and i1 %d_ok, %o_ok
+  br i1 %ok1, label %push_oct, label %fail
+push_oct:
+  %sh1 = shl i32 %acc, 8
+  %acc1 = or i32 %sh1, %oct
+  %dots1 = add i32 %dots, 1
+  br label %next
+chk_dig:
+  %ge0 = icmp uge i8 %ch, 48
+  %le9 = icmp ule i8 %ch, 57
+  %is_d = and i1 %ge0, %le9
+  br i1 %is_d, label %add_dig, label %fail
+add_dig:
+  %dv = sub i8 %ch, 48
+  %dv32 = zext i8 %dv to i32
+  %o10 = mul i32 %oct, 10
+  %oct1 = add i32 %o10, %dv32
+  br label %next
+next:
+  %oct_n = phi i32 [ 0, %push_oct ], [ %oct1, %add_dig ]
+  %acc_n = phi i32 [ %acc1, %push_oct ], [ %acc, %add_dig ]
+  %dots_n = phi i32 [ %dots1, %push_oct ], [ %dots, %add_dig ]
+  %i1 = add i64 %i, 1
+  br label %loop
+done:
+  %d3 = icmp eq i32 %dots, 3
+  %of_ok = icmp ule i32 %oct, 255
+  %all_ok = and i1 %d3, %of_ok
+  br i1 %all_ok, label %ret_ip, label %fail
+ret_ip:
+  %shf = shl i32 %acc, 8
+  %ip = or i32 %shf, %oct
+  ret i32 %ip
+fail:
+  ret i32 0
+}
+
 define i32 @hal_tcp_connect(ptr %host, i64 %host_len, i32 %port) {
 entry:
+  %b1 = icmp sle i32 %port, 0
+  %b2 = icmp sgt i32 %port, 65535
+  %b3 = icmp eq ptr %host, null
+  %ba = or i1 %b1, %b2
+  %bad = or i1 %ba, %b3
+  br i1 %bad, label %fail, label %resolve
+
+resolve:
+  %ip_lit = call i32 @vnet_parse_ipv4(ptr %host, i64 %host_len)
+  %has_lit = icmp ne i32 %ip_lit, 0
+  br i1 %has_lit, label %got_ip, label %resolve_dns
+
+resolve_dns:
+  %ip_dns = call i32 @vnet_dns_resolve(ptr %host, i64 %host_len)
+  br label %got_ip
+
+got_ip:
+  %rip = phi i32 [ %ip_lit, %resolve ], [ %ip_dns, %resolve_dns ]
+  %no_ip = icmp eq i32 %rip, 0
+  br i1 %no_ip, label %fail, label %do_init
+
+do_init:
+  call void @net_lock()
+  %ok = call i1 @vnet_init_locked()
+  br i1 %ok, label %alloc_slot, label %unlock_fail
+
+alloc_slot:
+  %slot = call i64 @net_alloc_conn()
+  %got_s = icmp sge i64 %slot, 0
+  br i1 %got_s, label %setup_syn, label %unlock_fail
+
+setup_syn:
+  %sp = getelementptr [8 x i64], ptr @g_conn_state, i64 0, i64 %slot
+  store i64 3, ptr %sp, align 8 ; SYN_SENT
+  %rmac_p = getelementptr [8 x [6 x i8]], ptr @g_conn_rmac, i64 0, i64 %slot, i64 0
+  ; Broadcast/SLIRP gateway MAC (updated from SYN+ACK source MAC on reply)
+  %rm_set = call ptr @memset(ptr %rmac_p, i32 255, i64 6)
+  %rip_p = getelementptr [8 x i32], ptr @g_conn_rip, i64 0, i64 %slot
+  %rport_p = getelementptr [8 x i16], ptr @g_conn_rport, i64 0, i64 %slot
+  %lport_p = getelementptr [8 x i16], ptr @g_conn_lport, i64 0, i64 %slot
+  %ep0 = load i16, ptr @g_tcp_eph_port, align 2
+  %ep1 = add i16 %ep0, 1
+  %ep_lo = icmp ult i16 %ep1, 49152
+  %ep_next = select i1 %ep_lo, i16 49152, i16 %ep1
+  store i16 %ep_next, ptr @g_tcp_eph_port, align 2
+  %rp16 = trunc i32 %port to i16
+  store i32 %rip, ptr %rip_p, align 4
+  store i16 %rp16, ptr %rport_p, align 2
+  store i16 %ep0, ptr %lport_p, align 2
+  %isn = load i32, ptr @g_tcp_isn, align 4
+  %isn2 = add i32 %isn, 4096
+  store i32 %isn2, ptr @g_tcp_isn, align 4
+  %cseq_p = getelementptr [8 x i32], ptr @g_conn_seq, i64 0, i64 %slot
+  %cack_p = getelementptr [8 x i32], ptr @g_conn_ack, i64 0, i64 %slot
+  store i32 %isn, ptr %cseq_p, align 4
+  store i32 0, ptr %cack_p, align 4
+  %rh_p = getelementptr [8 x i64], ptr @g_conn_rx_head, i64 0, i64 %slot
+  %rt_p = getelementptr [8 x i64], ptr @g_conn_rx_tail, i64 0, i64 %slot
+  %rf_p = getelementptr [8 x i64], ptr @g_conn_fin, i64 0, i64 %slot
+  store i64 0, ptr %rh_p, align 8
+  store i64 0, ptr %rt_p, align 8
+  store i64 0, ptr %rf_p, align 8
+  ; Send SYN (0x02) and advance seq by 1
+  call void @net_send_tcp(i64 %slot, i8 2, ptr null, i64 0)
+  %seq1 = add i32 %isn, 1
+  store i32 %seq1, ptr %cseq_p, align 4
+  %t0 = call i64 @hal_time_ns()
+  %dl = add i64 %t0, 2000000000 ; 2s connect timeout
+  br label %wait_sa
+
+wait_sa:
+  call void @net_poll_locked()
+  %st_now = load i64, ptr %sp, align 8
+  %est = icmp eq i64 %st_now, 2
+  br i1 %est, label %connected, label %chk_rst
+
+chk_rst:
+  %fin_now = load i64, ptr %rf_p, align 8
+  %got_rst = icmp ne i64 %fin_now, 0
+  br i1 %got_rst, label %abort_conn, label %chk_to
+
+chk_to:
+  %now = call i64 @hal_time_ns()
+  %exp = icmp uge i64 %now, %dl
+  br i1 %exp, label %abort_conn, label %yield_wait
+
+yield_wait:
+  call void @net_unlock()
+  call void @hal_yield()
+  call void @net_lock()
+  br label %wait_sa
+
+connected:
+  call void @net_unlock()
+  %fd64 = add i64 %slot, 1
+  %fd32 = trunc i64 %fd64 to i32
+  ret i32 %fd32
+
+abort_conn:
+  store i64 0, ptr %sp, align 8
+  br label %unlock_fail
+
+unlock_fail:
+  call void @net_unlock()
+  br label %fail
+
+fail:
   ret i32 -1
 }
 
@@ -1906,24 +2092,219 @@ ret0:
   ret i32 0
 }
 
-; kqueue & dynamic NIF loader stubs for bare-metal x86_64 unikernel
+; VirtIO-Net-backed kqueue event poller for bare-metal x86_64 unikernel
 define i32 @hal_kq_create() {
 entry:
-  ret i32 -1
+  ret i32 1
 }
 
 define i32 @hal_kq_watch_read(i32 %kq, i32 %fd, i64 %udata) {
 entry:
+  call void @net_lock()
+  br label %find_existing
+
+find_existing:
+  %i = phi i64 [ 0, %entry ], [ %i1, %fe_next ]
+  %c = icmp slt i64 %i, 16
+  br i1 %c, label %fe_body, label %find_free
+
+fe_body:
+  %ap = getelementptr [16 x i64], ptr @g_kq_active, i64 0, i64 %i
+  %av = load i64, ptr %ap, align 8
+  %act = icmp ne i64 %av, 0
+  br i1 %act, label %fe_chk_fd, label %fe_next
+
+fe_chk_fd:
+  %fp = getelementptr [16 x i32], ptr @g_kq_fds, i64 0, i64 %i
+  %fv = load i32, ptr %fp, align 4
+  %eq = icmp eq i32 %fv, %fd
+  br i1 %eq, label %update_slot, label %fe_next
+
+fe_next:
+  %i1 = add i64 %i, 1
+  br label %find_existing
+
+find_free:
+  %j = phi i64 [ 0, %find_existing ], [ %j1, %ff_next ]
+  %jc = icmp slt i64 %j, 16
+  br i1 %jc, label %ff_body, label %full
+
+ff_body:
+  %jap = getelementptr [16 x i64], ptr @g_kq_active, i64 0, i64 %j
+  %jav = load i64, ptr %jap, align 8
+  %free = icmp eq i64 %jav, 0
+  br i1 %free, label %store_slot, label %ff_next
+
+ff_next:
+  %j1 = add i64 %j, 1
+  br label %find_free
+
+update_slot:
+  %up = getelementptr [16 x i64], ptr @g_kq_udata, i64 0, i64 %i
+  store i64 %udata, ptr %up, align 8
+  call void @net_unlock()
+  ret i32 0
+
+store_slot:
+  %sfp = getelementptr [16 x i32], ptr @g_kq_fds, i64 0, i64 %j
+  %sup = getelementptr [16 x i64], ptr @g_kq_udata, i64 0, i64 %j
+  store i32 %fd, ptr %sfp, align 4
+  store i64 %udata, ptr %sup, align 8
+  store i64 1, ptr %jap, align 8
+  call void @net_unlock()
+  ret i32 0
+
+full:
+  call void @net_unlock()
   ret i32 -1
 }
 
 define i32 @hal_kq_unwatch(i32 %kq, i32 %fd) {
 entry:
-  ret i32 -1
+  call void @net_lock()
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i1, %next ]
+  %c = icmp slt i64 %i, 16
+  br i1 %c, label %body, label %done
+
+body:
+  %ap = getelementptr [16 x i64], ptr @g_kq_active, i64 0, i64 %i
+  %av = load i64, ptr %ap, align 8
+  %act = icmp ne i64 %av, 0
+  br i1 %act, label %chk_fd, label %next
+
+chk_fd:
+  %fp = getelementptr [16 x i32], ptr @g_kq_fds, i64 0, i64 %i
+  %fv = load i32, ptr %fp, align 4
+  %eq = icmp eq i32 %fv, %fd
+  br i1 %eq, label %clear, label %next
+
+clear:
+  store i64 0, ptr %ap, align 8
+  br label %next
+
+next:
+  %i1 = add i64 %i, 1
+  br label %loop
+
+done:
+  call void @net_unlock()
+  ret i32 0
 }
 
 define i64 @hal_kq_poll(i32 %kq, ptr %out_fds, ptr %out_udata, i64 %max_ev, i32 %timeout_ms) {
 entry:
+  %bad = icmp sle i64 %max_ev, 0
+  br i1 %bad, label %ret0, label %start
+
+start:
+  %t0 = call i64 @hal_time_ns()
+  %to64 = sext i32 %timeout_ms to i64
+  %has_to = icmp sgt i64 %to64, 0
+  %to_ns = mul i64 %to64, 1000000
+  %dl = add i64 %t0, %to_ns
+  br label %poll_round
+
+poll_round:
+  call void @net_lock()
+  call void @net_poll_locked()
+  br label %scan
+
+scan:
+  %i = phi i64 [ 0, %poll_round ], [ %i1, %scan_next ]
+  %cnt = phi i64 [ 0, %poll_round ], [ %cnt_next, %scan_next ]
+  %more_i = icmp slt i64 %i, 16
+  %more_c = icmp slt i64 %cnt, %max_ev
+  %go = and i1 %more_i, %more_c
+  br i1 %go, label %scan_body, label %scan_done
+
+scan_body:
+  %ap = getelementptr [16 x i64], ptr @g_kq_active, i64 0, i64 %i
+  %av = load i64, ptr %ap, align 8
+  %act = icmp ne i64 %av, 0
+  br i1 %act, label %chk_ready, label %scan_skip
+
+chk_ready:
+  %fp = getelementptr [16 x i32], ptr @g_kq_fds, i64 0, i64 %i
+  %fd = load i32, ptr %fp, align 4
+  %is_listen = icmp eq i32 %fd, 0
+  br i1 %is_listen, label %chk_listen, label %chk_tcp
+
+chk_listen:
+  %ls = call i64 @find_unaccepted_locked()
+  %l_rdy = icmp sge i64 %ls, 0
+  br i1 %l_rdy, label %emit_ev, label %scan_skip
+
+chk_tcp:
+  %ge1 = icmp sge i32 %fd, 1
+  %le8 = icmp sle i32 %fd, 8
+  %is_t = and i1 %ge1, %le8
+  br i1 %is_t, label %chk_tcp_buf, label %chk_udp
+
+chk_tcp_buf:
+  %fd64 = zext i32 %fd to i64
+  %slot = sub i64 %fd64, 1
+  %rhp = getelementptr [8 x i64], ptr @g_conn_rx_head, i64 0, i64 %slot
+  %rtp = getelementptr [8 x i64], ptr @g_conn_rx_tail, i64 0, i64 %slot
+  %rfp = getelementptr [8 x i64], ptr @g_conn_fin, i64 0, i64 %slot
+  %rh = load i64, ptr %rhp, align 8
+  %rt = load i64, ptr %rtp, align 8
+  %rf = load i64, ptr %rfp, align 8
+  %has_d = icmp slt i64 %rh, %rt
+  %has_f = icmp ne i64 %rf, 0
+  %t_rdy = or i1 %has_d, %has_f
+  br i1 %t_rdy, label %emit_ev, label %scan_skip
+
+chk_udp:
+  %is_u = icmp eq i32 %fd, 10
+  br i1 %is_u, label %chk_udp_rdy, label %scan_skip
+
+chk_udp_rdy:
+  %ur = load i64, ptr @g_udp_rx_ready, align 8
+  %u_rdy = icmp ne i64 %ur, 0
+  br i1 %u_rdy, label %emit_ev, label %scan_skip
+
+emit_ev:
+  %up = getelementptr [16 x i64], ptr @g_kq_udata, i64 0, i64 %i
+  %ud = load i64, ptr %up, align 8
+  %ofp = getelementptr i32, ptr %out_fds, i64 %cnt
+  %oup = getelementptr i64, ptr %out_udata, i64 %cnt
+  store i32 %fd, ptr %ofp, align 4
+  store i64 %ud, ptr %oup, align 8
+  %cnt1 = add i64 %cnt, 1
+  br label %scan_next
+
+scan_skip:
+  br label %scan_next
+
+scan_next:
+  %cnt_next = phi i64 [ %cnt1, %emit_ev ], [ %cnt, %scan_skip ]
+  %i1 = add i64 %i, 1
+  br label %scan
+
+scan_done:
+  call void @net_unlock()
+  %got_any = icmp sgt i64 %cnt, 0
+  br i1 %got_any, label %ret_cnt, label %chk_wait
+
+chk_wait:
+  br i1 %has_to, label %chk_exp, label %ret0
+
+chk_exp:
+  %now = call i64 @hal_time_ns()
+  %exp = icmp uge i64 %now, %dl
+  br i1 %exp, label %ret0, label %do_yield
+
+do_yield:
+  call void @hal_yield()
+  br label %poll_round
+
+ret_cnt:
+  ret i64 %cnt
+
+ret0:
   ret i64 0
 }
 

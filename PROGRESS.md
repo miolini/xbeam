@@ -472,3 +472,18 @@
 ## Self-Hosted CI (`github-builder` on `biggy`)
 - Updated `.github/workflows/ci.yml` to run all CI jobs (`pure-ir-audit`, `linux-x86_64`, `cross-platform-codegen`, and `bare-metal-unikernels`) on the self-hosted `[self-hosted, linux, x64, biggy]` runner (`github-builder` container on `biggy`).
 - Verified pure-IR audit, native Linux x86_64 execution, cross-platform IR verify/codegen for all targets, and ARM64 + x86_64 bare-metal QEMU unikernel boot via GitHub Actions.
+
+
+## 2026-12-25 — Milestone 24: 100% JIT Opcode Parity (125/125 on ARM64 & x86_64), Unikernel Active TCP & Event Poller, Expanded CI
+- **100% JIT Opcode Parity (`ir/jit/{jit_core,jit_arm64,jit_x86_64}.ll`, `ir/core/interp.ll`)**:
+  - Closed all 27 remaining opcode gaps between `interp.ll` (125 opcodes) and both native JIT compilers (`jit_arm64.ll` & `jit_x86_64.ll`: 98 -> **125/125 opcodes**): `allocate_zero`, `allocate_heap_zero`, `init`, `on_load`, `recv_mark`, `recv_set`, `nif_start`, `apply`, `apply_last`, `gc_bif3`, `build_stacktrace`, `raw_raise`, `badrecord`, `update_record`, and all 13 binary matching/construction opcodes (`bs_get_binary2`, `bs_skip_bits2`, `bs_test_tail2`, `bs_test_unit`, `bs_match_string`, `bs_init_writable`, `bs_get_tail`, `bs_start_match3`, `bs_get_position`, `bs_set_position`, `bs_start_match4`, `bs_create_bin`, `bs_match`) via single-instruction bytecode bridge `@beam_interp_exec_one` + recursive `@jit_skip_op_or_list`.
+  - Added `erlang:apply/2,3`, `erlang:hibernate/3`, and dynamic `@nif_dispatch` override support to `@jit_helper_call_mfa`.
+  - Fixed three latent JIT/interop bugs uncovered by JIT-compiling real OTP 28 `gen_server`/`supervisor`/`proc_lib`: `@jit_helper_send` now uses `@bif_send_impl` (supporting process aliases `[alias|Ref]`, registered names, and remote tuples); `@beam_call_fun_sync` now validates `badfun`/`badarity` and dispatches external export funs (`fun M:F/A`); `@beam_call_fun_sync` and `@beam_call_mfa_sync` resume via `@beam_exec_slice` instead of `@beam_interp_fallback`.
+- **Bare-Metal Unikernel Networking (`ir/platform/unikernel_{arm64,x86_64}/virtio_net.ll`)**:
+  - Implemented real active-open TCP client `@hal_tcp_connect` (`SYN` -> `SYN+ACK` -> `ACK`, with IPv4 literal parser `@vnet_parse_ipv4` + DNS fallback `@vnet_dns_resolve`) and VirtIO-Net-backed `@hal_kq_create`/`@hal_kq_watch_read`/`@hal_kq_unwatch`/`@hal_kq_poll` across both ARM64 and x86_64 unikernels.
+- **Tests & CI (`tests/t17_jit_full_parity.erl`, `tests/run_host_tests.sh`, `.github/workflows/ci.yml`)**:
+  - Added `tests/t17_jit_full_parity.erl` verifying all newly JIT-compiled opcodes, alias sends, and export fun calls compile with `mods=1` and match OTP 28 `erl` oracle in both JIT and `--no-jit`.
+  - Expanded `.github/workflows/ci.yml` `linux-x86_64` job to run 13 test suites (`t01`..`t17`) and assert native `arch=x86_64 mods=1` JIT execution on `t17_jit_full_parity`.
+- **Verified**:
+  - `./tests/audit.sh` & `make verify-pure-ir`: **PASS** (28 `.ll` + 2 `.ld`, 0 forbidden files).
+  - `make test-host` (**26/26 PASS**), `make test-otp` (**PASS** with real OTP 28 `gen_server`/`supervisor` running in ARM64 JIT, `mods=8 funcs=198`), `make test-roadmap`, `make test-prod-gaps`, `make test-final-tier`, `make test-final-gaps`, `make test-cross-platform` (**6/6 PASS**), `make test-arm64`, `make test-x86_64`, `make test-unikernel-net`, `make test-unikernel-blk`: **ALL PASS**.

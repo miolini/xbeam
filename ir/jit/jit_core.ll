@@ -138,15 +138,21 @@ declare i64  @atom_intern(ptr, i64)
 @.jit_str_badmap = private unnamed_addr constant [6 x i8] c"badmap"
 @.jit_str_badkey = private unnamed_addr constant [6 x i8] c"badkey"
 @.jit_str_try_clause = private unnamed_addr constant [10 x i8] c"try_clause"
+@.jit_str_apply = private unnamed_addr constant [5 x i8] c"apply"
+@.jit_str_hibernate = private unnamed_addr constant [9 x i8] c"hibernate"
 
 declare ptr  @atom_name(i64, ptr)
 declare ptr  @beam_find_export(i64, i64, i64)
 declare ptr  @beam_module_for_ip(ptr)
 declare ptr  @heap_alloc(ptr, i64)
 declare i64  @gc_collect(ptr, i64, i64)
+declare i64  @gc_reclaim_copy(ptr, i64, i64)
 declare i64  @beam_exec_slice(ptr)
 declare i64  @beam_interp_fallback(ptr)
+declare i64  @beam_interp_exec_one(ptr, ptr, ptr, ptr)
 declare i64  @bif_dispatch(ptr, i64, i64, i64)
+declare i64  @bif_is_native_override(i64, i64, i64)
+declare i64  @nif_dispatch(ptr, i64, i64, i64, ptr)
 declare i64  @term_compare(i64, i64)
 declare i64  @term_eq_exact(i64, i64)
 declare i64  @term_map_get(i64, i64, ptr)
@@ -154,6 +160,7 @@ declare i64  @term_map_put(ptr, i64, i64, i64)
 declare i64  @beam_call_fun_sync(ptr, i64, i64, ptr)
 declare i64  @hal_time_ns()
 declare i64  @proc_send(i64, i64)
+declare i64  @bif_send_impl(ptr, i64, i64)
 
 declare i64  @jit_arm64_compile_module(ptr)
 declare i64  @jit_x86_64_compile_module(ptr)
@@ -1342,8 +1349,283 @@ load_imp:
   %f_ptr = getelementptr %struct.Import, ptr %imp, i64 0, i32 1
   %m = load i64, ptr %m_ptr, align 8
   %f = load i64, ptr %f_ptr, align 8
+  %rc = call i64 @jit_helper_call_mfa(ptr %proc, ptr %mod, i64 %m, i64 %f, i64 %arity, ptr %ret_bc_ip)
+  ret i64 %rc
 
-  %exp = call ptr @jit_helper_resolve_import(ptr %mod, i64 %import_idx)
+ret_exit:
+  ret i64 3
+}
+
+; Dynamic apply/apply_last helper (opcodes 112, 113): x[arity]=Mod, x[arity+1]=Fun
+define i64 @jit_helper_apply(ptr %proc, ptr %mod, i64 %arity, ptr %ret_bc_ip) {
+entry:
+  %fidx = add i64 %arity, 1
+  %mp = getelementptr %struct.Process, ptr %proc, i64 0, i32 30, i64 %arity
+  %fp = getelementptr %struct.Process, ptr %proc, i64 0, i32 30, i64 %fidx
+  %m = load i64, ptr %mp, align 8
+  %f = load i64, ptr %fp, align 8
+  %mt = and i64 %m, 63
+  %ft = and i64 %f, 63
+  %mok = icmp eq i64 %mt, 11
+  %fok = icmp eq i64 %ft, 11
+  %ok = and i1 %mok, %fok
+  br i1 %ok, label %do_call, label %badarg
+
+badarg:
+  %ec_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 16
+  %er_p = getelementptr %struct.Process, ptr %proc, i64 0, i32 17
+  store i64 203, ptr %ec_p, align 8 ; 'error'
+  store i64 331, ptr %er_p, align 8 ; 'badarg'
+  ret i64 3
+
+do_call:
+  %rc = call i64 @jit_helper_call_mfa(ptr %proc, ptr %mod, i64 %m, i64 %f, i64 %arity, ptr %ret_bc_ip)
+  ret i64 %rc
+}
+
+define internal i1 @jit_streq(ptr %a, i64 %al, ptr %b, i64 %bl) {
+entry:
+  %eq_l = icmp eq i64 %al, %bl
+  br i1 %eq_l, label %loop, label %ret_f
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i1, %next ]
+  %c = icmp slt i64 %i, %al
+  br i1 %c, label %body, label %ret_t
+body:
+  %pa = getelementptr i8, ptr %a, i64 %i
+  %pb = getelementptr i8, ptr %b, i64 %i
+  %va = load i8, ptr %pa, align 1
+  %vb = load i8, ptr %pb, align 1
+  %eq = icmp eq i8 %va, %vb
+  br i1 %eq, label %next, label %ret_f
+next:
+  %i1 = add i64 %i, 1
+  br label %loop
+ret_t:
+  ret i1 true
+ret_f:
+  ret i1 false
+}
+
+define internal i64 @jit_helper_call_mfa(ptr %proc, ptr %mod, i64 %m, i64 %f, i64 %arity, ptr %ret_bc_ip) {
+entry:
+  ; 1. Intercept erlang:apply/2, erlang:apply/3, and erlang:hibernate/3
+  %is_erl = icmp eq i64 %m, 1291
+  %is_ar2 = icmp eq i64 %arity, 2
+  %is_ar3 = icmp eq i64 %arity, 3
+  %is_ar23 = or i1 %is_ar2, %is_ar3
+  %chk_sp = and i1 %is_erl, %is_ar23
+  br i1 %chk_sp, label %chk_sp_name, label %chk_nif
+
+chk_sp_name:
+  %sp_nl = alloca i64, align 8
+  %sp_fn = call ptr @atom_name(i64 %f, ptr %sp_nl)
+  %sp_fl = load i64, ptr %sp_nl, align 8
+  %is_ap = call i1 @jit_streq(ptr %sp_fn, i64 %sp_fl, ptr @.jit_str_apply, i64 5)
+  br i1 %is_ap, label %do_sp_apply, label %chk_sp_hib
+
+do_sp_apply:
+  br i1 %is_ar2, label %do_apply2, label %do_apply3
+
+do_apply2:
+  %a2_arr = alloca [16 x i64], align 8
+  %a2_x0p = getelementptr %struct.Process, ptr %proc, i64 0, i32 30, i64 0
+  %a2_x1p = getelementptr %struct.Process, ptr %proc, i64 0, i32 30, i64 1
+  %a2_fun = load i64, ptr %a2_x0p, align 8
+  %a2_lst = load i64, ptr %a2_x1p, align 8
+  br label %a2_uloop
+a2_uloop:
+  %a2_c = phi i64 [ %a2_lst, %do_apply2 ], [ %a2_tl, %a2_ustore ]
+  %a2_n = phi i64 [ 0, %do_apply2 ], [ %a2_n1, %a2_ustore ]
+  %a2_pt = and i64 %a2_c, 3
+  %a2_isl = icmp eq i64 %a2_pt, 1
+  br i1 %a2_isl, label %a2_ustep, label %a2_chk_nil
+a2_ustep:
+  %a2_la = and i64 %a2_c, -4
+  %a2_lp = inttoptr i64 %a2_la to ptr
+  %a2_hd = load i64, ptr %a2_lp, align 8
+  %a2_tlp = getelementptr i64, ptr %a2_lp, i64 1
+  %a2_tl = load i64, ptr %a2_tlp, align 8
+  %a2_okn = icmp slt i64 %a2_n, 16
+  br i1 %a2_okn, label %a2_ustore, label %sp_badarg
+a2_ustore:
+  %a2_dp = getelementptr [16 x i64], ptr %a2_arr, i64 0, i64 %a2_n
+  store i64 %a2_hd, ptr %a2_dp, align 8
+  %a2_n1 = add i64 %a2_n, 1
+  br label %a2_uloop
+a2_chk_nil:
+  %a2_nil = icmp eq i64 %a2_c, 59
+  br i1 %a2_nil, label %a2_cloop, label %sp_badarg
+a2_cloop:
+  %a2_i = phi i64 [ 0, %a2_chk_nil ], [ %a2_i1, %a2_cbody ]
+  %a2_cc = icmp slt i64 %a2_i, %a2_n
+  br i1 %a2_cc, label %a2_cbody, label %a2_call
+a2_cbody:
+  %a2_sp = getelementptr [16 x i64], ptr %a2_arr, i64 0, i64 %a2_i
+  %a2_sv = load i64, ptr %a2_sp, align 8
+  %a2_xp = getelementptr %struct.Process, ptr %proc, i64 0, i32 30, i64 %a2_i
+  store i64 %a2_sv, ptr %a2_xp, align 8
+  %a2_i1 = add i64 %a2_i, 1
+  br label %a2_cloop
+a2_call:
+  %a2_r = call i64 @jit_helper_call_fun(ptr %proc, i64 %a2_fun, i64 %a2_n)
+  %a2_exc = icmp eq i64 %a2_r, 0
+  br i1 %a2_exc, label %ret_exit, label %ret_ok
+
+do_apply3:
+  %a3_arr = alloca [16 x i64], align 8
+  %a3_x0p = getelementptr %struct.Process, ptr %proc, i64 0, i32 30, i64 0
+  %a3_x1p = getelementptr %struct.Process, ptr %proc, i64 0, i32 30, i64 1
+  %a3_x2p = getelementptr %struct.Process, ptr %proc, i64 0, i32 30, i64 2
+  %a3_m = load i64, ptr %a3_x0p, align 8
+  %a3_f = load i64, ptr %a3_x1p, align 8
+  %a3_lst = load i64, ptr %a3_x2p, align 8
+  %a3_mt = and i64 %a3_m, 63
+  %a3_ft = and i64 %a3_f, 63
+  %a3_mok = icmp eq i64 %a3_mt, 11
+  %a3_fok = icmp eq i64 %a3_ft, 11
+  %a3_mfok = and i1 %a3_mok, %a3_fok
+  br i1 %a3_mfok, label %a3_uloop, label %sp_badarg
+a3_uloop:
+  %a3_c = phi i64 [ %a3_lst, %do_apply3 ], [ %a3_tl, %a3_ustore ]
+  %a3_n = phi i64 [ 0, %do_apply3 ], [ %a3_n1, %a3_ustore ]
+  %a3_pt = and i64 %a3_c, 3
+  %a3_isl = icmp eq i64 %a3_pt, 1
+  br i1 %a3_isl, label %a3_ustep, label %a3_chk_nil
+a3_ustep:
+  %a3_la = and i64 %a3_c, -4
+  %a3_lp = inttoptr i64 %a3_la to ptr
+  %a3_hd = load i64, ptr %a3_lp, align 8
+  %a3_tlp = getelementptr i64, ptr %a3_lp, i64 1
+  %a3_tl = load i64, ptr %a3_tlp, align 8
+  %a3_okn = icmp slt i64 %a3_n, 16
+  br i1 %a3_okn, label %a3_ustore, label %sp_badarg
+a3_ustore:
+  %a3_dp = getelementptr [16 x i64], ptr %a3_arr, i64 0, i64 %a3_n
+  store i64 %a3_hd, ptr %a3_dp, align 8
+  %a3_n1 = add i64 %a3_n, 1
+  br label %a3_uloop
+a3_chk_nil:
+  %a3_nil = icmp eq i64 %a3_c, 59
+  br i1 %a3_nil, label %a3_cloop, label %sp_badarg
+a3_cloop:
+  %a3_i = phi i64 [ 0, %a3_chk_nil ], [ %a3_i1, %a3_cbody ]
+  %a3_cc = icmp slt i64 %a3_i, %a3_n
+  br i1 %a3_cc, label %a3_cbody, label %a3_call
+a3_cbody:
+  %a3_sp = getelementptr [16 x i64], ptr %a3_arr, i64 0, i64 %a3_i
+  %a3_sv = load i64, ptr %a3_sp, align 8
+  %a3_xp = getelementptr %struct.Process, ptr %proc, i64 0, i32 30, i64 %a3_i
+  store i64 %a3_sv, ptr %a3_xp, align 8
+  %a3_i1 = add i64 %a3_i, 1
+  br label %a3_cloop
+a3_call:
+  %a3_rc = call i64 @jit_helper_call_mfa(ptr %proc, ptr %mod, i64 %a3_m, i64 %a3_f, i64 %a3_n, ptr %ret_bc_ip)
+  ret i64 %a3_rc
+
+chk_sp_hib:
+  %is_hib = call i1 @jit_streq(ptr %sp_fn, i64 %sp_fl, ptr @.jit_str_hibernate, i64 9)
+  %hib_ok = and i1 %is_hib, %is_ar3
+  br i1 %hib_ok, label %do_hib3, label %chk_nif
+
+do_hib3:
+  %hb_x0p = getelementptr %struct.Process, ptr %proc, i64 0, i32 30, i64 0
+  %hb_x1p = getelementptr %struct.Process, ptr %proc, i64 0, i32 30, i64 1
+  %hb_x2p = getelementptr %struct.Process, ptr %proc, i64 0, i32 30, i64 2
+  %hb_m = load i64, ptr %hb_x0p, align 8
+  %hb_f = load i64, ptr %hb_x1p, align 8
+  %hb_lst = load i64, ptr %hb_x2p, align 8
+  %hb_mt = and i64 %hb_m, 63
+  %hb_ft = and i64 %hb_f, 63
+  %hb_mok = icmp eq i64 %hb_mt, 11
+  %hb_fok = icmp eq i64 %hb_ft, 11
+  %hb_mfok = and i1 %hb_mok, %hb_fok
+  br i1 %hb_mfok, label %hb_uloop, label %sp_badarg
+hb_uloop:
+  %hb_c = phi i64 [ %hb_lst, %do_hib3 ], [ %hb_tl, %hb_ubody ]
+  %hb_n = phi i64 [ 0, %do_hib3 ], [ %hb_n1, %hb_ubody ]
+  %hb_pt = and i64 %hb_c, 3
+  %hb_isl = icmp eq i64 %hb_pt, 1
+  %hb_rm = icmp slt i64 %hb_n, 255
+  %hb_go = and i1 %hb_isl, %hb_rm
+  br i1 %hb_go, label %hb_ubody, label %hb_uchk
+hb_ubody:
+  %hb_la = and i64 %hb_c, -4
+  %hb_lp = inttoptr i64 %hb_la to ptr
+  %hb_hd = load i64, ptr %hb_lp, align 8
+  %hb_tlp = getelementptr i64, ptr %hb_lp, i64 1
+  %hb_tl = load i64, ptr %hb_tlp, align 8
+  %hb_xp = getelementptr %struct.Process, ptr %proc, i64 0, i32 30, i64 %hb_n
+  store i64 %hb_hd, ptr %hb_xp, align 8
+  %hb_n1 = add i64 %hb_n, 1
+  br label %hb_uloop
+hb_uchk:
+  %hb_nil = icmp eq i64 %hb_c, 59
+  br i1 %hb_nil, label %hb_udone, label %sp_badarg
+hb_udone:
+  %hb_exp = call ptr @beam_find_export(i64 %hb_m, i64 %hb_f, i64 %hb_n)
+  %hb_has = icmp ne ptr %hb_exp, null
+  br i1 %hb_has, label %hb_sleep, label %chk_nif
+hb_sleep:
+  %hb_stp = getelementptr %struct.Process, ptr %proc, i64 0, i32 6
+  %hb_hep = getelementptr %struct.Process, ptr %proc, i64 0, i32 7
+  %hb_cpp = getelementptr %struct.Process, ptr %proc, i64 0, i32 12
+  %hb_ipp = getelementptr %struct.Process, ptr %proc, i64 0, i32 13
+  %hb_mdp = getelementptr %struct.Process, ptr %proc, i64 0, i32 14
+  %hb_arp = getelementptr %struct.Process, ptr %proc, i64 0, i32 15
+  %hb_he = load ptr, ptr %hb_hep, align 8
+  store ptr %hb_he, ptr %hb_stp, align 8
+  store ptr null, ptr %hb_cpp, align 8
+  %hb_gc = call i64 @gc_reclaim_copy(ptr %proc, i64 %hb_n, i64 0)
+  %hb_emp = getelementptr %struct.Export, ptr %hb_exp, i64 0, i32 4
+  %hb_ecp = getelementptr %struct.Export, ptr %hb_exp, i64 0, i32 5
+  %hb_em = load ptr, ptr %hb_emp, align 8
+  %hb_ec = load ptr, ptr %hb_ecp, align 8
+  store ptr %hb_em, ptr %hb_mdp, align 8
+  store ptr %hb_ec, ptr %hb_ipp, align 8
+  store i64 %hb_n, ptr %hb_arp, align 8
+  %hb_mbp = getelementptr %struct.Process, ptr %proc, i64 0, i32 19
+  %hb_mb = load ptr, ptr %hb_mbp, align 8
+  %hb_hasm = icmp ne ptr %hb_mb, null
+  br i1 %hb_hasm, label %hb_run_now, label %hb_ret_wait
+hb_run_now:
+  ret i64 1 ; YIELD -> scheduler resumes at hb_ec immediately
+hb_ret_wait:
+  ret i64 2 ; WAIT -> scheduler parks until message arrives
+
+sp_badarg:
+  %sp_ecp = getelementptr %struct.Process, ptr %proc, i64 0, i32 16
+  %sp_erp = getelementptr %struct.Process, ptr %proc, i64 0, i32 17
+  store i64 203, ptr %sp_ecp, align 8
+  store i64 331, ptr %sp_erp, align 8
+  ret i64 3
+
+chk_nif:
+  ; 2. Check dynamic NIF registry first (loaded NIFs override Erlang stub functions!)
+  %nif_fnd_p = alloca i64, align 8
+  store i64 0, ptr %nif_fnd_p, align 8
+  %nif_res = call i64 @nif_dispatch(ptr %proc, i64 %m, i64 %f, i64 %arity, ptr %nif_fnd_p)
+  %nif_fnd = load i64, ptr %nif_fnd_p, align 8
+  %is_nif = icmp ne i64 %nif_fnd, 0
+  br i1 %is_nif, label %nif_done, label %chk_nat
+
+nif_done:
+  %nif_ecp = getelementptr %struct.Process, ptr %proc, i64 0, i32 16
+  %nif_ec = load i64, ptr %nif_ecp, align 8
+  %nif_exc = icmp ne i64 %nif_ec, 0
+  br i1 %nif_exc, label %ret_exit, label %nif_ok
+nif_ok:
+  %nif_x0p = getelementptr %struct.Process, ptr %proc, i64 0, i32 30, i64 0
+  store i64 %nif_res, ptr %nif_x0p, align 8
+  ret i64 0
+
+chk_nat:
+  %nat = call i64 @bif_is_native_override(i64 %m, i64 %f, i64 %arity)
+  %use_nat = icmp ne i64 %nat, 0
+  br i1 %use_nat, label %try_bif, label %find_exp
+
+find_exp:
+  %exp = call ptr @beam_find_export(i64 %m, i64 %f, i64 %arity)
   %no_exp = icmp eq ptr %exp, null
   br i1 %no_exp, label %try_bif, label %check_exp
 
@@ -1584,9 +1866,9 @@ entry:
   %x1_ptr = getelementptr %struct.Process, ptr %proc, i64 0, i32 30, i64 1
   %dest = load i64, ptr %x0_ptr, align 8
   %msg = load i64, ptr %x1_ptr, align 8
-  %res = call i64 @proc_send(i64 %dest, i64 %msg)
-  store i64 %res, ptr %x0_ptr, align 8
-  ret i64 %res
+  %res = call i64 @bif_send_impl(ptr %proc, i64 %dest, i64 %msg)
+  store i64 %msg, ptr %x0_ptr, align 8
+  ret i64 %msg
 }
 
 ; Interpreter fallback stub for non-JITted functions/labels
@@ -2329,4 +2611,45 @@ entry:
   store i64 %cls, ptr %ec_p, align 8
   store i64 %exc_reason, ptr %er_p, align 8
   ret void
+}
+
+; Recursively skip a BEAM operand (including extended {list, N} with nested lists)
+define void @jit_skip_op_or_list(ptr %code, i64 %code_len, ptr %pos_ptr) {
+entry:
+  %op = alloca %struct.BeamOp, align 8
+  %rc = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos_ptr, ptr %op)
+  %bad = icmp ne i64 %rc, 0
+  br i1 %bad, label %done, label %chk_list
+
+chk_list:
+  %tp = getelementptr %struct.BeamOp, ptr %op, i64 0, i32 0
+  %tag = load i64, ptr %tp, align 8
+  %is_list = icmp eq i64 %tag, 10
+  br i1 %is_list, label %list_entry, label %done
+
+list_entry:
+  %vp = getelementptr %struct.BeamOp, ptr %op, i64 0, i32 1
+  %cnt = load i64, ptr %vp, align 8
+  br label %list_loop
+
+list_loop:
+  %i = phi i64 [ 0, %list_entry ], [ %i1, %list_body ]
+  %c = icmp slt i64 %i, %cnt
+  br i1 %c, label %list_body, label %done
+
+list_body:
+  call void @jit_skip_op_or_list(ptr %code, i64 %code_len, ptr %pos_ptr)
+  %i1 = add i64 %i, 1
+  br label %list_loop
+
+done:
+  ret void
+}
+
+; Single-instruction bytecode execution bridge for JIT
+; Returns: 0 = fallthrough, 1 = jumped to fail label, -1 = exception raised
+define i64 @jit_helper_exec_bc_op(ptr %proc, ptr %mod, ptr %bc_ip, ptr %next_bc_ip) {
+entry:
+  %r = call i64 @beam_interp_exec_one(ptr %proc, ptr %mod, ptr %bc_ip, ptr %next_bc_ip)
+  ret i64 %r
 }

@@ -26,6 +26,7 @@ TESTS=(
     t08_bug_hunt
     t09_bug_hunt_v2
     t14_otp_boot
+    t17_jit_full_parity
 )
 
 PASS=0

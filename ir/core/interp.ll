@@ -716,17 +716,93 @@ arg_body:
   br label %arg_loop
 
 unpack_fun:
+  %fpt = and i64 %fun_term, 3
+  %fisbox = icmp eq i64 %fpt, 2
+  br i1 %fisbox, label %chk_fhdr, label %cfs_badfun
+chk_fhdr:
   %faddr = and i64 %fun_term, -4
   %fp = inttoptr i64 %faddr to ptr
+  %fhdr = load i64, ptr %fp, align 8
+  %fsub = and i64 %fhdr, 63
+  %fisfun = icmp eq i64 %fsub, 20
+  br i1 %fisfun, label %chk_fmeta, label %cfs_badfun
+cfs_badfun:
+  %cbf_at = call i64 @atom_intern(ptr @.a_badfun, i64 6)
+  %cbf_t  = call i64 @make_tuple2(ptr %proc, i64 %cbf_at, i64 %fun_term)
+  %cbf_cp = getelementptr %struct.Process, ptr %proc, i32 0, i32 16
+  %cbf_rp = getelementptr %struct.Process, ptr %proc, i32 0, i32 17
+  store i64 203, ptr %cbf_cp, align 8
+  store i64 %cbf_t, ptr %cbf_rp, align 8
+  br label %cfs_restore_err
+chk_fmeta:
   %fmeta_p = getelementptr i64, ptr %fp, i64 1
   %fent_p  = getelementptr i64, ptr %fp, i64 2
   %fmeta = load i64, ptr %fmeta_p, align 8
+  %fexp_ar = and i64 %fmeta, 4294967295
+  %far_ok = icmp eq i64 %fexp_ar, %arity
+  br i1 %far_ok, label %chk_expfun, label %cfs_badarity
+cfs_badarity:
+  %cba_at = call i64 @atom_intern(ptr @.a_badarity, i64 8)
+  %cba_t  = call i64 @make_tuple2(ptr %proc, i64 %cba_at, i64 %fun_term)
+  %cba_cp = getelementptr %struct.Process, ptr %proc, i32 0, i32 16
+  %cba_rp = getelementptr %struct.Process, ptr %proc, i32 0, i32 17
+  store i64 203, ptr %cba_cp, align 8
+  store i64 %cba_t, ptr %cba_rp, align 8
+  br label %cfs_restore_err
+chk_expfun:
+  %fis_exp = icmp slt i64 %fmeta, 0
+  br i1 %fis_exp, label %cfs_expfun, label %cfs_localfun
+cfs_expfun:
+  %cef_m = load i64, ptr %fent_p, align 8
+  %cef_fp = getelementptr i64, ptr %fp, i64 3
+  %cef_f = load i64, ptr %cef_fp, align 8
+  %cef_nat = call i64 @bif_is_native_override(i64 %cef_m, i64 %cef_f, i64 %arity)
+  %cef_unat = icmp ne i64 %cef_nat, 0
+  br i1 %cef_unat, label %cef_bif, label %cef_try_erl
+cef_try_erl:
+  %cef_exp = call ptr @beam_find_export(i64 %cef_m, i64 %cef_f, i64 %arity)
+  %cef_hexp = icmp ne ptr %cef_exp, null
+  br i1 %cef_hexp, label %cef_erl, label %cef_bif
+cef_erl:
+  %cef_emp = getelementptr %struct.Export, ptr %cef_exp, i32 0, i32 4
+  %cef_ecp = getelementptr %struct.Export, ptr %cef_exp, i32 0, i32 5
+  %cef_em = load ptr, ptr %cef_emp, align 8
+  %cef_ec = load ptr, ptr %cef_ecp, align 8
+  store ptr %cef_ec, ptr %ip_p, align 8
+  store ptr null, ptr %cp_p, align 8
+  store ptr %cef_em, ptr %mod_p, align 8
+  br label %exec_loop
+cef_bif:
+  %cef_br = call i64 @bif_dispatch(ptr %proc, i64 %cef_m, i64 %cef_f, i64 %arity)
+  %cef_bexc = icmp eq i64 %cef_br, 0
+  br i1 %cef_bexc, label %cfs_restore_err, label %cef_bok
+cef_bok:
+  %cef_x0p = getelementptr %struct.Process, ptr %proc, i32 0, i32 30, i64 0
+  store i64 %cef_br, ptr %cef_x0p, align 8
+  br label %grab_res
+cfs_restore_err:
+  br label %restore_x_err
+restore_x_err:
+  %rei = phi i64 [ 0, %cfs_restore_err ], [ %rei_n, %restore_x_err ]
+  %resp = getelementptr [8 x i64], ptr %saved_x, i64 0, i64 %rei
+  %rexv = load i64, ptr %resp, align 8
+  %rexp = getelementptr %struct.Process, ptr %proc, i32 0, i32 30, i64 %rei
+  store i64 %rexv, ptr %rexp, align 8
+  %rei_n = add i64 %rei, 1
+  %recmp = icmp slt i64 %rei_n, 8
+  br i1 %recmp, label %restore_x_err, label %restore_ctx_err
+restore_ctx_err:
+  store ptr %saved_ip, ptr %ip_p, align 8
+  store ptr %saved_cp, ptr %cp_p, align 8
+  store ptr %saved_mod, ptr %mod_p, align 8
+  ret i64 0
+cfs_localfun:
   %fent_i = load i64, ptr %fent_p, align 8
   %fent = inttoptr i64 %fent_i to ptr
   %nfree = lshr i64 %fmeta, 32
   br label %free_loop
 free_loop:
-  %fi = phi i64 [ 0, %unpack_fun ], [ %fi_n, %free_body ]
+  %fi = phi i64 [ 0, %cfs_localfun ], [ %fi_n, %free_body ]
   %fcmp = icmp slt i64 %fi, %nfree
   br i1 %fcmp, label %free_body, label %run_fun
 free_body:
@@ -749,7 +825,7 @@ run_fun:
   br label %exec_loop
 exec_loop:
   store i64 4000, ptr %fc_p, align 8
-  %rc = call i64 @beam_interp_fallback(ptr %proc)
+  %rc = call i64 @beam_exec_slice(ptr %proc)
   %done_f = icmp eq i64 %rc, 2
   br i1 %done_f, label %grab_res, label %exec_loop
 
@@ -849,7 +925,7 @@ run_erl:
   br label %exec_mfa
 exec_mfa:
   store i64 4000, ptr %fc_p, align 8
-  %rc = call i64 @beam_interp_fallback(ptr %proc)
+  %rc = call i64 @beam_exec_slice(ptr %proc)
   %done_m = icmp eq i64 %rc, 2
   br i1 %done_m, label %grab_mfa, label %exec_mfa
 grab_mfa:
@@ -883,6 +959,42 @@ rs_ctx:
 
 define i64 @beam_interp_fallback(ptr %proc) {
 entry:
+  %r = call i64 @beam_interp_run_impl(ptr %proc, i64 0)
+  ret i64 %r
+}
+
+; Single-instruction bytecode execution helper for JIT (e.g. binary matching/construction,
+; update_record, build_stacktrace, raw_raise, badrecord, gc_bif3).
+; Returns: 0 = fallthrough to %next_bc_ip, 1 = jumped to fail label, -1 = exception raised.
+define i64 @beam_interp_exec_one(ptr %proc, ptr %mod, ptr %bc_ip, ptr %next_bc_ip) {
+entry:
+  %ip_p  = getelementptr %struct.Process, ptr %proc, i32 0, i32 13
+  %mod_p = getelementptr %struct.Process, ptr %proc, i32 0, i32 14
+  %saved_ip  = load ptr, ptr %ip_p, align 8
+  %saved_mod = load ptr, ptr %mod_p, align 8
+  store ptr %bc_ip, ptr %ip_p, align 8
+  store ptr %mod, ptr %mod_p, align 8
+  %rc = call i64 @beam_interp_run_impl(ptr %proc, i64 1)
+  %end_ip = load ptr, ptr %ip_p, align 8
+  store ptr %saved_ip, ptr %ip_p, align 8
+  store ptr %saved_mod, ptr %mod_p, align 8
+  %is_exc = icmp eq i64 %rc, 2
+  br i1 %is_exc, label %ret_exc, label %chk_fall
+ret_exc:
+  ret i64 -1
+chk_fall:
+  %is_next = icmp eq ptr %end_ip, %next_bc_ip
+  br i1 %is_next, label %ret_ok, label %ret_fail
+ret_ok:
+  ret i64 0
+ret_fail:
+  ret i64 1
+}
+
+define internal i64 @beam_interp_run_impl(ptr %proc, i64 %single_step) {
+entry:
+  %step_done = alloca i64, align 8
+  store i64 0, ptr %step_done, align 8
   %ip_slot  = alloca ptr, align 8
   %mod_slot = alloca ptr, align 8
   %t0 = alloca i64, align 8
@@ -936,6 +1048,23 @@ entry:
 
 dispatch:
   %cur_ip = load ptr, ptr %ip_slot, align 8
+  %is_ss = icmp ne i64 %single_step, 0
+  br i1 %is_ss, label %ss_check, label %dispatch_go
+
+ss_check:
+  %sd_v = load i64, ptr %step_done, align 8
+  %sd_done = icmp ne i64 %sd_v, 0
+  br i1 %sd_done, label %ss_finish, label %ss_mark
+
+ss_finish:
+  store ptr %cur_ip, ptr %proc_ip_p, align 8
+  ret i64 0
+
+ss_mark:
+  store i64 1, ptr %step_done, align 8
+  br label %dispatch_go
+
+dispatch_go:
   %op8 = load i8, ptr %cur_ip, align 1
   %next_ip0 = getelementptr i8, ptr %cur_ip, i64 1
   store ptr %next_ip0, ptr %ip_slot, align 8
@@ -3577,6 +3706,13 @@ op_badrecord:
 
 ; Unwind using frame-accurate catch stack first, falling back to stack scan
 handle_exception:
+  %he_is_ss = icmp ne i64 %single_step, 0
+  br i1 %he_is_ss, label %he_ss_ret, label %he_normal
+
+he_ss_ret:
+  ret i64 2
+
+he_normal:
   %he_csp = load i64, ptr %c_sp, align 8
   %he_has_cs = icmp sgt i64 %he_csp, 0
   br i1 %he_has_cs, label %unwind_cstack, label %unwind_check_proc

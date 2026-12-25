@@ -87,6 +87,9 @@ declare void @jit_helper_catch_end_pop(ptr)
 declare void @jit_helper_raise_tagged(ptr, i64, i64)
 declare void @jit_helper_raise_try_clause(ptr, i64)
 declare void @jit_helper_raise_exc(ptr, i64, i64)
+declare void @jit_skip_op_or_list(ptr, i64, ptr)
+declare i64  @jit_helper_apply(ptr, ptr, i64, ptr)
+declare i64  @jit_helper_exec_bc_op(ptr, ptr, ptr, ptr)
 
 ; =============================================================================
 ; Part 1: Pure LLVM IR AArch64 Machine-Code Instruction Encoders
@@ -1210,7 +1213,10 @@ read_opcode:
     i64 11,  label %op_bif2
     i64 12,  label %op_allocate
     i64 13,  label %op_allocate_heap
+    i64 14,  label %op_allocate
+    i64 15,  label %op_allocate_heap
     i64 16,  label %op_test_heap
+    i64 17,  label %op_init
     i64 18,  label %op_deallocate
     i64 19,  label %op_return
     i64 20,  label %op_send
@@ -1269,12 +1275,24 @@ read_opcode:
     i64 106, label %op_try_case
     i64 107, label %op_try_case_end
     i64 108, label %op_raise
+    i64 112, label %op_apply
+    i64 113, label %op_apply_last
     i64 114, label %op_is_boolean
     i64 115, label %op_is_function2
+    i64 119, label %op_bc_fail_6
+    i64 120, label %op_bc_fail_4
+    i64 121, label %op_bc_fail_2
     i64 124, label %op_gc_bif1
     i64 125, label %op_gc_bif2
     i64 129, label %op_is_bitstr
+    i64 131, label %op_bc_fail_2
+    i64 132, label %op_bc_fail_3
+    i64 133, label %op_bc_nofail_0
     i64 136, label %op_trim
+    i64 149, label %decode_loop
+    i64 150, label %op_skip1
+    i64 151, label %op_skip1
+    i64 152, label %op_bc_fail_6
     i64 153, label %op_line
     i64 154, label %op_put_map_assoc
     i64 155, label %op_put_map_exact
@@ -1282,17 +1300,29 @@ read_opcode:
     i64 157, label %op_has_map_fields
     i64 158, label %op_get_map_elements
     i64 159, label %op_is_tagged_tuple
+    i64 160, label %op_bc_nofail_0
+    i64 161, label %op_bc_nofail_0
     i64 162, label %op_get_hd
     i64 163, label %op_get_tl
     i64 164, label %op_put_tuple2
+    i64 165, label %op_bc_nofail_3
+    i64 166, label %op_bc_fail_3
+    i64 167, label %op_bc_nofail_3
+    i64 168, label %op_bc_nofail_2
     i64 169, label %op_swap
+    i64 170, label %op_bc_start_match4
     i64 171, label %op_make_fun3
     i64 172, label %op_init_yregs
     i64 173, label %op_recv_marker_bind
     i64 174, label %op_recv_marker_clear
     i64 175, label %op_recv_marker_reserve
     i64 176, label %op_recv_marker_use
+    i64 177, label %op_bc_fail_5
     i64 178, label %op_call_fun2
+    i64 179, label %decode_loop
+    i64 180, label %op_bc_nofail_1
+    i64 181, label %op_bc_nofail_5
+    i64 182, label %op_bc_fail_2
     i64 183, label %op_exec_line
     i64 184, label %op_debug_line
   ]
@@ -3238,6 +3268,191 @@ op_debug_line:
   %r_dl1 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op1)
   %r_dl2 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op2)
   %r_dl3 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op3)
+  br label %decode_loop
+
+; --- 17: init YReg ---
+op_init:
+  %r_init0 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op0)
+  call void @arm64_emit_movz(ptr %jb, i32 0, i32 59, i32 0)
+  call void @arm64_emit_store_op(ptr %jb, ptr %op0, i32 0)
+  br label %decode_loop
+
+; --- 150 / 151: recv_mark / recv_set (skip 1 operand) ---
+op_skip1:
+  %r_sk1 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op0)
+  br label %decode_loop
+
+; --- 112: apply Arity ---
+op_apply:
+  %r_ap0 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op0)
+  %ap_after_pos = load i64, ptr %pos, align 8
+  %ap_ret_bc = getelementptr i8, ptr %code, i64 %ap_after_pos
+  %ap_ret_bc_i = ptrtoint ptr %ap_ret_bc to i64
+  %ap_ar_p = getelementptr %struct.BeamOp, ptr %op0, i64 0, i32 1
+  %ap_arity = load i64, ptr %ap_ar_p, align 8
+  call void @arm64_emit_red_check(ptr %jb)
+  call void @arm64_emit_sync_out(ptr %jb)
+  call void @arm64_emit_mov_reg(ptr %jb, i32 0, i32 19)
+  %ap_mod_i = ptrtoint ptr %mod to i64
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 1, i64 %ap_mod_i)
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 2, i64 %ap_arity)
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 3, i64 %ap_ret_bc_i)
+  %ap_fn_i = ptrtoint ptr @jit_helper_apply to i64
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 9, i64 %ap_fn_i)
+  call void @arm64_emit_blr(ptr %jb, i32 9)
+  call void @arm64_emit_sync_in(ptr %jb)
+  call void @arm64_emit_cbz(ptr %jb, i32 0, i32 12)
+  call void @arm64_emit_sub_imm(ptr %jb, i32 0, i32 0, i32 1)
+  call void @arm64_emit_b_fixed(ptr %jb, i64 68)
+  br label %decode_loop
+
+; --- 113: apply_last Arity Deallocate ---
+op_apply_last:
+  %r_apl0 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op0)
+  %r_apl1 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op1)
+  %apl_ar_p = getelementptr %struct.BeamOp, ptr %op0, i64 0, i32 1
+  %apl_arity = load i64, ptr %apl_ar_p, align 8
+  %apl_d_p = getelementptr %struct.BeamOp, ptr %op1, i64 0, i32 1
+  %apl_d = load i64, ptr %apl_d_p, align 8
+  call void @arm64_emit_red_check(ptr %jb)
+  call void @arm64_emit_deallocate(ptr %jb, i64 %apl_d)
+  call void @arm64_emit_sync_out(ptr %jb)
+  call void @arm64_emit_mov_reg(ptr %jb, i32 0, i32 19)
+  %apl_mod_i = ptrtoint ptr %mod to i64
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 1, i64 %apl_mod_i)
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 2, i64 %apl_arity)
+  call void @arm64_emit_movz(ptr %jb, i32 3, i32 0, i32 0)
+  %apl_fn_i = ptrtoint ptr @jit_helper_apply to i64
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 9, i64 %apl_fn_i)
+  call void @arm64_emit_blr(ptr %jb, i32 9)
+  call void @arm64_emit_sync_in(ptr %jb)
+  call void @arm64_emit_cbz(ptr %jb, i32 0, i32 12)
+  call void @arm64_emit_sub_imm(ptr %jb, i32 0, i32 0, i32 1)
+  call void @arm64_emit_b_fixed(ptr %jb, i64 68)
+  call void @arm64_emit_beam_return(ptr %jb)
+  br label %decode_loop
+
+; --- Single-instruction bytecode bridge (binary match/create, gc_bif3, update_record, build_stacktrace, raw_raise, badrecord) ---
+op_bc_nofail_0:
+  br label %do_exec_bc_op_nofail
+op_bc_nofail_1:
+  call void @jit_skip_op_or_list(ptr %code, i64 %code_len, ptr %pos)
+  br label %do_exec_bc_op_nofail
+op_bc_nofail_2:
+  call void @jit_skip_op_or_list(ptr %code, i64 %code_len, ptr %pos)
+  call void @jit_skip_op_or_list(ptr %code, i64 %code_len, ptr %pos)
+  br label %do_exec_bc_op_nofail
+op_bc_nofail_3:
+  call void @jit_skip_op_or_list(ptr %code, i64 %code_len, ptr %pos)
+  call void @jit_skip_op_or_list(ptr %code, i64 %code_len, ptr %pos)
+  call void @jit_skip_op_or_list(ptr %code, i64 %code_len, ptr %pos)
+  br label %do_exec_bc_op_nofail
+op_bc_nofail_5:
+  call void @jit_skip_op_or_list(ptr %code, i64 %code_len, ptr %pos)
+  call void @jit_skip_op_or_list(ptr %code, i64 %code_len, ptr %pos)
+  call void @jit_skip_op_or_list(ptr %code, i64 %code_len, ptr %pos)
+  call void @jit_skip_op_or_list(ptr %code, i64 %code_len, ptr %pos)
+  call void @jit_skip_op_or_list(ptr %code, i64 %code_len, ptr %pos)
+  br label %do_exec_bc_op_nofail
+
+do_exec_bc_op_nofail:
+  br label %do_exec_bc_op
+
+op_bc_start_match4:
+  %r_sm4 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op0)
+  call void @jit_skip_op_or_list(ptr %code, i64 %code_len, ptr %pos)
+  call void @jit_skip_op_or_list(ptr %code, i64 %code_len, ptr %pos)
+  call void @jit_skip_op_or_list(ptr %code, i64 %code_len, ptr %pos)
+  %sm4_tp = getelementptr %struct.BeamOp, ptr %op0, i64 0, i32 0
+  %sm4_t = load i64, ptr %sm4_tp, align 8
+  %sm4_vp = getelementptr %struct.BeamOp, ptr %op0, i64 0, i32 1
+  %sm4_v = load i64, ptr %sm4_vp, align 8
+  %sm4_isf = icmp eq i64 %sm4_t, 5
+  %sm4_lbl = select i1 %sm4_isf, i64 %sm4_v, i64 0
+  br label %do_exec_bc_op
+
+op_bc_fail_2:
+  %r_bf2 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op0)
+  call void @jit_skip_op_or_list(ptr %code, i64 %code_len, ptr %pos)
+  call void @jit_skip_op_or_list(ptr %code, i64 %code_len, ptr %pos)
+  %bf2_p = getelementptr %struct.BeamOp, ptr %op0, i64 0, i32 1
+  %bf2_lbl = load i64, ptr %bf2_p, align 8
+  br label %do_exec_bc_op
+
+op_bc_fail_3:
+  %r_bf3 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op0)
+  call void @jit_skip_op_or_list(ptr %code, i64 %code_len, ptr %pos)
+  call void @jit_skip_op_or_list(ptr %code, i64 %code_len, ptr %pos)
+  call void @jit_skip_op_or_list(ptr %code, i64 %code_len, ptr %pos)
+  %bf3_p = getelementptr %struct.BeamOp, ptr %op0, i64 0, i32 1
+  %bf3_lbl = load i64, ptr %bf3_p, align 8
+  br label %do_exec_bc_op
+
+op_bc_fail_4:
+  %r_bf4 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op0)
+  call void @jit_skip_op_or_list(ptr %code, i64 %code_len, ptr %pos)
+  call void @jit_skip_op_or_list(ptr %code, i64 %code_len, ptr %pos)
+  call void @jit_skip_op_or_list(ptr %code, i64 %code_len, ptr %pos)
+  call void @jit_skip_op_or_list(ptr %code, i64 %code_len, ptr %pos)
+  %bf4_p = getelementptr %struct.BeamOp, ptr %op0, i64 0, i32 1
+  %bf4_lbl = load i64, ptr %bf4_p, align 8
+  br label %do_exec_bc_op
+
+op_bc_fail_5:
+  %r_bf5 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op0)
+  call void @jit_skip_op_or_list(ptr %code, i64 %code_len, ptr %pos)
+  call void @jit_skip_op_or_list(ptr %code, i64 %code_len, ptr %pos)
+  call void @jit_skip_op_or_list(ptr %code, i64 %code_len, ptr %pos)
+  call void @jit_skip_op_or_list(ptr %code, i64 %code_len, ptr %pos)
+  call void @jit_skip_op_or_list(ptr %code, i64 %code_len, ptr %pos)
+  %bf5_p = getelementptr %struct.BeamOp, ptr %op0, i64 0, i32 1
+  %bf5_lbl = load i64, ptr %bf5_p, align 8
+  br label %do_exec_bc_op
+
+op_bc_fail_6:
+  %r_bf6 = call i64 @jit_decode_operand(ptr %code, i64 %code_len, ptr %pos, ptr %op0)
+  call void @jit_skip_op_or_list(ptr %code, i64 %code_len, ptr %pos)
+  call void @jit_skip_op_or_list(ptr %code, i64 %code_len, ptr %pos)
+  call void @jit_skip_op_or_list(ptr %code, i64 %code_len, ptr %pos)
+  call void @jit_skip_op_or_list(ptr %code, i64 %code_len, ptr %pos)
+  call void @jit_skip_op_or_list(ptr %code, i64 %code_len, ptr %pos)
+  call void @jit_skip_op_or_list(ptr %code, i64 %code_len, ptr %pos)
+  %bf6_p = getelementptr %struct.BeamOp, ptr %op0, i64 0, i32 1
+  %bf6_lbl = load i64, ptr %bf6_p, align 8
+  br label %do_exec_bc_op
+
+do_exec_bc_op:
+  %bc_fail_lbl = phi i64 [ 0, %do_exec_bc_op_nofail ], [ %sm4_lbl, %op_bc_start_match4 ], [ %bf2_lbl, %op_bc_fail_2 ], [ %bf3_lbl, %op_bc_fail_3 ], [ %bf4_lbl, %op_bc_fail_4 ], [ %bf5_lbl, %op_bc_fail_5 ], [ %bf6_lbl, %op_bc_fail_6 ]
+  %bc_next_pos = load i64, ptr %pos, align 8
+  %bc_cur_ptr = getelementptr i8, ptr %code, i64 %cur_pos
+  %bc_nxt_ptr = getelementptr i8, ptr %code, i64 %bc_next_pos
+  %bc_cur_i = ptrtoint ptr %bc_cur_ptr to i64
+  %bc_nxt_i = ptrtoint ptr %bc_nxt_ptr to i64
+  %bc_mod_i = ptrtoint ptr %mod to i64
+  call void @arm64_emit_sync_out(ptr %jb)
+  call void @arm64_emit_mov_reg(ptr %jb, i32 0, i32 19)
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 1, i64 %bc_mod_i)
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 2, i64 %bc_cur_i)
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 3, i64 %bc_nxt_i)
+  %bc_fn_i = ptrtoint ptr @jit_helper_exec_bc_op to i64
+  call void @arm64_emit_mov_imm64(ptr %jb, i32 9, i64 %bc_fn_i)
+  call void @arm64_emit_blr(ptr %jb, i32 9)
+  call void @arm64_emit_sync_in(ptr %jb)
+  %bc_has_fail = icmp ne i64 %bc_fail_lbl, 0
+  br i1 %bc_has_fail, label %bc_emit_fail_chk, label %bc_emit_exc_only
+
+bc_emit_exc_only:
+  call void @arm64_emit_cbz(ptr %jb, i32 0, i32 8)
+  call void @arm64_emit_b_fixed(ptr %jb, i64 56)
+  br label %decode_loop
+
+bc_emit_fail_chk:
+  call void @arm64_emit_cbz(ptr %jb, i32 0, i32 24)
+  call void @arm64_emit_movz(ptr %jb, i32 10, i32 1, i32 0)
+  call void @arm64_emit_cmp_reg(ptr %jb, i32 0, i32 10)
+  call void @arm64_emit_b_cond(ptr %jb, i32 1, i32 8)
+  call void @arm64_emit_b_label(ptr %jb, i64 %bc_fail_lbl)
+  call void @arm64_emit_b_fixed(ptr %jb, i64 56)
   br label %decode_loop
 
 ; --- Unsupported opcode: abort module JIT cleanly -> interpreter runs module ---

@@ -16,7 +16,7 @@ jobs:
         run: ./tests/audit.sh
 
   linux-x86_64:
-    name: Linux x86_64 (Native ELF64 Link & Execute)
+    name: Linux x86_64 (Native ELF64 Link, JIT & Full Test Suite)
     runs-on: [self-hosted, linux, x64, biggy]
     steps:
       - uses: actions/checkout@v4
@@ -27,10 +27,18 @@ jobs:
           opt -passes='verify,default<O2>' build/linux-x86_64/xbeam.bc -o build/linux-x86_64/xbeam.opt.bc
           llc -mtriple=x86_64-unknown-linux-gnu -relocation-model=pic -filetype=obj build/linux-x86_64/xbeam.opt.bc -o build/linux-x86_64/xbeam.o
           clang build/linux-x86_64/xbeam.o -o build/linux-x86_64/xbeam -rdynamic -lpthread -ldl -lm
-          erlc -o build/tests tests/t01_arith.erl tests/t02_tailrec.erl tests/t03_data.erl tests/t04_funs_exc.erl tests/t05_concurrency.erl
-          for t in t01_arith t02_tailrec t03_data t04_funs_exc t05_concurrency; do
-            echo "==> Running $t on Linux x86_64"
-            ./build/linux-x86_64/xbeam --smp 4 --numa 2 "build/tests/${t}.beam"
+          erlc -o build/tests tests/t01_arith.erl tests/t02_tailrec.erl tests/t03_data.erl tests/t04_funs_exc.erl \
+            tests/t05_concurrency.erl tests/t06_jit_bench.erl tests/t08_bug_hunt.erl tests/t09_bug_hunt_v2.erl \
+            tests/t10_roadmap.erl tests/t11_prod_gaps.erl tests/t12_final_tier.erl tests/t14_otp_boot.erl \
+            tests/t17_jit_full_parity.erl
+          for t in t01_arith t02_tailrec t03_data t04_funs_exc t05_concurrency t06_jit_bench t08_bug_hunt t09_bug_hunt_v2 t10_roadmap t11_prod_gaps t12_final_tier t14_otp_boot t17_jit_full_parity; do
+            echo "==> Running $t on Linux x86_64 [JIT]"
+            OUT=$(./build/linux-x86_64/xbeam --smp 4 --numa 2 "build/tests/${t}.beam")
+            echo "$OUT"
+            if [ "$t" = "t17_jit_full_parity" ]; then
+              echo "$OUT" | grep -Fq "{ok,badrecord_ok,reraise_ok,57,100,77}"
+              echo "$OUT" | grep -Fq "arch=x86_64 mods=1"
+            fi
           done
 
   cross-platform-codegen:
